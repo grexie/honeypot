@@ -1,0 +1,663 @@
+import React, { useState } from "react";
+import {
+  ArrowRight,
+  Check,
+  Cloud,
+  Copy,
+  Eye,
+  EyeOff,
+  Fingerprint,
+  KeyRound,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from "lucide-react";
+import {
+  deriveAccountAt,
+  isValidMnemonic,
+  normalizeMnemonic,
+  upgrade12WordTo24Word,
+  type DerivedWalletAccount,
+} from "../crypto/bip";
+import { formatTokenBalance, signEvmTransaction } from "../crypto/evm";
+import {
+  buildFortShieldedTransfer,
+  getFortShieldedAddressString,
+} from "../crypto/fortitude";
+import {
+  authenticateWithPasskey,
+  createRevealPassphraseVerifier,
+  verifyRevealPassphrase,
+  type VaultPayload,
+} from "../crypto/passkey";
+import type { NetworkConfig } from "../services/networks";
+import {
+  broadcastEvmRawTx,
+  fetchFortConsistentMerklePaths,
+  getEvmNativeBalance,
+  getEvmTxParams,
+  getFortitudeUnspentNotes,
+  submitFortitudeTx,
+} from "../services/rpc";
+
+interface SeedVaultModalProps {
+  payload: VaultPayload;
+  cloudSynced: boolean;
+  activeNetwork: NetworkConfig;
+  primaryAccount: DerivedWalletAccount;
+  sessionPassphrase?: string;
+  credentialId?: string;
+  onUpdatePayload: (next: VaultPayload) => Promise<void>;
+  onRebindPasskey: (passkeyName?: string) => Promise<void>;
+  onClose: () => void;
+}
+
+function constantTimeStringEqual(a: string, b: string): boolean {
+  const te = new TextEncoder();
+  const ab = te.encode(a);
+  const bb = te.encode(b);
+  if (ab.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
+  return diff === 0;
+}
+
+export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
+  payload,
+  cloudSynced,
+  activeNetwork,
+  primaryAccount,
+  sessionPassphrase,
+  credentialId,
+  onUpdatePayload,
+  onRebindPasskey,
+  onClose,
+}) => {
+  const [tab, setTab] = useState<"seed" | "upgrade12" | "cloud">("seed");
+  const [revealed, setRevealed] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [passPrompt, setPassPrompt] = useState<"reveal" | "copy" | null>(null);
+  const [passInput, setPassInput] = useState("");
+  const [passConfirm, setPassConfirm] = useState("");
+  const [passBusy, setPassBusy] = useState(false);
+
+  // 12-word import / convert / upgrade state
+  const [import12, setImport12] = useState(payload.wordCount === 12 ? payload.mnemonic : "");
+  const [upgradeMode, setUpgradeMode] = useState<"fresh-entropy" | "entropy-extend">(
+    "fresh-entropy"
+  );
+  const [preview24, setPreview24] = useState<string | null>(null);
+  const [newPasskeyName, setNewPasskeyName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const words = payload.mnemonic.split(" ");
+  const check12 = import12.trim() ? isValidMnemonic(import12) : null;
+
+  const hasExistingPassphrase = Boolean(payload.revealPassphrase || sessionPassphrase);
+
+  const clearPassPrompt = () => {
+    setPassPrompt(null);
+    setPassInput("");
+    setPassConfirm("");
+  };
+
+  const handleClose = () => {
+    setRevealed(false);
+    clearPassPrompt();
+    onClose();
+  };
+
+  const handleSwitchTab = (next: "seed" | "upgrade12" | "cloud") => {
+    setTab(next);
+    if (next !== "seed") {
+      setRevealed(false);
+      clearPassPrompt();
+    }
+  };
+
+  const performCopySeed = async () => {
+    await navigator.clipboard.writeText(payload.mnemonic);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2200);
+  };
+
+  const handleRevealClick = () => {
+    setError(null);
+    setMessage(null);
+    if (revealed) {
+      setRevealed(false);
+      clearPassPrompt();
+      return;
+    }
+    setPassInput("");
+    setPassConfirm("");
+    setPassPrompt("reveal");
+  };
+
+  const copySeed = async () => {
+    setError(null);
+    setMessage(null);
+    if (!revealed) {
+      setPassInput("");
+      setPassConfirm("");
+      setPassPrompt("copy");
+      return;
+    }
+    await performCopySeed();
+  };
+
+  const handlePassphraseSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!passPrompt) return;
+    setError(null);
+    setMessage(null);
+    setPassBusy(true);
+    try {
+      const action = passPrompt;
+      if (hasExistingPassphrase) {
+        const ok = payload.revealPassphrase
+          ? await verifyRevealPassphrase(passInput, payload.revealPassphrase)
+          : sessionPassphrase
+            ? constantTimeStringEqual(passInput, sessionPassphrase)
+            : false;
+        if (!ok) {
+          setError("Incorrect passphrase.");
+          return;
+        }
+      } else {
+        if (passInput.length < 8) {
+          setError("Passphrase must be at least 8 characters long.");
+          return;
+        }
+        if (passInput !== passConfirm) {
+          setError("Passphrases do not match.");
+          return;
+        }
+        if (credentialId) {
+          await authenticateWithPasskey(credentialId);
+        }
+        const verifier = await createRevealPassphraseVerifier(passInput);
+        await onUpdatePayload({
+          ...payload,
+          revealPassphrase: verifier,
+        });
+        setMessage("Seed reveal passphrase saved to your encrypted vault.");
+      }
+      clearPassPrompt();
+      setRevealed(true);
+      if (action === "copy") {
+        await performCopySeed();
+      }
+    } catch (err: any) {
+      setError(err?.message || "Passphrase verification failed.");
+    } finally {
+      setPassBusy(false);
+    }
+  };
+
+  const handlePreviewUpgrade = () => {
+    setError(null);
+    setMessage(null);
+    try {
+      const res = upgrade12WordTo24Word(import12, upgradeMode);
+      setPreview24(res.mnemonic24);
+    } catch (e: any) {
+      setError(e?.message || "Enter a valid 12-word BIP-39 phrase first.");
+    }
+  };
+
+  const handleApplyUpgradeTo24 = async () => {
+    if (!preview24) return;
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const norm12 = normalizeMnemonic(import12);
+      const now = Date.now();
+      const legacyId = `leg_${now}`;
+      const alreadyHasLegacy = payload.legacyMnemonics.some((l) => l.mnemonic === norm12);
+      const nextLegacy = alreadyHasLegacy
+        ? payload.legacyMnemonics
+        : [
+            ...payload.legacyMnemonics,
+            {
+              id: legacyId,
+              label: `Imported 12-Word Seed (${new Date(now).toLocaleDateString()})`,
+              mnemonic: norm12,
+              importedAt: now,
+              upgradedTo24At: now,
+              accountIndices: [0],
+            },
+          ];
+
+      const primaryAccounts = payload.accounts.filter((a) => a.source === "primary24");
+      const nextAccounts: VaultPayload["accounts"] =
+        primaryAccounts.length > 0
+          ? [...payload.accounts]
+          : [{ index: 0, label: "Account 1 (24w)", source: "primary24" }];
+
+      if (!alreadyHasLegacy) {
+        nextAccounts.push({
+          index: 0,
+          label: `Legacy 12w #${nextLegacy.length} (Sweepable)`,
+          source: "legacy12",
+          legacyId,
+        });
+      }
+
+      await onUpdatePayload({
+        ...payload,
+        mnemonic: preview24,
+        wordCount: 24,
+        legacyMnemonics: nextLegacy,
+        accounts: nextAccounts,
+        activeAccountId: "primary24:0",
+        updatedAt: now,
+      });
+
+      setPreview24(null);
+      setTab("seed");
+      setRevealed(true);
+      setMessage(
+        "Upgraded to a 256-bit 24-word master seed and re-encrypted your cloud backup! Your imported 12-word account remains accessible under Accounts for balance sweeping."
+      );
+    } catch (e: any) {
+      setError(e?.message || "Failed to upgrade seed phrase.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** 1-Click sweep native funds from an archived 12-word account into the upgraded 24-word primary account */
+  const handleSweepLegacy = async (legacyMnemonic: string) => {
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const legacyAcct = deriveAccountAt(legacyMnemonic, 0, { source: "legacy12" });
+      if (activeNetwork.kind === "fortitude") {
+        if (!legacyAcct.fortitude || !primaryAccount.fortitude) {
+          throw new Error("Primary account has no Fortitude account to sweep into.");
+        }
+        const { notes } = await getFortitudeUnspentNotes(activeNetwork, legacyAcct.fortitude);
+        const fee = 5_000_000n;
+        const spendable = notes.slice(0, 2);
+        const totalIn = spendable.reduce((acc, n) => acc + n.value, 0n);
+        if (spendable.length === 0 || totalIn <= fee) {
+          throw new Error(
+            "No spendable shielded FORT notes (> 0.000000000005 FORT) found on this legacy 12-word account."
+          );
+        }
+        const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+          activeNetwork,
+          spendable
+        );
+        const recipientStr = await getFortShieldedAddressString(primaryAccount.fortitude);
+        const sendVal = totalIn - fee;
+        const env = await buildFortShieldedTransfer({
+          account: legacyAcct.fortitude,
+          spends,
+          recipientStr,
+          amount: sendVal,
+          anchorRoot,
+          chainId: activeNetwork.chainId,
+        });
+        const res = await submitFortitudeTx(activeNetwork, env);
+        setMessage(
+          `Swept ${formatTokenBalance(sendVal, 18)} shielded FORT (PQ ZK-STARK) to your 24-word account! Tx: ${res.tx_hash}`
+        );
+      } else {
+        if (!legacyAcct.evmAddress || !legacyAcct.evmPrivateKeyHex || !primaryAccount.evmAddress) {
+          throw new Error("Primary account has no EVM address to sweep into.");
+        }
+        const bal = await getEvmNativeBalance(activeNetwork, legacyAcct.evmAddress);
+        const params = await getEvmTxParams(activeNetwork, legacyAcct.evmAddress, {
+          to: primaryAccount.evmAddress,
+          value: 1n,
+        });
+        const maxGasCost = params.gas * params.maxFeePerGas;
+        if (bal <= maxGasCost) {
+          throw new Error(
+            `Legacy 12w balance on ${activeNetwork.shortName} (${formatTokenBalance(bal, 18)} ${activeNetwork.symbol}) is zero or below gas cost.`
+          );
+        }
+        const sendVal = bal - maxGasCost;
+        const signed = await signEvmTransaction(legacyAcct.evmPrivateKeyHex, {
+          chainId: activeNetwork.chainId,
+          to: primaryAccount.evmAddress,
+          value: sendVal,
+          nonce: params.nonce,
+          gas: params.gas,
+          maxFeePerGas: params.maxFeePerGas,
+          maxPriorityFeePerGas: params.maxPriorityFeePerGas,
+        });
+        const txHash = await broadcastEvmRawTx(activeNetwork, signed);
+        setMessage(
+          `Swept ${formatTokenBalance(sendVal, 18)} ${activeNetwork.symbol} on ${activeNetwork.shortName} to your 24-word account! Tx: ${txHash}`
+        );
+      }
+    } catch (e: any) {
+      setError(e?.message || "Sweep failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="hp-modal-backdrop" onClick={handleClose}>
+      <div className="hp-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="hp-modal-header">
+          <div className="hp-modal-title">
+            <KeyRound size={18} color="#f5a623" />
+            Seed Phrase &amp; PRF Cloud Vault
+          </div>
+          <button className="hp-icon-btn" onClick={handleClose} aria-label="Close">
+            <X size={16} />
+          </button>
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", borderBottom: "1px solid var(--border)" }}>
+          <button
+            className={`hp-tab ${tab === "seed" ? "active" : ""}`}
+            onClick={() => handleSwitchTab("seed")}
+          >
+            {payload.wordCount}-Word Seed
+          </button>
+          <button
+            className={`hp-tab ${tab === "upgrade12" ? "active" : ""}`}
+            onClick={() => handleSwitchTab("upgrade12")}
+          >
+            12w → 24w Upgrade
+          </button>
+          <button
+            className={`hp-tab ${tab === "cloud" ? "active" : ""}`}
+            onClick={() => handleSwitchTab("cloud")}
+          >
+            Passkey &amp; Cloud
+          </button>
+        </div>
+
+        <div className="hp-modal-body">
+          {error && <div className="hp-alert error">{error}</div>}
+          {message && <div className="hp-alert success">{message}</div>}
+
+          {tab === "seed" && (
+            <>
+              <div className="hp-alert">
+                <strong>Keep your {payload.wordCount}-word recovery phrase offline &amp; private.</strong>{" "}
+                If you ever lose your Passkey, this phrase restores every EVM and post-quantum
+                Fortitude account in your Honeypot.
+              </div>
+
+              <div className="hp-row" style={{ marginBottom: 8 }}>
+                <span className="hp-badge green">
+                  <ShieldCheck size={12} /> {payload.wordCount === 24 ? "256-bit" : "128-bit"} BIP-39
+                </span>
+                <button
+                  className="hp-pill-btn"
+                  style={{ fontSize: "0.76rem", padding: "5px 10px" }}
+                  onClick={handleRevealClick}
+                >
+                  {revealed ? <EyeOff size={14} /> : <Eye size={14} />}
+                  {revealed ? "Hide Words" : "Reveal Words"}
+                </button>
+              </div>
+
+              {passPrompt && !revealed && (
+                <form className="hp-card-box" onSubmit={handlePassphraseSubmit} style={{ marginBottom: 10 }}>
+                  <div style={{ fontWeight: 650, fontSize: "0.84rem", marginBottom: 6 }}>
+                    {hasExistingPassphrase
+                      ? passPrompt === "copy"
+                        ? "Enter passphrase to copy seed phrase"
+                        : "Enter passphrase to reveal seed words"
+                      : "Set a passphrase to protect your seed phrase (min 8 characters)"}
+                  </div>
+                  {!hasExistingPassphrase && credentialId && (
+                    <div className="hp-muted" style={{ fontSize: "0.73rem", marginBottom: 8 }}>
+                      You will also confirm with your Passkey before saving this reveal passphrase.
+                    </div>
+                  )}
+                  <input
+                    className="hp-input"
+                    type="password"
+                    autoFocus
+                    placeholder={hasExistingPassphrase ? "Vault reveal passphrase" : "New passphrase (min 8 chars)"}
+                    value={passInput}
+                    onChange={(e) => setPassInput(e.target.value)}
+                    autoComplete={hasExistingPassphrase ? "current-password" : "new-password"}
+                    style={{ marginBottom: hasExistingPassphrase ? 8 : 6 }}
+                  />
+                  {!hasExistingPassphrase && (
+                    <input
+                      className="hp-input"
+                      type="password"
+                      placeholder="Confirm passphrase"
+                      value={passConfirm}
+                      onChange={(e) => setPassConfirm(e.target.value)}
+                      autoComplete="new-password"
+                      style={{ marginBottom: 8 }}
+                    />
+                  )}
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button className="hp-btn-primary" type="submit" disabled={passBusy} style={{ flex: 1, padding: "8px 12px" }}>
+                      {passBusy
+                        ? "Verifying..."
+                        : hasExistingPassphrase
+                          ? passPrompt === "copy"
+                            ? "Verify & Copy"
+                            : "Verify & Reveal"
+                          : "Save Passphrase & Reveal"}
+                    </button>
+                    <button
+                      className="hp-btn-secondary"
+                      type="button"
+                      disabled={passBusy}
+                      onClick={clearPassPrompt}
+                      style={{ padding: "8px 12px" }}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div className={`hp-seed-grid ${revealed ? "" : "hp-seed-blurred"}`} aria-hidden={!revealed}>
+                {words.map((w, idx) => (
+                  <div key={idx} className="hp-seed-word">
+                    <span className="num">{idx + 1}.</span>
+                    <span>{revealed ? w : "••••••"}</span>
+                  </div>
+                ))}
+              </div>
+
+              <button className="hp-btn-primary" onClick={copySeed} style={{ marginTop: 8 }}>
+                {copied ? <Check size={17} /> : <Copy size={17} />}
+                {copied
+                  ? `Copied ${payload.wordCount}-Word Seed Phrase!`
+                  : `Copy ${payload.wordCount}-Word Seed Phrase to Clipboard`}
+              </button>
+            </>
+          )}
+
+          {tab === "upgrade12" && (
+            <>
+              <div className="hp-alert">
+                <strong>Import &amp; Convert 12-Word Seed → 24-Word Seed.</strong> Paste any legacy
+                12-word MetaMask / BIP-39 phrase to upgrade to full 256-bit 24-word security while
+                keeping your legacy 12-word addresses sweepable inside the same encrypted vault.
+              </div>
+
+              <div className="hp-field">
+                <label className="hp-label">Imported 12-Word Seed Phrase</label>
+                <textarea
+                  className="hp-textarea hp-mono"
+                  rows={3}
+                  placeholder="Enter 12 words separated by spaces..."
+                  value={import12}
+                  onChange={(e) => {
+                    setImport12(e.target.value);
+                    setPreview24(null);
+                  }}
+                  spellCheck={false}
+                />
+                {check12 && (
+                  <div style={{ marginTop: 6 }}>
+                    {check12.valid && check12.wordCount === 12 ? (
+                      <span className="hp-badge green">Valid 12-word BIP-39 phrase</span>
+                    ) : (
+                      <span className="hp-badge red">
+                        {check12.wordCount} words — enter a valid 12-word BIP-39 phrase
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="hp-field">
+                <label className="hp-label">Upgrade Strategy</label>
+                <select
+                  className="hp-select"
+                  value={upgradeMode}
+                  onChange={(e) => {
+                    setUpgradeMode(e.target.value as any);
+                    setPreview24(null);
+                  }}
+                >
+                  <option value="fresh-entropy">
+                    Recommended: Fresh 256-bit 24-Word Seed + Sweepable Legacy Vault
+                  </option>
+                  <option value="entropy-extend">
+                    Entropy Extension: 128-bit Legacy Entropy + 128-bit Fresh CSPRNG → 24 Words
+                  </option>
+                </select>
+              </div>
+
+              {!preview24 ? (
+                <button
+                  className="hp-btn-primary"
+                  disabled={!check12?.valid || check12.wordCount !== 12}
+                  onClick={handlePreviewUpgrade}
+                >
+                  <Sparkles size={17} />
+                  Generate Upgraded 24-Word Seed Phrase
+                </button>
+              ) : (
+                <div className="hp-card-box">
+                  <div style={{ fontWeight: 700, fontSize: "0.84rem", marginBottom: 6 }}>
+                    New 256-bit 24-Word Master Seed Preview
+                  </div>
+                  <div className="hp-seed-grid">
+                    {preview24.split(" ").map((w, idx) => (
+                      <div key={idx} className="hp-seed-word">
+                        <span className="num">{idx + 1}.</span>
+                        <span>{w}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+                    <button
+                      className="hp-btn-primary"
+                      disabled={busy}
+                      onClick={handleApplyUpgradeTo24}
+                    >
+                      <ArrowRight size={16} />
+                      {busy ? "Upgrading Vault..." : "Activate 24-Word Seed & Sync"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {payload.legacyMnemonics.length > 0 && (
+                <div style={{ marginTop: 16 }}>
+                  <div className="hp-label">Linked Legacy 12-Word Seeds (Sweep to 24w)</div>
+                  {payload.legacyMnemonics.map((leg) => {
+                    const derived = deriveAccountAt(leg.mnemonic, 0, { source: "legacy12" });
+                    return (
+                      <div key={leg.id} className="hp-card-box">
+                        <div className="hp-row" style={{ marginBottom: 6 }}>
+                          <strong style={{ fontSize: "0.84rem" }}>{leg.label}</strong>
+                          <span className="hp-badge">12w Archived</span>
+                        </div>
+                        <div className="hp-mono hp-muted" style={{ fontSize: "0.73rem", marginBottom: 8 }}>
+                          EVM: {derived.evmAddress ? `${derived.evmAddress.slice(0, 12)}…${derived.evmAddress.slice(-6)}` : "—"}
+                          <br />
+                          FORT: {derived.fortitude ? `${derived.fortitude.address.slice(0, 14)}…${derived.fortitude.address.slice(-6)}` : "—"}
+                        </div>
+                        <button
+                          className="hp-btn-secondary"
+                          disabled={busy}
+                          onClick={() => handleSweepLegacy(leg.mnemonic)}
+                          style={{ padding: "8px 12px", fontSize: "0.8rem" }}
+                        >
+                          <RefreshCw size={14} />
+                          Sweep {activeNetwork.symbol} on {activeNetwork.shortName} → 24w Account 1
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+
+          {tab === "cloud" && (
+            <>
+              <div className="hp-card-box">
+                <div className="hp-row" style={{ marginBottom: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <Cloud size={17} color="var(--honey)" />
+                    <strong>Encrypted Cloud Backup</strong>
+                  </div>
+                  <span className={`hp-badge ${cloudSynced ? "green" : ""}`}>
+                    {cloudSynced ? "Synced & Encrypted" : "Local Cache"}
+                  </span>
+                </div>
+                <p style={{ margin: 0, fontSize: "0.8rem", color: "var(--text-muted)", lineHeight: 1.5 }}>
+                  Your vault is encrypted client-side using WebAuthn PRF + HKDF-SHA256 + AES-256-GCM
+                  before upload. Grexie servers never receive your seed phrase, passkey name, or
+                  decryption key.
+                </p>
+              </div>
+
+              <div className="hp-field">
+                <label className="hp-label">New Passkey Name (optional, saved on device only)</label>
+                <input
+                  className="hp-input"
+                  placeholder="e.g. Personal, Work, or Backup Device"
+                  value={newPasskeyName}
+                  onChange={(e) => setNewPasskeyName(e.target.value)}
+                  maxLength={64}
+                  autoComplete="off"
+                />
+              </div>
+
+              <button
+                className="hp-btn-primary"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  setError(null);
+                  try {
+                    await onRebindPasskey(newPasskeyName.trim() || undefined);
+                    setNewPasskeyName("");
+                    setMessage("Bound a fresh WebAuthn PRF Passkey and updated encrypted cloud backup!");
+                  } catch (e: any) {
+                    setError(e?.message || "Failed to bind new passkey.");
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                <Fingerprint size={17} />
+                {busy ? "Binding Passkey..." : "Register New / Replacement Passkey"}
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

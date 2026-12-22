@@ -1,0 +1,599 @@
+import React, { useState } from "react";
+import {
+  Cloud,
+  Fingerprint,
+  KeyRound,
+  Lock,
+  Moon,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  Sun,
+  Upload,
+} from "lucide-react";
+import { IosSwitch } from "./IosSwitch";
+import { useTheme } from "../services/theme";
+import {
+  computeSeedFingerprint,
+  generate24WordMnemonic,
+  isValidMnemonic,
+  normalizeMnemonic,
+  upgrade12WordTo24Word,
+} from "../crypto/bip";
+import {
+  authenticateWithPasskey,
+  createPasskeyWithPrf,
+  decryptVaultWithPassphrase,
+  decryptVaultWithPrf,
+  deriveCloudAuth,
+  encryptVaultWithPassphrase,
+  encryptVaultWithPrf,
+  isWebAuthnSupported,
+  type VaultPayload,
+} from "../crypto/passkey";
+import {
+  fetchEncryptedVaultFromCloud,
+  loadLocalVaultRecord,
+  pushEncryptedVaultToCloud,
+  type StoredVaultRecord,
+} from "../services/vaultApi";
+
+export interface UnlockedSession {
+  vaultId: string;
+  credentialId?: string;
+  prfSecret?: Uint8Array;
+  passphrase?: string;
+  authToken: string;
+  authHash: string;
+  payload: VaultPayload;
+  cloudSynced: boolean;
+}
+
+interface OnboardingProps {
+  onUnlocked: (session: UnlockedSession) => void;
+  pendingWcUri?: string | null;
+}
+
+type Mode = "home" | "restore" | "passphrase-fallback";
+
+export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri }) => {
+  const localRec = loadLocalVaultRecord();
+  const theme = useTheme();
+  const [mode, setMode] = useState<Mode>("home");
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // Human-friendly Passkey name saved ONLY in the device's passkey manager (never sent to server)
+  const [passkeyName, setPasskeyName] = useState("");
+
+  // Restore from 24-word or 12-word seed phrase
+  const [seedInput, setSeedInput] = useState("");
+  const [upgrade12OnImport, setUpgrade12OnImport] = useState(true);
+
+  // Optional software passphrase fallback ONLY if authenticator lacks WebAuthn PRF
+  const [fallbackAction, setFallbackAction] = useState<"create" | "unlock" | "restore">("create");
+  const [fallbackPassphrase, setFallbackPassphrase] = useState("");
+  const [pendingSeedForFallback, setPendingSeedForFallback] = useState<string | null>(null);
+  const [pendingLegacy12ForFallback, setPendingLegacy12ForFallback] = useState<string | null>(null);
+
+  const buildInitialVault = (
+    mnemonic: string,
+    wordCount: 12 | 24,
+    legacy12?: string
+  ): VaultPayload => {
+    const now = Date.now();
+    const accounts: VaultPayload["accounts"] = [
+      { index: 0, label: "Account 1", source: wordCount === 24 ? "primary24" : "legacy12" },
+    ];
+    const legacyMnemonics: VaultPayload["legacyMnemonics"] = [];
+    if (legacy12) {
+      const legacyId = `leg_${now}`;
+      legacyMnemonics.push({
+        id: legacyId,
+        label: "Imported 12-Word Legacy Seed",
+        mnemonic: legacy12,
+        importedAt: now,
+        upgradedTo24At: now,
+        accountIndices: [0],
+      });
+      accounts.push({
+        index: 0,
+        label: "Legacy 12w #1 (Sweepable)",
+        source: "legacy12",
+        legacyId,
+      });
+    }
+    return {
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
+      mnemonic,
+      wordCount,
+      legacyMnemonics,
+      accounts,
+      activeAccountId: `${accounts[0].source}:0`,
+      activeChainKey: "eth-mainnet",
+      showTestnets: true,
+      customTokens: [],
+      customNetworks: [],
+      activity: [],
+    };
+  };
+
+  async function finalizeCreateWithPrf(
+    credentialId: string,
+    prfSecret: Uint8Array,
+    payload: VaultPayload
+  ) {
+    const vaultId = `hp_${credentialId.slice(0, 24)}`;
+    const seedFingerprint = computeSeedFingerprint(payload.mnemonic);
+    const { authToken, authHash } = await deriveCloudAuth(prfSecret);
+    const envelope = await encryptVaultWithPrf(payload, prfSecret);
+    setStatus("Backing up encrypted vault to cloud...");
+    const sync = await pushEncryptedVaultToCloud({
+      vaultId,
+      credentialId,
+      seedFingerprint,
+      authHash,
+      authToken,
+      envelope,
+      updatedAt: payload.updatedAt,
+    });
+    onUnlocked({
+      vaultId,
+      credentialId,
+      prfSecret,
+      authToken,
+      authHash,
+      payload,
+      cloudSynced: sync.synced,
+    });
+  }
+
+  async function obtainPrfForNewPasskey(label: string): Promise<{
+    credentialId: string;
+    prfSecret: Uint8Array | null;
+  }> {
+    setStatus("Tap your Passkey (Face ID, Touch ID, or Security Key)...");
+    const reg = await createPasskeyWithPrf(label);
+    if (reg.prfSecret) {
+      return { credentialId: reg.credentialId, prfSecret: reg.prfSecret };
+    }
+    if (reg.prfSupported) {
+      setStatus("Confirm Passkey once more to derive WebAuthn PRF key...");
+      const auth = await authenticateWithPasskey(reg.credentialId);
+      return { credentialId: reg.credentialId, prfSecret: auth.prfSecret };
+    }
+    return { credentialId: reg.credentialId, prfSecret: null };
+  }
+
+  /** 1-Click Passkey Wallet Initialisation (generates fresh 24-word seed, encrypts with PRF, backs up to solid:db) */
+  const handleCreateWithPasskey = async () => {
+    setError(null);
+    setBusy(true);
+    try {
+      const mnemonic24 = generate24WordMnemonic();
+      if (!isWebAuthnSupported()) {
+        setPendingSeedForFallback(mnemonic24);
+        setFallbackAction("create");
+        setMode("passphrase-fallback");
+        return;
+      }
+      const { credentialId, prfSecret } = await obtainPrfForNewPasskey(
+        passkeyName.trim() || "Honeypot Wallet"
+      );
+      if (!prfSecret) {
+        setPendingSeedForFallback(mnemonic24);
+        setFallbackAction("create");
+        setMode("passphrase-fallback");
+        setError(
+          "Your authenticator created a passkey but did not return WebAuthn PRF bytes. Set a local encryption passphrase to protect your 24-word vault."
+        );
+        return;
+      }
+      const payload = buildInitialVault(mnemonic24, 24);
+      await finalizeCreateWithPrf(credentialId, prfSecret, payload);
+    } catch (e: any) {
+      setError(e?.message || "Failed to initialize Honeypot with Passkey.");
+    } finally {
+      setBusy(false);
+      setStatus(null);
+    }
+  };
+
+  /** Unlock existing wallet using Passkey + WebAuthn PRF (fetches from solid:db if new browser/device!) */
+  const handleUnlockWithPasskey = async () => {
+    setError(null);
+    setBusy(true);
+    try {
+      if (localRec?.envelope?.scheme === "passphrase-pbkdf2-aes256gcm") {
+        setFallbackAction("unlock");
+        setMode("passphrase-fallback");
+        return;
+      }
+      setStatus("Authenticate with your Honeypot Passkey...");
+      const auth = await authenticateWithPasskey(localRec?.credentialId);
+      if (!auth.prfSecret) {
+        throw new Error(
+          "Authenticator did not return WebAuthn PRF output. You can restore from your 24-word seed phrase."
+        );
+      }
+
+      setStatus("Fetching encrypted cloud vault...");
+      let rec: StoredVaultRecord | null = await fetchEncryptedVaultFromCloud({
+        credentialId: auth.credentialId,
+      });
+      if (!rec && localRec && localRec.credentialId === auth.credentialId) {
+        rec = localRec;
+      }
+      if (!rec) {
+        throw new Error(
+          "No Honeypot cloud vault found for this Passkey. Create a new Honeypot or restore from your 24-word seed phrase."
+        );
+      }
+
+      setStatus("Decrypting vault locally with AES-256-GCM...");
+      const payload = await decryptVaultWithPrf(rec.envelope, auth.prfSecret);
+      const { authToken, authHash } = await deriveCloudAuth(auth.prfSecret);
+      onUnlocked({
+        vaultId: rec.vaultId,
+        credentialId: auth.credentialId,
+        prfSecret: auth.prfSecret,
+        authToken,
+        authHash,
+        payload,
+        cloudSynced: true,
+      });
+    } catch (e: any) {
+      setError(e?.message || "Passkey unlock failed.");
+    } finally {
+      setBusy(false);
+      setStatus(null);
+    }
+  };
+
+  /** Restore from 24-word or 12-word seed phrase (with optional automatic 12 -> 24-word upgrade) and re-bind a fresh Passkey */
+  const handleRestoreSeed = async () => {
+    setError(null);
+    const norm = normalizeMnemonic(seedInput);
+    const check = isValidMnemonic(norm);
+    if (!check.valid) {
+      setError(
+        `Invalid BIP-39 seed phrase (${check.wordCount} words detected; expected a valid 12-word or 24-word phrase).`
+      );
+      return;
+    }
+
+    let finalMnemonic = norm;
+    let finalWordCount: 12 | 24 = check.wordCount as 12 | 24;
+    let legacy12: string | undefined;
+
+    if (check.wordCount === 12 && upgrade12OnImport) {
+      const upgraded = upgrade12WordTo24Word(norm, "fresh-entropy");
+      finalMnemonic = upgraded.mnemonic24;
+      finalWordCount = 24;
+      legacy12 = norm;
+    }
+
+    setBusy(true);
+    try {
+      if (!isWebAuthnSupported()) {
+        setPendingSeedForFallback(finalMnemonic);
+        setPendingLegacy12ForFallback(legacy12 ?? null);
+        setFallbackAction("restore");
+        setMode("passphrase-fallback");
+        return;
+      }
+      const { credentialId, prfSecret } = await obtainPrfForNewPasskey(
+        passkeyName.trim() || "Honeypot Wallet"
+      );
+      if (!prfSecret) {
+        setPendingSeedForFallback(finalMnemonic);
+        setPendingLegacy12ForFallback(legacy12 ?? null);
+        setFallbackAction("restore");
+        setMode("passphrase-fallback");
+        setError("Authenticator did not expose WebAuthn PRF. Set a backup passphrase to encrypt your vault.");
+        return;
+      }
+      const payload = buildInitialVault(finalMnemonic, finalWordCount, legacy12);
+      await finalizeCreateWithPrf(credentialId, prfSecret, payload);
+    } catch (e: any) {
+      setError(e?.message || "Failed to restore seed phrase.");
+    } finally {
+      setBusy(false);
+      setStatus(null);
+    }
+  };
+
+  /** Passphrase fallback handler (only when device lacks WebAuthn PRF) */
+  const handlePassphraseSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    if (fallbackPassphrase.length < 8) {
+      setError("Passphrase must be at least 8 characters.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const secretBytes = new TextEncoder().encode(`hp-fallback:${fallbackPassphrase}`);
+      const { authToken, authHash } = await deriveCloudAuth(secretBytes);
+
+      if (fallbackAction === "unlock") {
+        if (!localRec) throw new Error("No local encrypted vault found.");
+        const payload = await decryptVaultWithPassphrase(localRec.envelope, fallbackPassphrase);
+        onUnlocked({
+          vaultId: localRec.vaultId,
+          passphrase: fallbackPassphrase,
+          authToken,
+          authHash,
+          payload,
+          cloudSynced: true,
+        });
+        return;
+      }
+
+      const mnemonic = pendingSeedForFallback ?? generate24WordMnemonic();
+      const wc = mnemonic.split(" ").length === 12 ? 12 : 24;
+      const payload = buildInitialVault(mnemonic, wc, pendingLegacy12ForFallback ?? undefined);
+      const seedFingerprint = computeSeedFingerprint(mnemonic);
+      const vaultId = `hp_pp_${seedFingerprint.slice(0, 20)}`;
+      const envelope = await encryptVaultWithPassphrase(payload, fallbackPassphrase);
+      const sync = await pushEncryptedVaultToCloud({
+        vaultId,
+        seedFingerprint,
+        authHash,
+        authToken,
+        envelope,
+        updatedAt: payload.updatedAt,
+      });
+      onUnlocked({
+        vaultId,
+        passphrase: fallbackPassphrase,
+        authToken,
+        authHash,
+        payload,
+        cloudSynced: sync.synced,
+      });
+    } catch (err: any) {
+      setError(err?.message || "Decryption failed — check your passphrase.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const detected = seedInput.trim() ? isValidMnemonic(seedInput) : null;
+
+  return (
+    <div className="hp-shell">
+      <div className="hp-wallet-card hp-onboard" style={{ position: "relative" }}>
+        <button
+          type="button"
+          className="hp-theme-btn"
+          style={{ position: "absolute", top: 14, right: 14 }}
+          onClick={theme.toggle}
+          title={theme.title}
+          aria-label={theme.title}
+        >
+          {theme.resolved === "dark" ? <Sun size={16} /> : <Moon size={16} />}
+        </button>
+        <img src="/logo.png" alt="Honeypot logo" className="hp-onboard-logo" />
+        <h1>Honeypot</h1>
+        <p className="tagline">A pot to store your honey</p>
+
+        {pendingWcUri && (
+          <div className="hp-alert">
+            <strong>WalletConnect Request Waiting</strong> — Unlock or initialize your Honeypot
+            to review and confirm the dApp connection in this tab.
+          </div>
+        )}
+
+        {error && <div className="hp-alert error">{error}</div>}
+        {status && <div className="hp-alert">{status}</div>}
+
+        {mode === "home" && (
+          <>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {localRec && (
+                <button
+                  className="hp-btn-primary"
+                  onClick={handleUnlockWithPasskey}
+                  disabled={busy}
+                >
+                  <Fingerprint size={19} />
+                  {busy ? "Unlocking..." : "Unlock with Passkey"}
+                </button>
+              )}
+
+              <div className="hp-field" style={{ textAlign: "left", marginBottom: 4, marginTop: localRec ? 6 : 0 }}>
+                <label className="hp-label">Passkey Name (optional, saved on device only)</label>
+                <input
+                  className="hp-input"
+                  placeholder="e.g. Personal, Work, or Main Vault"
+                  value={passkeyName}
+                  onChange={(e) => setPasskeyName(e.target.value)}
+                  maxLength={64}
+                  autoComplete="off"
+                />
+              </div>
+
+              <button
+                className={localRec ? "hp-btn-secondary" : "hp-btn-primary"}
+                onClick={handleCreateWithPasskey}
+                disabled={busy}
+              >
+                <Sparkles size={18} />
+                {busy && !localRec ? "Creating Passkey Vault..." : "Create Wallet with Passkey"}
+              </button>
+
+              {!localRec && (
+                <button
+                  className="hp-btn-secondary"
+                  onClick={handleUnlockWithPasskey}
+                  disabled={busy}
+                >
+                  <Cloud size={17} />
+                  Sign In with Existing Passkey
+                </button>
+              )}
+
+              <button
+                className="hp-btn-secondary"
+                onClick={() => {
+                  setError(null);
+                  setMode("restore");
+                }}
+                disabled={busy}
+              >
+                <Upload size={17} />
+                Restore / Import 24-Word or 12-Word Seed
+              </button>
+            </div>
+
+            <div
+              className="hp-card-box"
+              style={{ marginTop: 20, fontSize: "0.79rem", color: "var(--text-muted)" }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+                <ShieldCheck size={15} color="var(--honey)" />
+                <strong style={{ color: "var(--text)" }}>Zero-Knowledge WebAuthn PRF Vault</strong>
+              </div>
+              Your 24-word BIP-39 seed phrase is generated locally, encrypted with your hardware
+              Passkey&apos;s WebAuthn PRF key (AES-256-GCM), and backed up encrypted to the cloud.
+              Passkey names stay strictly on your device. Lose your passkey? Restore anytime with
+              your 24-word phrase.
+            </div>
+          </>
+        )}
+
+        {mode === "restore" && (
+          <div style={{ textAlign: "left" }}>
+            <div className="hp-field">
+              <label className="hp-label">Enter 24-word or 12-word BIP-39 seed phrase</label>
+              <textarea
+                className="hp-textarea hp-mono"
+                rows={4}
+                placeholder="word1 word2 word3 ... (12 or 24 words separated by spaces)"
+                value={seedInput}
+                onChange={(e) => setSeedInput(e.target.value)}
+                autoComplete="off"
+                spellCheck={false}
+              />
+              {detected && (
+                <div style={{ marginTop: 6, fontSize: "0.78rem" }}>
+                  {detected.valid ? (
+                    <span className="hp-badge green">
+                      Valid {detected.wordCount}-word BIP-39 mnemonic
+                    </span>
+                  ) : (
+                    <span className="hp-badge red">
+                      {detected.wordCount} words — checksum not yet valid
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {detected?.valid && detected.wordCount === 12 && (
+              <div className="hp-card-box">
+                <IosSwitch
+                  checked={upgrade12OnImport}
+                  onChange={setUpgrade12OnImport}
+                  align="start"
+                  label={
+                    <strong style={{ color: "var(--honey-bright)" }}>
+                      Upgrade to a 256-bit 24-word seed phrase
+                    </strong>
+                  }
+                  description="Creates a new 24-word primary seed while keeping your imported 12-word accounts accessible inside the vault so you can sweep funds seamlessly."
+                />
+              </div>
+            )}
+
+            <div className="hp-field">
+              <label className="hp-label">Passkey Name (optional, saved on device only)</label>
+              <input
+                className="hp-input"
+                placeholder="e.g. Personal, Work, or Main Vault"
+                value={passkeyName}
+                onChange={(e) => setPasskeyName(e.target.value)}
+                maxLength={64}
+                autoComplete="off"
+              />
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
+              <button
+                className="hp-btn-primary"
+                onClick={handleRestoreSeed}
+                disabled={busy || !detected?.valid}
+              >
+                <KeyRound size={17} />
+                {busy ? "Binding New Passkey..." : "Restore & Bind New Passkey"}
+              </button>
+              <button
+                className="hp-btn-secondary"
+                onClick={() => {
+                  setError(null);
+                  setMode("home");
+                }}
+              >
+                Back
+              </button>
+            </div>
+          </div>
+        )}
+
+        {mode === "passphrase-fallback" && (
+          <form onSubmit={handlePassphraseSubmit} style={{ textAlign: "left" }}>
+            <div className="hp-field">
+              <label className="hp-label">
+                <Lock size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
+                {fallbackAction === "unlock"
+                  ? "Enter Vault Passphrase"
+                  : "Set Fallback Encryption Passphrase (min 8 chars)"}
+              </label>
+              <input
+                type="password"
+                className="hp-input"
+                placeholder="Strong vault passphrase"
+                value={fallbackPassphrase}
+                onChange={(e) => setFallbackPassphrase(e.target.value)}
+                autoFocus
+              />
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
+              <button className="hp-btn-primary" type="submit" disabled={busy}>
+                <RefreshCw size={16} />
+                {busy ? "Encrypting..." : fallbackAction === "unlock" ? "Unlock Vault" : "Encrypt & Open Honeypot"}
+              </button>
+              <button
+                type="button"
+                className="hp-btn-secondary"
+                onClick={() => {
+                  setError(null);
+                  setMode("home");
+                }}
+              >
+                Back
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+
+      <div className="hp-footer">
+        <span>Honeypot by Grexie</span>
+        <a href="/dapp" target="_blank" rel="noreferrer">
+          Open WalletConnect dApp Tester ↗
+        </a>
+        <a href="https://fortitude.grexie.com" target="_blank" rel="noreferrer">
+          Fortitude Testnet ↗
+        </a>
+        <a href="https://grexie.com" target="_blank" rel="noreferrer">
+          grexie.com
+        </a>
+      </div>
+    </div>
+  );
+};

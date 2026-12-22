@@ -1,0 +1,468 @@
+/**
+ * Honeypot — Pure WalletConnect Fragment Extraction, Chain/Genesis Validation & Faucet Policy.
+ * Zero DOM/React imports so Node unit tests exercise the exact production logic.
+ */
+
+export const FORTITUDE_WEBSITE_FAUCET_URL = "https://fortitude.grexie.com/#faucet";
+
+export interface FortNetworkLike {
+  key: string;
+  name: string;
+  shortName: string;
+  chainId: number;
+  caip2: string;
+  kind: "evm" | "fortitude";
+  rpcUrl: string;
+  genesisHash?: string;
+}
+
+export interface ExtractedWcLocation {
+  uri: string | null;
+  cleanUrl: string;
+  hadWcParam: boolean;
+}
+
+function safeDecode(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Extracts a WalletConnect pairing URI from `location.hash` (`#wc=...` / `#uri=...`, preferred
+ * so the ephemeral pairing secret is never sent in HTTP URLs) or legacy `location.search`
+ * (`?wc=...` / `?uri=...`). Fragment takes precedence over query.
+ * Returns `cleanUrl` with WC parameters removed so callers can immediately call `history.replaceState`.
+ */
+export function extractWcUriFromLocation(loc: {
+  pathname: string;
+  search: string;
+  hash: string;
+}): ExtractedWcLocation {
+  let uri: string | null = null;
+  let hadHashWc = false;
+  let hadSearchWc = false;
+
+  const rawHash = loc.hash.startsWith("#") ? loc.hash.slice(1) : loc.hash;
+  let remainingHash = rawHash;
+  if (rawHash) {
+    // Handle raw unencoded fragment `#wc=wc:topic@2?relay-protocol=irn&symKey=...`
+    // as well as URL-encoded `#wc=wc%3A...` and multi-param `#foo=bar&wc=...`.
+    const rawMatch = /^(wc|uri)=(wc:.*)$/i.exec(rawHash);
+    if (rawMatch) {
+      hadHashWc = true;
+      uri = rawMatch[2].trim() || null;
+      remainingHash = "";
+    } else {
+      const hp = new URLSearchParams(rawHash);
+      if (hp.has("wc") || hp.has("uri")) {
+        hadHashWc = true;
+        const candidate = hp.get("wc") || hp.get("uri") || "";
+        uri = candidate ? candidate.trim() : null;
+        if (uri && !uri.startsWith("wc:")) {
+          const decoded = safeDecode(uri).trim();
+          if (decoded.startsWith("wc:")) uri = decoded;
+        }
+        hp.delete("wc");
+        hp.delete("uri");
+        remainingHash = hp.toString();
+      }
+    }
+  }
+
+  const sp = new URLSearchParams(loc.search.startsWith("?") ? loc.search.slice(1) : loc.search);
+  if (sp.has("wc") || sp.has("uri")) {
+    hadSearchWc = true;
+    if (!uri) {
+      const candidate = sp.get("wc") || sp.get("uri") || "";
+      uri = candidate ? candidate.trim() : null;
+      if (uri && !uri.startsWith("wc:")) {
+        const decoded = safeDecode(uri).trim();
+        if (decoded.startsWith("wc:")) uri = decoded;
+      }
+    }
+    sp.delete("wc");
+    sp.delete("uri");
+  }
+
+  const qs = sp.toString();
+  const base = loc.pathname || "/";
+  const cleanSearch = qs ? `?${qs}` : "";
+  const cleanHash = remainingHash ? `#${remainingHash}` : "";
+  return {
+    uri,
+    cleanUrl: `${base}${cleanSearch}${cleanHash}`,
+    hadWcParam: hadHashWc || hadSearchWc,
+  };
+}
+
+/**
+ * Strictly parses a Fortitude CAIP-2 identifier (`fortitude:<positive integer>`).
+ * Returns `null` on missing, malformed, leading-zero, or non-Fortitude values.
+ */
+export function parseFortitudeCaip2(chainId: unknown): number | null {
+  if (typeof chainId !== "string") return null;
+  const m = /^fortitude:([1-9]\d*)$/.exec(chainId.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+/**
+ * Normalizes a 32-byte genesis hash from either a 64-char hex string (optional `0x`)
+ * or a 32-element byte array (`number[]`), returning lowercase 64-char hex or `null`.
+ */
+export function normalizeGenesisHash(input: unknown): string | null {
+  if (typeof input === "string") {
+    const clean = input.trim().replace(/^0x/i, "").toLowerCase();
+    return /^[0-9a-f]{64}$/.test(clean) ? clean : null;
+  }
+  if (Array.isArray(input) && input.length === 32) {
+    let out = "";
+    for (const b of input) {
+      if (typeof b !== "number" || !Number.isInteger(b) || b < 0 || b > 255) {
+        return null;
+      }
+      out += b.toString(16).padStart(2, "0");
+    }
+    return out;
+  }
+  return null;
+}
+
+export function normalizeRpcUrl(url: string): string {
+  return url.trim().replace(/\/+$/, "");
+}
+
+export function resolveLiveFortitudeIdentity(
+  status: any,
+  finality?: any
+): { ok: true; chainId: number; genesisHash: string } | { ok: false; error: string } {
+  if (!status || typeof status !== "object") {
+    return { ok: false, error: "Active Fortitude RPC did not return a valid /status response." };
+  }
+  const statusChain = status.chain_id;
+  if (typeof statusChain !== "number" || !Number.isSafeInteger(statusChain) || statusChain <= 0) {
+    return { ok: false, error: "Active Fortitude RPC returned an invalid chain_id." };
+  }
+
+  const statusGenesis = normalizeGenesisHash(status.genesis_hash);
+  const finalityGenesis = finality ? normalizeGenesisHash(finality.genesis_hash) : null;
+
+  if (finality && typeof finality === "object" && finality.chain_id !== undefined) {
+    if (Number(finality.chain_id) !== statusChain) {
+      return {
+        ok: false,
+        error: `Active Fortitude RPC chain_id mismatch between /status (${statusChain}) and /finality/latest (${finality.chain_id}).`,
+      };
+    }
+  }
+  if (statusGenesis && finalityGenesis && statusGenesis !== finalityGenesis) {
+    return {
+      ok: false,
+      error: "Active Fortitude RPC genesis_hash mismatch between /status and /finality/latest.",
+    };
+  }
+  const liveGenesis = statusGenesis ?? finalityGenesis;
+  if (!liveGenesis) {
+    return {
+      ok: false,
+      error: "Active Fortitude RPC did not return a valid 32-byte genesis_hash.",
+    };
+  }
+  return { ok: true, chainId: statusChain, genesisHash: liveGenesis };
+}
+
+function parseNonNegativeBigInt(raw: unknown): bigint | null {
+  if (raw === undefined || raw === null || raw === "") return 0n;
+  if (typeof raw === "bigint") return raw >= 0n ? raw : null;
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 ? BigInt(raw) : null;
+  }
+  if (typeof raw === "string") {
+    const t = raw.trim();
+    if (/^(?:0x[0-9a-fA-F]+|\d+)$/.test(t)) {
+      try {
+        const v = BigInt(t);
+        return v >= 0n ? v : null;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function parseTxDataBytes(raw: unknown): Uint8Array | null {
+  if (raw === undefined || raw === null) return new Uint8Array();
+  if (Array.isArray(raw)) {
+    const out = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) {
+      const b = raw[i];
+      if (typeof b !== "number" || !Number.isInteger(b) || b < 0 || b > 255) {
+        return null;
+      }
+      out[i] = b;
+    }
+    return out;
+  }
+  if (typeof raw === "string") {
+    const clean = raw.trim().replace(/^0x/i, "");
+    if (!clean) return new Uint8Array();
+    if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) return null;
+    const out = new Uint8Array(clean.length / 2);
+    for (let i = 0; i < out.length; i++) {
+      out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+  return null;
+}
+
+export type FortSignTxValidationResult =
+  | {
+      ok: true;
+      network: FortNetworkLike;
+      chainId: number;
+      genesisHash: string;
+      to: string;
+      dataBytes: Uint8Array;
+      value: bigint;
+      gasLimit: number;
+    }
+  | {
+      ok: false;
+      code: number;
+      error: string;
+    };
+
+/**
+ * Strictly validates a WalletConnect `fort_signTransaction` request before signing.
+ * Disallows any fallback to 4080 or mismatched chains, genesis hashes, or RPC networks.
+ */
+export function validateFortSignTransactionRequest(input: {
+  reqChainId: unknown;
+  sessionChains?: string[];
+  txObj: unknown;
+  allNetworks: FortNetworkLike[];
+  activeNetwork: FortNetworkLike;
+  liveStatus: unknown;
+  liveFinality?: unknown;
+}): FortSignTxValidationResult {
+  const reqChainNum = parseFortitudeCaip2(input.reqChainId);
+  if (reqChainNum === null || typeof input.reqChainId !== "string") {
+    return {
+      ok: false,
+      code: 4902,
+      error: `Invalid or missing Fortitude chain identifier: ${String(input.reqChainId ?? "")}. Fallback to 4080 is disallowed.`,
+    };
+  }
+  const reqCaip2 = input.reqChainId.trim();
+
+  if (Array.isArray(input.sessionChains) && !input.sessionChains.includes(reqCaip2)) {
+    return {
+      ok: false,
+      code: 4100,
+      error: `Chain ${reqCaip2} is not authorized in this WalletConnect session.`,
+    };
+  }
+
+  const targetNet = input.allNetworks.find(
+    (n) => n.kind === "fortitude" && n.caip2 === reqCaip2 && n.chainId === reqChainNum
+  );
+  if (!targetNet) {
+    return {
+      ok: false,
+      code: 4902,
+      error: `Unsupported Fortitude chain: ${reqCaip2}. Fallback to 4080 is disallowed.`,
+    };
+  }
+
+  if (
+    input.activeNetwork.kind !== "fortitude" ||
+    input.activeNetwork.key !== targetNet.key ||
+    input.activeNetwork.caip2 !== reqCaip2 ||
+    input.activeNetwork.chainId !== reqChainNum
+  ) {
+    return {
+      ok: false,
+      code: 4902,
+      error: `Active Honeypot network (${input.activeNetwork.caip2}) does not match requested chain (${reqCaip2}). Switch networks before signing.`,
+    };
+  }
+
+  if (!input.txObj || typeof input.txObj !== "object" || Array.isArray(input.txObj)) {
+    return {
+      ok: false,
+      code: -32602,
+      error: "fort_signTransaction requires a transaction object parameter.",
+    };
+  }
+  const tx = input.txObj as Record<string, unknown>;
+
+  const hasSnakeChain = tx.chain_id !== undefined && tx.chain_id !== null;
+  const hasCamelChain = tx.chainId !== undefined && tx.chainId !== null;
+  if (hasSnakeChain) {
+    if (typeof tx.chain_id !== "number" || !Number.isSafeInteger(tx.chain_id) || tx.chain_id !== reqChainNum) {
+      return {
+        ok: false,
+        code: -32602,
+        error: `Transaction chain_id (${String(tx.chain_id)}) does not match requested chain (${reqChainNum}).`,
+      };
+    }
+  }
+  if (hasCamelChain) {
+    if (typeof tx.chainId !== "number" || !Number.isSafeInteger(tx.chainId) || tx.chainId !== reqChainNum) {
+      return {
+        ok: false,
+        code: -32602,
+        error: `Transaction chainId (${String(tx.chainId)}) does not match requested chain (${reqChainNum}).`,
+      };
+    }
+  }
+
+  const reqRpcRaw = tx.rpc_url ?? tx.rpcUrl;
+  if (reqRpcRaw !== undefined && reqRpcRaw !== null) {
+    if (
+      typeof reqRpcRaw !== "string" ||
+      normalizeRpcUrl(reqRpcRaw) !== normalizeRpcUrl(input.activeNetwork.rpcUrl)
+    ) {
+      return {
+        ok: false,
+        code: 4902,
+        error: "Requested RPC URL does not match Honeypot's active Fortitude RPC network.",
+      };
+    }
+  }
+
+  const hasSnakeGenesis = tx.genesis_hash !== undefined && tx.genesis_hash !== null;
+  const hasCamelGenesis = tx.genesisHash !== undefined && tx.genesisHash !== null;
+  const snakeGen = hasSnakeGenesis ? normalizeGenesisHash(tx.genesis_hash) : null;
+  const camelGen = hasCamelGenesis ? normalizeGenesisHash(tx.genesisHash) : null;
+  if ((hasSnakeGenesis && !snakeGen) || (hasCamelGenesis && !camelGen)) {
+    return {
+      ok: false,
+      code: -32602,
+      error: "Invalid genesis_hash format (expected 64-char hex or 32-byte array).",
+    };
+  }
+  if (snakeGen && camelGen && snakeGen !== camelGen) {
+    return {
+      ok: false,
+      code: -32602,
+      error: "Conflicting genesis_hash and genesisHash fields in transaction request.",
+    };
+  }
+  const requestedGenesis = snakeGen ?? camelGen;
+  if (!requestedGenesis) {
+    return {
+      ok: false,
+      code: -32602,
+      error:
+        "fort_signTransaction requires an explicit 64-hex genesis_hash matching the active Fortitude network.",
+    };
+  }
+
+  const live = resolveLiveFortitudeIdentity(input.liveStatus, input.liveFinality);
+  if (!live.ok) {
+    return { ok: false, code: 4902, error: live.error };
+  }
+  if (live.chainId !== reqChainNum) {
+    return {
+      ok: false,
+      code: 4902,
+      error: `Active Fortitude RPC reports chain ${live.chainId}, expected ${reqChainNum}.`,
+    };
+  }
+  if (live.genesisHash !== requestedGenesis) {
+    return {
+      ok: false,
+      code: 4902,
+      error: "Requested genesis_hash does not match the active Fortitude RPC genesis_hash.",
+    };
+  }
+
+  if (input.activeNetwork.genesisHash) {
+    const pinned = normalizeGenesisHash(input.activeNetwork.genesisHash);
+    if (!pinned || pinned !== live.genesisHash || pinned !== requestedGenesis) {
+      return {
+        ok: false,
+        code: 4902,
+        error: "Active Fortitude RPC genesis_hash does not match Honeypot's pinned network genesis.",
+      };
+    }
+  }
+
+  const to = typeof tx.to === "string" ? tx.to.trim() : "";
+  if (!to) {
+    return {
+      ok: false,
+      code: -32602,
+      error: "fort_signTransaction requires a non-empty recipient/contract address (`to`).",
+    };
+  }
+
+  const dataBytes = parseTxDataBytes(tx.data);
+  if (dataBytes === null) {
+    return {
+      ok: false,
+      code: -32602,
+      error: "Invalid transaction data field (expected byte array or hex string).",
+    };
+  }
+
+  const value = parseNonNegativeBigInt(tx.value);
+  if (value === null) {
+    return {
+      ok: false,
+      code: -32602,
+      error: "Invalid transaction value (expected non-negative integer or hex amount).",
+    };
+  }
+
+  let gasLimit = 800_000;
+  if (tx.gas_limit !== undefined && tx.gas_limit !== null) {
+    if (
+      typeof tx.gas_limit !== "number" ||
+      !Number.isSafeInteger(tx.gas_limit) ||
+      tx.gas_limit <= 0 ||
+      tx.gas_limit > 15_000_000
+    ) {
+      return {
+        ok: false,
+        code: -32602,
+        error: "Invalid gas_limit (expected integer between 1 and 15,000,000).",
+      };
+    }
+    gasLimit = tx.gas_limit;
+  }
+
+  return {
+    ok: true,
+    network: targetNet,
+    chainId: reqChainNum,
+    genesisHash: live.genesisHash,
+    to,
+    dataBytes,
+    value,
+    gasLimit,
+  };
+}
+
+/**
+ * Determines whether the Honeypot faucet buttons should redirect users to the verified
+ * GitHub Gist claim UI on fortitude.grexie.com for both FORT and tFRC20.
+ */
+export function shouldRedirectFaucetToGistUi(
+  info: { verification?: string } | null | undefined,
+  httpErrorMessage?: string
+): boolean {
+  if (info?.verification === "github-gist-v1") return true;
+  if (httpErrorMessage) {
+    const lower = httpErrorMessage.toLowerCase();
+    if (lower.includes("gist") || lower.includes("http 403")) return true;
+  }
+  return false;
+}

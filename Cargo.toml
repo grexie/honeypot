@@ -1,0 +1,19 @@
+[package]
+name = "honeypot-server"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wasi = { version = "0.14", default-features = false }
+wit-bindgen = { version = "0.41", default-features = false, features = ["macros"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1

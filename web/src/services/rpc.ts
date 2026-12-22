@@ -1,0 +1,499 @@
+/**
+ * Honeypot — Unified EVM JSON-RPC, Fortitude Testnet RPC & Live USD Price Client
+ *
+ * All external traffic flows through Honeypot's Solid Hosted `/api/*` zero-trust egress proxy
+ * so the browser adheres strictly to Solid Hosted's `default-src 'self'` CSP.
+ */
+
+import { bytesToHex, hexToBytes } from "../crypto/bip";
+import { encodeErc20Allowance, encodeErc20BalanceOf } from "../crypto/evm";
+import {
+  decodeFip4String,
+  decodeU256Le,
+  encodeFrc20BalanceOf,
+  encodeFrc20IconUrl,
+  ensureFortZkReady,
+  getFortShieldedContractTag,
+  scanFortOwnedNotes,
+  stringifyFortJson,
+  type FortitudeAccount,
+  type FortTxEnvelope,
+  type NoteMerklePath,
+  type OwnedShieldedNote,
+  type ShieldedNoteRecord,
+  type ShieldedPaymentAddress,
+  type ShieldedTxEnvelope,
+} from "../crypto/fortitude";
+import type { NetworkConfig } from "./networks";
+import type { TokenConfig } from "./tokens";
+
+let rpcIdCounter = 1;
+
+function sanitizeHttpError(label: string, status: number, rawText: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return `${label} returned HTTP ${status}`;
+  if (/^<!doctype|^<html|^<\?xml|<head>|<body/i.test(trimmed)) {
+    const titleMatch = trimmed.match(/<title[^>]*>([^<]{1,120})<\/title>/i);
+    const hint = titleMatch?.[1]?.replace(/\s+/g, " ").trim();
+    return hint
+      ? `${label} error (HTTP ${status}: ${hint})`
+      : `${label} temporarily unavailable (HTTP ${status})`;
+  }
+  return trimmed.length > 220 ? `${trimmed.slice(0, 220)}…` : trimmed;
+}
+
+export async function evmRpcCall<T = any>(
+  network: NetworkConfig,
+  method: string,
+  params: unknown[] = []
+): Promise<T> {
+  const res = await fetch("/api/rpc", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      chainId: network.chainId,
+      rpcUrl: network.rpcUrl,
+      payload: {
+        jsonrpc: "2.0",
+        id: rpcIdCounter++,
+        method,
+        params,
+      },
+    }),
+  });
+  const text = await res.text();
+  let data: any;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(sanitizeHttpError(`${network.shortName} RPC`, res.status, text));
+  }
+  if (!res.ok) {
+    throw new Error(data?.error || data?.message || `${network.shortName} RPC HTTP ${res.status}`);
+  }
+  if (data?.error) {
+    throw new Error(data.error.message || JSON.stringify(data.error));
+  }
+  return data.result as T;
+}
+
+export async function getEvmNativeBalance(
+  network: NetworkConfig,
+  address: `0x${string}`
+): Promise<bigint> {
+  const hex = await evmRpcCall<string>(network, "eth_getBalance", [address, "latest"]);
+  return BigInt(hex || "0x0");
+}
+
+export async function getErc20Balance(
+  network: NetworkConfig,
+  tokenAddress: `0x${string}`,
+  owner: `0x${string}`
+): Promise<bigint> {
+  const data = encodeErc20BalanceOf(owner);
+  const res = await evmRpcCall<string>(network, "eth_call", [
+    { to: tokenAddress, data },
+    "latest",
+  ]);
+  if (!res || res === "0x") return 0n;
+  return BigInt(res);
+}
+
+export async function getErc20Allowance(
+  network: NetworkConfig,
+  tokenAddress: `0x${string}`,
+  owner: `0x${string}`,
+  spender: `0x${string}`
+): Promise<bigint> {
+  const data = encodeErc20Allowance(owner, spender);
+  const res = await evmRpcCall<string>(network, "eth_call", [
+    { to: tokenAddress, data },
+    "latest",
+  ]);
+  if (!res || res === "0x") return 0n;
+  return BigInt(res);
+}
+
+export async function getEvmTxParams(
+  network: NetworkConfig,
+  from: `0x${string}`,
+  tx: { to?: `0x${string}`; value?: bigint; data?: `0x${string}` }
+): Promise<{
+  nonce: number;
+  gas: bigint;
+  maxFeePerGas: bigint;
+  maxPriorityFeePerGas: bigint;
+}> {
+  const [nonceHex, gasPriceHex] = await Promise.all([
+    evmRpcCall<string>(network, "eth_getTransactionCount", [from, "pending"]),
+    evmRpcCall<string>(network, "eth_gasPrice", []),
+  ]);
+  const nonce = Number(BigInt(nonceHex || "0x0"));
+  const basePrice = BigInt(gasPriceHex || "0x3b9aca00");
+  let gas = 21_000n;
+  try {
+    const estHex = await evmRpcCall<string>(network, "eth_estimateGas", [
+      {
+        from,
+        to: tx.to,
+        value: tx.value ? `0x${tx.value.toString(16)}` : undefined,
+        data: tx.data && tx.data !== "0x" ? tx.data : undefined,
+      },
+    ]);
+    gas = (BigInt(estHex) * 125n) / 100n; // +25% safety margin
+  } catch {
+    gas = tx.data && tx.data !== "0x" ? 180_000n : 21_000n;
+  }
+
+  let priority = 1_000_000_000n;
+  try {
+    const prioHex = await evmRpcCall<string>(network, "eth_maxPriorityFeePerGas", []);
+    if (prioHex) priority = BigInt(prioHex);
+  } catch {
+    priority = basePrice / 10n > 0n ? basePrice / 10n : 1_000_000_000n;
+  }
+  const maxFeePerGas = (basePrice * 135n) / 100n + priority;
+  return { nonce, gas, maxFeePerGas, maxPriorityFeePerGas: priority };
+}
+
+export async function broadcastEvmRawTx(
+  network: NetworkConfig,
+  signedRawHex: `0x${string}`
+): Promise<string> {
+  return evmRpcCall<string>(network, "eth_sendRawTransaction", [signedRawHex]);
+}
+
+// --- Fortitude Testnet RPC via `/api/fortitude` ---
+
+export async function fortitudeApi<T = any>(
+  network: NetworkConfig,
+  path: string,
+  options: { method?: "GET" | "POST"; body?: unknown; rawBody?: string } = {}
+): Promise<T> {
+  const reqBody = options.rawBody
+    ? `{"method":${JSON.stringify(options.method ?? "GET")},"path":${JSON.stringify(path)},"rpcUrl":${JSON.stringify(network.rpcUrl)},"body":${options.rawBody}}`
+    : JSON.stringify({
+        method: options.method ?? "GET",
+        path,
+        rpcUrl: network.rpcUrl,
+        body: options.body,
+      });
+  const res = await fetch("/api/fortitude", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: reqBody,
+  });
+  const text = await res.text();
+  // Preserve 18-decimal u128 Fortitude balances without IEEE-754 precision loss
+  const safeText = text.replace(/"balance"\s*:\s*(\d+)/g, '"balance":"$1"');
+  let data: any;
+  try {
+    data = JSON.parse(safeText);
+  } catch {
+    throw new Error(sanitizeHttpError("Fortitude RPC", res.status, text));
+  }
+  if (!res.ok) {
+    throw new Error(data?.error || data?.message || `Fortitude RPC HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
+export async function getFortitudeAccountState(
+  network: NetworkConfig,
+  fortAddress: string
+): Promise<{ nonce: number; balance: bigint }> {
+  const data = await fortitudeApi<{ nonce: number; balance: string | number }>(
+    network,
+    `/account/${encodeURIComponent(fortAddress)}`
+  );
+  return {
+    nonce: Number(data.nonce ?? 0),
+    balance: BigInt(data.balance ?? "0"),
+  };
+}
+
+export async function listFortitudeNotes(
+  network: NetworkConfig,
+  from = 0,
+  limit = 200
+): Promise<ShieldedNoteRecord[]> {
+  return fortitudeApi<ShieldedNoteRecord[]>(network, `/notes?from=${from}&limit=${limit}`);
+}
+
+export async function getFortitudeNoteMerklePath(
+  network: NetworkConfig,
+  leafIndex: number
+): Promise<{ note_root: string; path: NoteMerklePath }> {
+  return fortitudeApi<{ note_root: string; path: NoteMerklePath }>(
+    network,
+    `/note-path/${leafIndex}`
+  );
+}
+
+export async function isFortitudeNullifierSpent(
+  network: NetworkConfig,
+  nullifierHex: string
+): Promise<boolean> {
+  const res = await fortitudeApi<{ spent: boolean }>(
+    network,
+    `/nullifier/${encodeURIComponent(nullifierHex.replace(/^0x/i, ""))}`
+  );
+  return Boolean(res?.spent);
+}
+
+export async function getFortitudeUnspentNotes(
+  network: NetworkConfig,
+  account: FortitudeAccount
+): Promise<{ notes: OwnedShieldedNote[]; totalBalance: bigint }> {
+  await ensureFortZkReady();
+  const all: ShieldedNoteRecord[] = [];
+  let from = 0;
+  for (let page = 0; page < 50; page++) {
+    const batch = await listFortitudeNotes(network, from, 200);
+    if (!Array.isArray(batch) || batch.length === 0) break;
+    all.push(...batch);
+    from = batch[batch.length - 1].leaf_index + 1;
+    if (batch.length < 200) break;
+  }
+  const owned = scanFortOwnedNotes(account, all);
+  const unspent: OwnedShieldedNote[] = [];
+  let totalBalance = 0n;
+  for (const n of owned) {
+    if (n.value <= 0n) continue;
+    const spent = await isFortitudeNullifierSpent(network, n.nullifier_hex);
+    if (!spent) {
+      unspent.push(n);
+      totalBalance += n.value;
+    }
+  }
+  unspent.sort((a, b) => (b.value > a.value ? 1 : b.value < a.value ? -1 : 0));
+  return { notes: unspent, totalBalance };
+}
+
+export function selectFortNotesForSpend(
+  notes: OwnedShieldedNote[],
+  needed: bigint
+): OwnedShieldedNote[] {
+  const single = notes.find((n) => n.value >= needed);
+  if (single) return [single];
+  if (notes.length >= 2 && notes[0].value + notes[1].value >= needed) {
+    return [notes[0], notes[1]];
+  }
+  throw new Error("Insufficient shielded FORT note balance (max 2 notes per ZK-STARK spend).");
+}
+
+export async function fetchFortConsistentMerklePaths(
+  network: NetworkConfig,
+  chosenNotes: OwnedShieldedNote[]
+): Promise<{
+  anchorRoot: Uint8Array;
+  spends: Array<{ note: OwnedShieldedNote; merklePath: NoteMerklePath }>;
+}> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const results = await Promise.all(
+      chosenNotes.map((n) => getFortitudeNoteMerklePath(network, n.leaf_index))
+    );
+    const rootHex = results[0].note_root;
+    if (results.every((r) => r.note_root === rootHex)) {
+      return {
+        anchorRoot: hexToBytes(rootHex),
+        spends: chosenNotes.map((note, idx) => ({
+          note,
+          merklePath: results[idx].path,
+        })),
+      };
+    }
+  }
+  throw new Error("Note commitment root advanced while fetching Merkle paths; please retry.");
+}
+
+let cachedLiveFrc20Contract: { rpcUrl: string; addr: string } | null = null;
+export async function resolveLiveFortFrc20Contract(
+  network: NetworkConfig,
+  fallbackAddr: string
+): Promise<string> {
+  if (cachedLiveFrc20Contract && cachedLiveFrc20Contract.rpcUrl === network.rpcUrl) {
+    return cachedLiveFrc20Contract.addr;
+  }
+  try {
+    const info = await getFortitudeFaucetInfo(network);
+    if (info?.frc20_contract) {
+      cachedLiveFrc20Contract = { rpcUrl: network.rpcUrl, addr: info.frc20_contract };
+      return info.frc20_contract;
+    }
+  } catch {}
+  return fallbackAddr;
+}
+
+export async function getFortitudeFrc20Balance(
+  network: NetworkConfig,
+  contractAddress: string,
+  account: FortitudeAccount
+): Promise<bigint> {
+  const liveContract = await resolveLiveFortFrc20Contract(network, contractAddress);
+  const callerTag = await getFortShieldedContractTag(account, liveContract);
+  const calldata = encodeFrc20BalanceOf(callerTag);
+  try {
+    const res = await fortitudeApi<{ output_hex: string }>(network, "/call", {
+      method: "POST",
+      body: {
+        to: liveContract,
+        data_hex: bytesToHex(calldata),
+      },
+    });
+    if (res?.output_hex) {
+      return decodeU256Le(hexToBytes(res.output_hex));
+    }
+  } catch {
+    // fallback below
+  }
+  return 0n;
+}
+
+const frc20IconCache = new Map<string, string | null>();
+
+export async function getFortitudeFrc20IconUrl(
+  network: NetworkConfig,
+  contractAddress: string
+): Promise<string | null> {
+  const cacheKey = `${network.rpcUrl}:${contractAddress}`;
+  if (frc20IconCache.has(cacheKey)) {
+    return frc20IconCache.get(cacheKey) ?? null;
+  }
+  try {
+    const res = await fortitudeApi<{ output_hex?: string }>(network, "/call", {
+      method: "POST",
+      body: {
+        to: contractAddress,
+        data_hex: bytesToHex(encodeFrc20IconUrl()),
+      },
+    });
+    if (res?.output_hex) {
+      const decoded = decodeFip4String(hexToBytes(res.output_hex)).trim();
+      if (decoded.startsWith("https://") || decoded.startsWith("data:image/")) {
+        frc20IconCache.set(cacheKey, decoded);
+        return decoded;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  frc20IconCache.set(cacheKey, null);
+  return null;
+}
+
+export async function submitFortitudeTx(
+  network: NetworkConfig,
+  envelope: ShieldedTxEnvelope | FortTxEnvelope
+): Promise<{ tx_hash: string }> {
+  return fortitudeApi<{ tx_hash: string }>(network, "/tx", {
+    method: "POST",
+    rawBody: stringifyFortJson(envelope),
+  });
+}
+
+export async function getFortitudeStatus(
+  network: NetworkConfig
+): Promise<{ chain_id: number; genesis_hash?: string; height?: number; version?: string }> {
+  return fortitudeApi(network, "/status");
+}
+
+export async function getFortitudeFinalityLatest(
+  network: NetworkConfig
+): Promise<{ chain_id: number; genesis_hash: number[] | string; height?: number }> {
+  return fortitudeApi(network, "/finality/latest");
+}
+
+export async function getFortitudeFaucetInfo(
+  network: NetworkConfig
+): Promise<{ chain_id: number; frc20_contract?: string; enabled?: boolean; verification?: string }> {
+  return fortitudeApi(network, "/faucet/info");
+}
+
+export async function requestFortitudeFaucet(
+  network: NetworkConfig,
+  req: {
+    asset: "FORT" | "FRC20" | "FORT_SHIELDED";
+    address?: string;
+    owner_tag_hex?: string;
+    shielded_address?: ShieldedPaymentAddress;
+  }
+): Promise<{ ok: boolean; amount: string; tx_hash?: string; message: string }> {
+  return fortitudeApi(network, "/faucet", {
+    method: "POST",
+    body: req,
+  });
+}
+
+// --- Batch Token Balances & Spot USD Prices ---
+
+export interface TokenBalanceEntry {
+  token: TokenConfig;
+  rawBalance: bigint;
+  usdPrice: number;
+}
+
+export async function fetchAllTokenBalances(
+  network: NetworkConfig,
+  tokens: TokenConfig[],
+  evmAddress?: `0x${string}`,
+  fortAccount?: FortitudeAccount
+): Promise<Record<string, bigint>> {
+  const out: Record<string, bigint> = {};
+  await Promise.all(
+    tokens.map(async (tok) => {
+      try {
+        if (network.kind === "fortitude") {
+          if (!fortAccount) {
+            out[tok.address] = 0n;
+            return;
+          }
+          if (tok.kind === "native") {
+            const { totalBalance } = await getFortitudeUnspentNotes(network, fortAccount);
+            out[tok.address] = totalBalance;
+          } else {
+            out[tok.address] = await getFortitudeFrc20Balance(network, tok.address, fortAccount);
+          }
+        } else {
+          if (!evmAddress) {
+            out[tok.address] = 0n;
+            return;
+          }
+          if (tok.kind === "native") {
+            out[tok.address] = await getEvmNativeBalance(network, evmAddress);
+          } else {
+            out[tok.address] = await getErc20Balance(
+              network,
+              tok.address as `0x${string}`,
+              evmAddress
+            );
+          }
+        }
+      } catch {
+        out[tok.address] = 0n;
+      }
+    })
+  );
+  return out;
+}
+
+export async function fetchSpotUsdPrices(priceKeys: string[]): Promise<Record<string, number>> {
+  const unique = Array.from(new Set(priceKeys.filter(Boolean)));
+  if (unique.length === 0) return {};
+  try {
+    const res = await fetch("/api/prices", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ coins: unique }),
+    });
+    if (!res.ok) return {};
+    const data = await res.json();
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries<any>(data?.coins ?? {})) {
+      if (typeof v?.price === "number") out[k] = v.price;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}

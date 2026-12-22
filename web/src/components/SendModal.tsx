@@ -1,0 +1,295 @@
+import React, { useState } from "react";
+import { ArrowUpRight, X } from "lucide-react";
+import type { DerivedWalletAccount } from "../crypto/bip";
+import {
+  encodeErc20Transfer,
+  formatTokenBalance,
+  isValidEvmAddress,
+  parseTokenAmount,
+  signEvmTransaction,
+} from "../crypto/evm";
+import {
+  buildFortShieldedFrc20Transfer,
+  buildFortShieldedTransfer,
+  ensureFortZkReady,
+  FORT_SHIELDED_CALL_FEE,
+  FORT_SHIELDED_TRANSFER_FEE,
+  isValidFortShieldedAddress,
+  isValidFortTagHex,
+} from "../crypto/fortitude";
+import type { NetworkConfig } from "../services/networks";
+import {
+  broadcastEvmRawTx,
+  fetchFortConsistentMerklePaths,
+  getEvmTxParams,
+  getFortitudeStatus,
+  getFortitudeUnspentNotes,
+  resolveLiveFortFrc20Contract,
+  selectFortNotesForSpend,
+  submitFortitudeTx,
+} from "../services/rpc";
+import type { TokenConfig } from "../services/tokens";
+
+interface SendModalProps {
+  network: NetworkConfig;
+  account: DerivedWalletAccount;
+  tokens: TokenConfig[];
+  balances: Record<string, bigint>;
+  initialToken?: TokenConfig;
+  onClose: () => void;
+  onSuccess: (record: {
+    txHash: string;
+    to: string;
+    amount: string;
+    symbol: string;
+  }) => void;
+}
+
+export const SendModal: React.FC<SendModalProps> = ({
+  network,
+  account,
+  tokens,
+  balances,
+  initialToken,
+  onClose,
+  onSuccess,
+}) => {
+  const [selectedAddr, setSelectedAddr] = useState(
+    initialToken?.address ?? tokens[0]?.address ?? "native"
+  );
+  const [recipient, setRecipient] = useState("");
+  const [amount, setAmount] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const token = tokens.find((t) => t.address === selectedAddr) ?? tokens[0];
+  const rawBal = balances[token.address] ?? 0n;
+
+  const handleSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+
+    const to = recipient.trim();
+    const isFortNative = network.kind === "fortitude" && token.kind === "native";
+    if (network.kind === "fortitude") {
+      if (isFortNative && !isValidFortShieldedAddress(to)) {
+        setError("Protocol V5 is shielded-only: enter a valid forts1:... shielded payment address.");
+        return;
+      }
+      if (!isFortNative && !isValidFortTagHex(to)) {
+        setError("Enter a valid 64-char hex anonymous FRC-20 holder tag (tag32).");
+        return;
+      }
+    } else if (!isValidEvmAddress(to)) {
+      setError("Enter a valid EVM address (0x...).");
+      return;
+    }
+
+    let amountRaw: bigint;
+    try {
+      amountRaw = parseTokenAmount(amount, token.decimals);
+      if (amountRaw <= 0n) throw new Error("Amount must be greater than zero.");
+      if (amountRaw > rawBal) throw new Error(`Insufficient ${token.symbol} balance.`);
+    } catch (err: any) {
+      setError(err?.message || "Invalid amount.");
+      return;
+    }
+
+    setBusy(true);
+    try {
+      if (network.kind === "fortitude") {
+        if (!account.fortitude) {
+          throw new Error("This account does not have a Fortitude key. Switch to a dual-chain or Fortitude account.");
+        }
+        await ensureFortZkReady();
+        const [{ notes }, status] = await Promise.all([
+          getFortitudeUnspentNotes(network, account.fortitude),
+          getFortitudeStatus(network).catch(() => ({ chain_id: network.chainId })),
+        ]);
+        const liveChainId = Number(status?.chain_id || network.chainId);
+        const isNative = token.kind === "native";
+
+        if (isNative) {
+          const chosen = selectFortNotesForSpend(notes, amountRaw + FORT_SHIELDED_TRANSFER_FEE);
+          const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(network, chosen);
+          const env = buildFortShieldedTransfer({
+            account: account.fortitude,
+            spends,
+            recipientStr: to,
+            amount: amountRaw,
+            anchorRoot,
+            chainId: liveChainId,
+          });
+          const res = await submitFortitudeTx(network, env);
+          onSuccess({ txHash: res.tx_hash, to, amount, symbol: token.symbol });
+          onClose();
+          return;
+        } else {
+          const liveContract = await resolveLiveFortFrc20Contract(network, token.address);
+          const chosen = selectFortNotesForSpend(notes, FORT_SHIELDED_CALL_FEE);
+          const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(network, chosen);
+          const env = buildFortShieldedFrc20Transfer({
+            account: account.fortitude,
+            spends,
+            contractAddress: liveContract,
+            recipientTagHex: to,
+            amount: amountRaw,
+            anchorRoot,
+            chainId: liveChainId,
+          });
+          const res = await submitFortitudeTx(network, env);
+          onSuccess({ txHash: res.tx_hash, to, amount, symbol: token.symbol });
+          onClose();
+          return;
+        }
+      }
+
+      // EVM transfer (native or ERC-20)
+      if (!account.evmAddress || !account.evmPrivateKeyHex) {
+        throw new Error("This account does not have an EVM key. Switch to a dual-chain or EVM account.");
+      }
+      const isNative = token.kind === "native";
+      const txTo = (isNative ? to : token.address) as `0x${string}`;
+      const txValue = isNative ? amountRaw : 0n;
+      const txData = isNative
+        ? ("0x" as `0x${string}`)
+        : encodeErc20Transfer(to as `0x${string}`, amountRaw);
+
+      const params = await getEvmTxParams(network, account.evmAddress, {
+        to: txTo,
+        value: txValue,
+        data: txData,
+      });
+
+      const signed = await signEvmTransaction(account.evmPrivateKeyHex, {
+        chainId: network.chainId,
+        to: txTo,
+        value: txValue,
+        data: txData,
+        nonce: params.nonce,
+        gas: params.gas,
+        maxFeePerGas: params.maxFeePerGas,
+        maxPriorityFeePerGas: params.maxPriorityFeePerGas,
+      });
+
+      const txHash = await broadcastEvmRawTx(network, signed);
+      onSuccess({ txHash, to, amount, symbol: token.symbol });
+      onClose();
+    } catch (err: any) {
+      setError(err?.message || "Transaction failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="hp-modal-backdrop" onClick={onClose}>
+      <div className="hp-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="hp-modal-header">
+          <div className="hp-modal-title">
+            <ArrowUpRight size={18} color="#f5a623" />
+            Send on {network.shortName}
+          </div>
+          <button className="hp-icon-btn" onClick={onClose} aria-label="Close">
+            <X size={16} />
+          </button>
+        </div>
+
+        <form className="hp-modal-body" onSubmit={handleSend}>
+          {error && <div className="hp-alert error">{error}</div>}
+
+          <div className="hp-field">
+            <label className="hp-label">Asset</label>
+            <select
+              className="hp-select"
+              value={selectedAddr}
+              onChange={(e) => setSelectedAddr(e.target.value)}
+            >
+              {tokens.map((t) => (
+                <option key={t.address} value={t.address}>
+                  {t.symbol} — Balance: {formatTokenBalance(balances[t.address] ?? 0n, t.decimals)}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="hp-field">
+            <label className="hp-label">
+              Recipient (
+              {network.kind === "fortitude"
+                ? token.kind === "native"
+                  ? "forts1:... shielded address"
+                  : "64-char hex anonymous holder tag32"
+                : "0x... address"}
+              )
+            </label>
+            <input
+              className="hp-input hp-mono"
+              placeholder={
+                network.kind === "fortitude"
+                  ? token.kind === "native"
+                    ? "forts1:..."
+                    : "64-char hex tag32..."
+                  : "0x..."
+              }
+              value={recipient}
+              onChange={(e) => setRecipient(e.target.value)}
+              required
+            />
+          </div>
+
+          <div className="hp-field">
+            <div className="hp-row" style={{ marginBottom: 6 }}>
+              <label className="hp-label" style={{ marginBottom: 0 }}>
+                Amount ({token.symbol})
+              </label>
+              <button
+                type="button"
+                style={{
+                  background: "none",
+                  border: "none",
+                  color: "var(--honey-bright)",
+                  fontSize: "0.76rem",
+                  cursor: "pointer",
+                  fontWeight: 600,
+                }}
+                onClick={() => setAmount(formatTokenBalance(rawBal, token.decimals, 8))}
+              >
+                Max: {formatTokenBalance(rawBal, token.decimals)}
+              </button>
+            </div>
+            <input
+              className="hp-input hp-mono"
+              placeholder="0.00"
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+              required
+            />
+          </div>
+
+          <div className="hp-card-box" style={{ fontSize: "0.78rem" }}>
+            <div className="hp-row">
+              <span className="hp-muted">Proof / Signing</span>
+              <span className="hp-mono">
+                {network.kind === "fortitude"
+                  ? "Winterfell FRI ZK-STARK (Shielded V5)"
+                  : "secp256k1 EIP-1559"}
+              </span>
+            </div>
+            <div className="hp-row" style={{ marginTop: 5 }}>
+              <span className="hp-muted">BIP Derivation Path</span>
+              <span className="hp-mono">
+                {network.kind === "fortitude" ? account.fortPath : account.evmPath}
+              </span>
+            </div>
+          </div>
+
+          <button className="hp-btn-primary" type="submit" disabled={busy}>
+            <ArrowUpRight size={17} />
+            {busy ? "Signing & Broadcasting..." : `Send ${token.symbol}`}
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+};

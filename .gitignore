@@ -1,0 +1,9 @@
+/target
+/web/node_modules
+/web/dist
+*.solid
+*.csolid
+.DS_Store
+.env
+.env.*
+**/*.rs.bk

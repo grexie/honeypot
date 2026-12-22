@@ -1,0 +1,1569 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Activity as ActivityIcon,
+  ArrowDownLeft,
+  ArrowDownUp,
+  ArrowRightLeft,
+  ArrowUpRight,
+  Check,
+  ChevronDown,
+  Cloud,
+  Copy,
+  Droplets,
+  ExternalLink,
+  KeyRound,
+  Link2,
+  Lock,
+  Moon,
+  Plus,
+  RefreshCw,
+  Shield,
+  Sun,
+  Users,
+  X,
+} from "lucide-react";
+import {
+  bytesToHex,
+  computeSeedFingerprint,
+  deriveAccountAt,
+  importEvmPrivateKeyAccount,
+  importFortitudePrivateKeyAccount,
+  type DerivedWalletAccount,
+} from "./crypto/bip";
+import {
+  formatTokenBalance,
+  signEvmTransaction,
+  signPersonalMessage,
+  signTypedDataV4,
+} from "./crypto/evm";
+import {
+  buildFortShieldedContractCall,
+  buildFortShieldedTransfer,
+  ensureFortZkReady,
+  FORT_SHIELDED_CALL_FEE,
+  FORT_SHIELDED_TRANSFER_FEE,
+  getFortShieldedAddress,
+  getFortShieldedAddressString,
+  getFortShieldedContractTag,
+  signMlDsa65,
+} from "./crypto/fortitude";
+import {
+  authenticateWithPasskey,
+  createPasskeyWithPrf,
+  deriveCloudAuth,
+  encryptVaultWithPassphrase,
+  encryptVaultWithPrf,
+  type VaultPayload,
+} from "./crypto/passkey";
+import { DEFAULT_NETWORKS, findNetwork, type NetworkConfig } from "./services/networks";
+import {
+  broadcastEvmRawTx,
+  fetchAllTokenBalances,
+  fetchFortConsistentMerklePaths,
+  fetchSpotUsdPrices,
+  getEvmTxParams,
+  getFortitudeFaucetInfo,
+  getFortitudeFinalityLatest,
+  getFortitudeStatus,
+  getFortitudeUnspentNotes,
+  requestFortitudeFaucet,
+  resolveLiveFortFrc20Contract,
+  selectFortNotesForSpend,
+  submitFortitudeTx,
+} from "./services/rpc";
+import {
+  extractWcUriFromLocation,
+  FORTITUDE_WEBSITE_FAUCET_URL,
+  parseFortitudeCaip2,
+  shouldRedirectFaucetToGistUi,
+  validateFortSignTransactionRequest,
+} from "./services/wcGuard";
+import { getTokensForChain, type TokenConfig } from "./services/tokens";
+import { pushEncryptedVaultToCloud } from "./services/vaultApi";
+import {
+  HoneypotWcWalletEngine,
+  type WcActiveSession,
+  type WcPendingRequest,
+  type WcSessionProposal,
+} from "./services/walletConnect";
+import { AccountsModal } from "./components/AccountsModal";
+import { DappPlayground } from "./components/DappPlayground";
+import { IosSwitch } from "./components/IosSwitch";
+import { Onboarding, type UnlockedSession } from "./components/Onboarding";
+import { ReceiveModal } from "./components/ReceiveModal";
+import { SeedVaultModal } from "./components/SeedVaultModal";
+import { SendModal } from "./components/SendModal";
+import { SwapBridgePanel } from "./components/SwapBridgePanel";
+import { TokenIcon } from "./components/TokenIcon";
+import {
+  WalletConnectModal,
+  WcProposalModal,
+  WcRequestModal,
+} from "./components/WalletConnectModal";
+import { useTheme } from "./services/theme";
+
+type MainTab = "tokens" | "swap" | "bridge" | "activity";
+
+export const App: React.FC = () => {
+  // Route `/dapp` serves the interactive cross-tab E2E WalletConnect dApp tester
+  if (typeof window !== "undefined" && window.location.pathname.startsWith("/dapp")) {
+    return <DappPlayground />;
+  }
+
+  const theme = useTheme();
+  const [session, setSession] = useState<UnlockedSession | null>(null);
+  const [pendingWcUri, setPendingWcUri] = useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    return extractWcUriFromLocation(window.location).uri;
+  });
+
+  const [mainTab, setMainTab] = useState<MainTab>("tokens");
+  const [balances, setBalances] = useState<Record<string, bigint>>({});
+  const [prices, setPrices] = useState<Record<string, number>>({});
+  const [loadingBal, setLoadingBal] = useState(false);
+  const [copiedAddr, setCopiedAddr] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  // Modals
+  const [showNetworks, setShowNetworks] = useState(false);
+  const [showAccounts, setShowAccounts] = useState(false);
+  const [showSend, setShowSend] = useState(false);
+  const [sendInitialToken, setSendInitialToken] = useState<TokenConfig | undefined>(undefined);
+  const [showReceive, setShowReceive] = useState(false);
+  const [showSeedVault, setShowSeedVault] = useState(false);
+  const [showWcModal, setShowWcModal] = useState(false);
+  const [showAddToken, setShowAddToken] = useState(false);
+
+  // Add custom token form
+  const [customTokAddr, setCustomTokAddr] = useState("");
+  const [customTokSym, setCustomTokSym] = useState("");
+  const [customTokDec, setCustomTokDec] = useState("18");
+
+  // Add custom network form
+  const [showAddNet, setShowAddNet] = useState(false);
+  const [customNetName, setCustomNetName] = useState("");
+  const [customNetChainId, setCustomNetChainId] = useState("");
+  const [customNetSym, setCustomNetSym] = useState("ETH");
+  const [customNetRpc, setCustomNetRpc] = useState("");
+  const [customNetTestnet, setCustomNetTestnet] = useState(true);
+
+  // Fortitude Faucet busy state
+  const [faucetBusy, setFaucetBusy] = useState(false);
+
+  // WalletConnect E2E engine
+  const wcRef = useRef<HoneypotWcWalletEngine | null>(null);
+  const [wcSessions, setWcSessions] = useState<WcActiveSession[]>([]);
+  const [wcProposal, setWcProposal] = useState<WcSessionProposal | null>(null);
+  const [wcRequestQueue, setWcRequestQueue] = useState<WcPendingRequest[]>([]);
+  const wcRequest = wcRequestQueue[0] ?? null;
+
+  const flash = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3800);
+  }, []);
+
+  // Immediately strip `#wc=` / `?wc=` pairing secrets from the URL bar before unlock
+  // and handle subsequent same-tab `#wc=` hash updates.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const stripIfNeeded = () => {
+      const extracted = extractWcUriFromLocation(window.location);
+      if (extracted.hadWcParam) {
+        try {
+          window.history.replaceState(null, "", extracted.cleanUrl);
+        } catch {}
+      }
+      return extracted.uri;
+    };
+    stripIfNeeded();
+
+    const onHashChange = () => {
+      const uri = stripIfNeeded();
+      if (!uri) return;
+      if (wcRef.current) {
+        wcRef.current
+          .pairFromUri(uri)
+          .catch((err) => flash(err?.message || "WalletConnect pairing timed out"));
+      } else {
+        setPendingWcUri(uri);
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, [flash]);
+
+  // Derive all accounts from primary seed, legacy 12w seeds, imported seed wallets, and imported keys
+  const derivedAccounts = useMemo<DerivedWalletAccount[]>(() => {
+    if (!session) return [];
+    const { payload } = session;
+    const out: DerivedWalletAccount[] = [];
+    for (const cfg of payload.accounts) {
+      if (cfg.source === "legacy12" && cfg.legacyId) {
+        const leg = payload.legacyMnemonics.find((l) => l.id === cfg.legacyId);
+        if (leg) {
+          out.push(
+            deriveAccountAt(leg.mnemonic, cfg.index, {
+              id: `legacy12:${cfg.legacyId}:${cfg.index}`,
+              label: cfg.label,
+              source: "legacy12",
+              walletId: cfg.legacyId,
+              wordCount: 12,
+              customEvmPath: cfg.customEvmPath,
+            })
+          );
+        }
+      } else {
+        out.push(
+          deriveAccountAt(payload.mnemonic, cfg.index, {
+            label: cfg.label,
+            source: payload.wordCount === 24 ? "primary24" : "legacy12",
+            wordCount: payload.wordCount,
+            customEvmPath: cfg.customEvmPath,
+          })
+        );
+      }
+    }
+
+    for (const impW of payload.importedWallets ?? []) {
+      const indices = impW.accountIndices?.length ? impW.accountIndices : [0];
+      for (const idx of indices) {
+        try {
+          out.push(
+            deriveAccountAt(impW.mnemonic, idx, {
+              id: `imp_seed:${impW.id}:${idx}`,
+              label: indices.length > 1 ? `${impW.label} #${idx + 1}` : impW.label,
+              source: "imported-seed",
+              walletId: impW.id,
+              wordCount: impW.wordCount,
+            })
+          );
+        } catch {
+          // skip corrupted entry
+        }
+      }
+    }
+
+    for (const impK of payload.importedKeys ?? []) {
+      try {
+        if (impK.kind === "evm") {
+          out.push(importEvmPrivateKeyAccount(impK.privateKeyHex, impK.id, impK.label));
+        } else {
+          out.push(importFortitudePrivateKeyAccount(impK.privateKeyHex, impK.id, impK.label).account);
+        }
+      } catch {
+        // skip corrupted entry
+      }
+    }
+
+    return out;
+  }, [session]);
+
+  const activeAccount = useMemo(() => {
+    if (!session || derivedAccounts.length === 0) return null;
+    return (
+      derivedAccounts.find((a) => a.id === session.payload.activeAccountId) ?? derivedAccounts[0]
+    );
+  }, [session, derivedAccounts]);
+
+  const allNetworks = useMemo<NetworkConfig[]>(() => {
+    const custom: NetworkConfig[] = (session?.payload.customNetworks ?? []).map((n) => ({
+      ...n,
+      shortName: n.name,
+      caip2: n.kind === "fortitude" ? `fortitude:${n.chainId}` : `eip155:${n.chainId}`,
+      decimals: 18,
+      color: "#d99326",
+      supportsSwap: false,
+      supportsBridge: false,
+    }));
+    return [...DEFAULT_NETWORKS, ...custom];
+  }, [session]);
+
+  const activeNetwork = useMemo(() => {
+    const key = session?.payload.activeChainKey ?? "eth-mainnet";
+    return findNetwork(key, allNetworks) ?? DEFAULT_NETWORKS[0];
+  }, [session, allNetworks]);
+
+  const activeTokens = useMemo(
+    () => getTokensForChain(activeNetwork.key, session?.payload.customTokens ?? []),
+    [activeNetwork.key, session?.payload.customTokens]
+  );
+
+  const [fortShieldedAddress, setFortShieldedAddress] = useState<string>("");
+  useEffect(() => {
+    let cancelled = false;
+    if (activeNetwork.kind !== "fortitude" || !activeAccount?.fortitude) {
+      setFortShieldedAddress("");
+      return;
+    }
+    getFortShieldedAddressString(activeAccount.fortitude)
+      .then((addr) => {
+        if (!cancelled) setFortShieldedAddress(addr);
+      })
+      .catch(() => {
+        if (!cancelled) setFortShieldedAddress("");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeNetwork.kind, activeAccount?.fortitude]);
+
+  // Persist encrypted vault to localStorage + cloud backup on every state mutation
+  const persistPayload = useCallback(
+    async (next: VaultPayload) => {
+      if (!session) return;
+      const stamped = { ...next, updatedAt: Date.now() };
+      const envelope = session.prfSecret
+        ? await encryptVaultWithPrf(stamped, session.prfSecret)
+        : await encryptVaultWithPassphrase(stamped, session.passphrase ?? "");
+
+      const seedFingerprint = computeSeedFingerprint(stamped.mnemonic);
+      setSession((prev) => (prev ? { ...prev, payload: stamped } : null));
+
+      const sync = await pushEncryptedVaultToCloud({
+        vaultId: session.vaultId,
+        credentialId: session.credentialId,
+        seedFingerprint,
+        authHash: session.authHash,
+        authToken: session.authToken,
+        envelope,
+        updatedAt: stamped.updatedAt,
+      });
+      setSession((prev) => (prev ? { ...prev, cloudSynced: sync.synced } : null));
+    },
+    [session]
+  );
+
+  // Fetch balances + USD prices when account or network changes
+  const refreshBalances = useCallback(async () => {
+    if (!activeAccount) return;
+    setLoadingBal(true);
+    try {
+      const [balMap, priceMap] = await Promise.all([
+        fetchAllTokenBalances(
+          activeNetwork,
+          activeTokens,
+          activeAccount.evmAddress,
+          activeAccount.fortitude
+        ),
+        fetchSpotUsdPrices(activeTokens.map((t) => t.llamaPriceKey ?? "")),
+      ]);
+      setBalances(balMap);
+      setPrices((prev) => ({ ...prev, ...priceMap }));
+    } finally {
+      setLoadingBal(false);
+    }
+  }, [activeAccount, activeNetwork, activeTokens]);
+
+  useEffect(() => {
+    void refreshBalances();
+  }, [refreshBalances]);
+
+  // Start E2E WalletConnect Engine once unlocked
+  useEffect(() => {
+    if (!session) return;
+    const engine = new HoneypotWcWalletEngine();
+    wcRef.current = engine;
+    setWcSessions(engine.getSessions());
+    engine.onSessionsChanged = (list) => setWcSessions(list);
+    engine.onProposal = (p) => setWcProposal(p);
+    engine.onRequest = (r) =>
+      setWcRequestQueue((prev) => (prev.some((item) => item.id === r.id) ? prev : [...prev, r]));
+    engine.start();
+
+    // Auto-pair if this Wallet tab was opened by a dApp via `#wc=...` (or legacy `?wc=...`)
+    if (pendingWcUri) {
+      const uriToUse = pendingWcUri;
+      setPendingWcUri(null);
+      engine
+        .pairFromUri(uriToUse)
+        .catch((err) => flash(err?.message || "WalletConnect pairing timed out"));
+    }
+
+    return () => {
+      engine.stop();
+      wcRef.current = null;
+    };
+  }, [session?.vaultId]);
+
+  const handleRebindPasskey = async (passkeyName?: string) => {
+    if (!session) return;
+    const reg = await createPasskeyWithPrf(passkeyName || "Honeypot Wallet");
+    let prf = reg.prfSecret;
+    if (!prf && reg.prfSupported) {
+      const auth = await authenticateWithPasskey(reg.credentialId);
+      prf = auth.prfSecret;
+    }
+    if (!prf) throw new Error("New passkey did not return WebAuthn PRF output.");
+    const { authToken, authHash } = await deriveCloudAuth(prf);
+    const vaultId = `hp_${reg.credentialId.slice(0, 24)}`;
+    const envelope = await encryptVaultWithPrf(session.payload, prf);
+    const seedFingerprint = computeSeedFingerprint(session.payload.mnemonic);
+    const sync = await pushEncryptedVaultToCloud({
+      vaultId,
+      credentialId: reg.credentialId,
+      seedFingerprint,
+      authHash,
+      authToken,
+      envelope,
+      updatedAt: Date.now(),
+    });
+    setSession({
+      vaultId,
+      credentialId: reg.credentialId,
+      prfSecret: prf,
+      authToken,
+      authHash,
+      payload: session.payload,
+      cloudSynced: sync.synced,
+    });
+  };
+
+  // Handle confirmed E2E WalletConnect request in Wallet tab
+  const handleConfirmWcRequest = async () => {
+    if (!wcRequest || !wcRef.current || !activeAccount || !session) return;
+    const req = wcRequest;
+    const popRequest = () => setWcRequestQueue((prev) => prev.filter((item) => item.id !== req.id));
+    let targetNet: NetworkConfig | undefined;
+    let result: unknown;
+
+    if (req.method === "fort_signTransaction") {
+      if (!activeAccount.fortitude) throw new Error("Active account has no Fortitude key.");
+      if (activeNetwork.kind !== "fortitude") {
+        const msg = `Active Honeypot network (${activeNetwork.caip2}) is not a Fortitude network. Switch networks before signing.`;
+        await wcRef.current.respondToRequest(req, { error: { code: 4902, message: msg } });
+        popRequest();
+        flash(msg);
+        return;
+      }
+      const status = await getFortitudeStatus(activeNetwork);
+      const finality = status?.genesis_hash
+        ? undefined
+        : await getFortitudeFinalityLatest(activeNetwork);
+      const validation = validateFortSignTransactionRequest({
+        reqChainId: req.chainId,
+        sessionChains: wcRef.current.getSession(req.sessionTopic)?.chains,
+        txObj: req.params[0],
+        allNetworks,
+        activeNetwork,
+        liveStatus: status,
+        liveFinality: finality,
+      });
+      if (!validation.ok) {
+        await wcRef.current.respondToRequest(req, {
+          error: { code: validation.code, message: validation.error },
+        });
+        popRequest();
+        flash(validation.error);
+        return;
+      }
+      const validatedNet =
+        allNetworks.find(
+          (n) =>
+            n.kind === "fortitude" &&
+            n.key === validation.network.key &&
+            n.chainId === validation.chainId
+        ) ?? undefined;
+      if (!validatedNet) {
+        const msg = `Unsupported Fortitude chain: ${req.chainId}. Fallback to 4080 is disallowed.`;
+        await wcRef.current.respondToRequest(req, { error: { code: 4902, message: msg } });
+        popRequest();
+        flash(msg);
+        return;
+      }
+      targetNet = validatedNet;
+      await ensureFortZkReady();
+      const { notes } = await getFortitudeUnspentNotes(validatedNet, activeAccount.fortitude);
+      if (validation.dataBytes.length > 0) {
+        const chosen = selectFortNotesForSpend(notes, FORT_SHIELDED_CALL_FEE);
+        const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(validatedNet, chosen);
+        const env = buildFortShieldedContractCall({
+          account: activeAccount.fortitude,
+          spends,
+          contractAddress: validation.to,
+          payload: validation.dataBytes,
+          gasLimit: validation.gasLimit,
+          anchorRoot,
+          chainId: validation.chainId,
+        });
+        const submitted = await submitFortitudeTx(validatedNet, env);
+        result = submitted.tx_hash;
+      } else {
+        const chosen = selectFortNotesForSpend(notes, validation.value + FORT_SHIELDED_TRANSFER_FEE);
+        const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(validatedNet, chosen);
+        const env = buildFortShieldedTransfer({
+          account: activeAccount.fortitude,
+          spends,
+          recipientStr: validation.to,
+          amount: validation.value,
+          anchorRoot,
+          chainId: validation.chainId,
+        });
+        const submitted = await submitFortitudeTx(validatedNet, env);
+        result = submitted.tx_hash;
+      }
+    } else if (req.method === "personal_sign") {
+      targetNet = findNetwork(req.chainId, allNetworks);
+      if (!targetNet || targetNet.kind !== "evm") {
+        throw new Error(`Unsupported EVM chain for personal_sign: ${req.chainId}`);
+      }
+      if (!activeAccount.evmPrivateKeyHex) throw new Error("Active account has no EVM key.");
+      const rawMsg = String(req.params[0] ?? "");
+      result = await signPersonalMessage(activeAccount.evmPrivateKeyHex, rawMsg);
+    } else if (req.method === "eth_signTypedData_v4" || req.method === "eth_signTypedData") {
+      targetNet = findNetwork(req.chainId, allNetworks);
+      if (!targetNet || targetNet.kind !== "evm") {
+        throw new Error(`Unsupported EVM chain for ${req.method}: ${req.chainId}`);
+      }
+      if (!activeAccount.evmPrivateKeyHex) throw new Error("Active account has no EVM key.");
+      const typedData = (req.params[1] ?? req.params[0]) as any;
+      result = await signTypedDataV4(activeAccount.evmPrivateKeyHex, typedData);
+    } else if (req.method === "wallet_switchEthereumChain") {
+      const hexId = (req.params[0] as any)?.chainId;
+      const numId = typeof hexId === "string" ? parseInt(hexId, 16) : Number(hexId);
+      const found = findNetwork(numId, allNetworks);
+      if (!found) throw new Error(`Unsupported chainId ${numId}`);
+      targetNet = found;
+      await persistPayload({ ...session.payload, activeChainKey: found.key });
+      result = null;
+    } else if (req.method === "eth_sendTransaction") {
+      targetNet = findNetwork(req.chainId, allNetworks);
+      if (!targetNet || targetNet.kind !== "evm") {
+        throw new Error(`Unsupported EVM chain for eth_sendTransaction: ${req.chainId}`);
+      }
+      if (!activeAccount.evmAddress || !activeAccount.evmPrivateKeyHex) {
+        throw new Error("Active account has no EVM key.");
+      }
+      const txObj = (req.params[0] ?? {}) as any;
+      const to = txObj.to as `0x${string}` | undefined;
+      const value = txObj.value ? BigInt(txObj.value) : 0n;
+      const data = (txObj.data || "0x") as `0x${string}`;
+      const params = await getEvmTxParams(targetNet, activeAccount.evmAddress, {
+        to,
+        value,
+        data,
+      });
+      const signed = await signEvmTransaction(activeAccount.evmPrivateKeyHex, {
+        chainId: targetNet.chainId,
+        to,
+        value,
+        data,
+        nonce: params.nonce,
+        gas: txObj.gas ? BigInt(txObj.gas) : params.gas,
+        maxFeePerGas: params.maxFeePerGas,
+        maxPriorityFeePerGas: params.maxPriorityFeePerGas,
+      });
+      result = await broadcastEvmRawTx(targetNet, signed);
+    } else if (req.method === "fort_signMessage") {
+      targetNet = findNetwork(req.chainId, allNetworks);
+      if (!targetNet || targetNet.kind !== "fortitude") {
+        throw new Error(`Unsupported Fortitude chain for fort_signMessage: ${req.chainId}`);
+      }
+      if (!activeAccount.fortitude) throw new Error("Active account has no Fortitude key.");
+      const msgBytes = new TextEncoder().encode(String(req.params[0] ?? ""));
+      const sig = signMlDsa65(activeAccount.fortitude.secretKey, msgBytes);
+      result = `0x${bytesToHex(sig)}`;
+    } else {
+      throw new Error(`Unsupported WalletConnect method: ${req.method}`);
+    }
+
+    await wcRef.current.respondToRequest(req, { result });
+    await persistPayload({
+      ...session.payload,
+      activity: [
+        {
+          id: `wc_${Date.now()}`,
+          ts: Date.now(),
+          chainKey: targetNet.key,
+          chainName: targetNet.shortName,
+          type: "wc" as const,
+          summary: `${req.peer.name}: ${req.method}`,
+          amount: "",
+          symbol: targetNet.symbol,
+          from:
+            targetNet.kind === "fortitude"
+              ? activeAccount.fortitude?.address ?? ""
+              : activeAccount.evmAddress ?? "",
+          txHash: typeof result === "string" ? result : undefined,
+          status: "confirmed" as const,
+        },
+        ...session.payload.activity,
+      ].slice(0, 80),
+    });
+    popRequest();
+    flash(`Confirmed ${req.method} for ${req.peer.name}`);
+  };
+
+  if (!session || !activeAccount) {
+    return <Onboarding onUnlocked={setSession} pendingWcUri={pendingWcUri} />;
+  }
+
+  const activeAddress =
+    activeNetwork.kind === "fortitude"
+      ? activeAccount.fortitude?.address ?? ""
+      : activeAccount.evmAddress ?? "";
+  const accountSupportsActiveNetwork = Boolean(activeAddress);
+
+  const nativeToken = activeTokens.find((t) => t.kind === "native") ?? activeTokens[0];
+  const nativeBal = balances[nativeToken.address] ?? 0n;
+
+  const totalUsd = activeTokens.reduce((sum, tok) => {
+    const raw = balances[tok.address] ?? 0n;
+    const price = tok.llamaPriceKey ? prices[tok.llamaPriceKey] ?? 0 : 0;
+    return sum + Number(formatTokenBalance(raw, tok.decimals, 6)) * price;
+  }, 0);
+
+  const visibleNetworks = allNetworks.filter(
+    (n) => !n.isTestnet || session.payload.showTestnets
+  );
+
+  const handleCopyActiveAddress = async () => {
+    if (!activeAddress) return;
+    let toCopy = activeAddress;
+    if (activeNetwork.kind === "fortitude" && activeAccount.fortitude) {
+      try {
+        toCopy = await getFortShieldedAddressString(activeAccount.fortitude);
+      } catch {}
+    }
+    await navigator.clipboard.writeText(toCopy);
+    setCopiedAddr(true);
+    setTimeout(() => setCopiedAddr(false), 1600);
+  };
+
+  const handleFortitudeFaucet = async (asset: "FORT" | "FRC20") => {
+    if (!activeAccount.fortitude) {
+      flash("Switch to a dual-chain or Fortitude account to use the Fortitude faucet.");
+      return;
+    }
+    const fortAddr = activeAccount.fortitude.address;
+    setFaucetBusy(true);
+    let recipientToCopy = "";
+    const redirectToGistFaucet = async () => {
+      if (recipientToCopy) {
+        try {
+          await navigator.clipboard.writeText(recipientToCopy);
+        } catch {}
+      }
+      try {
+        window.open(FORTITUDE_WEBSITE_FAUCET_URL, "_blank", "noopener,noreferrer");
+      } catch {}
+      flash(
+        recipientToCopy
+          ? `Faucet now uses GitHub Gist verification. Copied your ${asset === "FORT" ? "forts1 address" : "tFRC20 owner tag"} and opened fortitude.grexie.com.`
+          : "Faucet now uses GitHub Gist verification. Opening fortitude.grexie.com/#faucet."
+      );
+    };
+    try {
+      await ensureFortZkReady();
+      const frc20Contract =
+        asset === "FRC20"
+          ? await resolveLiveFortFrc20Contract(
+              activeNetwork,
+              "fort1hagddr7esupy9sz3f7l3vps8qghdjexvf6nnqyepzmkezvdextgqpqr64k"
+            )
+          : "";
+      recipientToCopy =
+        asset === "FORT"
+          ? await getFortShieldedAddressString(activeAccount.fortitude)
+          : bytesToHex(await getFortShieldedContractTag(activeAccount.fortitude, frc20Contract));
+
+      const info = await getFortitudeFaucetInfo(activeNetwork).catch(() => null);
+      if (shouldRedirectFaucetToGistUi(info)) {
+        await redirectToGistFaucet();
+        return;
+      }
+
+      const res =
+        asset === "FORT"
+          ? await requestFortitudeFaucet(activeNetwork, {
+              asset: "FORT_SHIELDED",
+              shielded_address: await getFortShieldedAddress(activeAccount.fortitude),
+            })
+          : await requestFortitudeFaucet(activeNetwork, {
+              asset: "FRC20",
+              owner_tag_hex: recipientToCopy,
+            });
+      flash(res.message || `Dripped private testnet ${asset}!`);
+      await persistPayload({
+        ...session.payload,
+        activity: [
+          {
+            id: `faucet_${Date.now()}`,
+            ts: Date.now(),
+            chainKey: activeNetwork.key,
+            chainName: activeNetwork.shortName,
+            type: "faucet" as const,
+            summary: `Fortitude Shielded Faucet (${asset})`,
+            amount: asset === "FORT" ? "10" : "1,000",
+            symbol: asset === "FORT" ? "FORT" : "tFRC20",
+            from: fortAddr,
+            txHash: res.tx_hash,
+            status: "confirmed" as const,
+          },
+          ...session.payload.activity,
+        ].slice(0, 80),
+      });
+      setTimeout(() => void refreshBalances(), 2000);
+    } catch (e: any) {
+      const msg = e?.message || "";
+      if (shouldRedirectFaucetToGistUi(null, msg)) {
+        await redirectToGistFaucet();
+      } else {
+        flash(msg || "Faucet request failed (cooldown active?)");
+      }
+    } finally {
+      setFaucetBusy(false);
+    }
+  };
+
+  return (
+    <div className="hp-shell">
+      {/* Top Brand Bar */}
+      <div className="hp-topbar">
+        <div className="hp-brand">
+          <img src="/logo.png" alt="Honeypot logo" />
+          <div>
+            <div className="hp-brand-name">Honeypot</div>
+            <div className="hp-brand-tag">A pot to store your honey</div>
+          </div>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <button
+            className="hp-pill-btn"
+            style={{ fontSize: "0.74rem", padding: "6px 10px" }}
+            onClick={() => setShowWcModal(true)}
+            title="WalletConnect E2E Sessions"
+          >
+            <Link2 size={14} color={wcSessions.length > 0 ? "var(--success)" : "var(--honey)"} />
+            {wcSessions.length > 0 ? `WC (${wcSessions.length})` : "Connect"}
+          </button>
+
+          <button
+            className="hp-theme-btn"
+            onClick={theme.toggle}
+            title={theme.title}
+            aria-label={theme.title}
+          >
+            {theme.resolved === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+          </button>
+
+          <button
+            className="hp-icon-btn"
+            title={session.cloudSynced ? "Encrypted Cloud Backup Synced" : "Seed & Cloud Vault"}
+            onClick={() => setShowSeedVault(true)}
+          >
+            <Cloud size={15} color={session.cloudSynced ? "var(--success)" : "var(--honey)"} />
+          </button>
+
+          <button
+            className="hp-icon-btn"
+            title="Lock Honeypot"
+            onClick={() => {
+              session.prfSecret?.fill(0);
+              setSession(null);
+            }}
+          >
+            <Lock size={15} />
+          </button>
+        </div>
+      </div>
+
+      {toast && (
+        <div
+          className="hp-alert success"
+          style={{ width: "100%", maxWidth: 520, marginBottom: 12 }}
+        >
+          {toast}
+        </div>
+      )}
+
+      {/* Main MetaMask-Style Wallet Card */}
+      <div className="hp-wallet-card">
+        {/* Wallet Header: Network Selector + Account Picker */}
+        <div className="hp-wallet-header">
+          <button className="hp-pill-btn" onClick={() => setShowNetworks(true)}>
+            <span className="hp-dot" style={{ background: activeNetwork.color }} />
+            <span>{activeNetwork.shortName}</span>
+            {activeNetwork.isTestnet && (
+              <span
+                style={{
+                  fontSize: "0.65rem",
+                  fontWeight: 700,
+                  padding: "1px 6px",
+                  borderRadius: 6,
+                  background: "rgba(124,58,237,0.14)",
+                  color: "var(--badge-purple-text)",
+                  border: "1px solid rgba(124,58,237,0.28)",
+                }}
+              >
+                TEST
+              </span>
+            )}
+            <ChevronDown size={14} />
+          </button>
+
+          <button className="hp-pill-btn" onClick={() => setShowAccounts(true)}>
+            <Users size={14} color="#f5a623" />
+            <span>{activeAccount.label}</span>
+            <ChevronDown size={14} />
+          </button>
+
+          <button
+            className="hp-icon-btn"
+            title="24-Word Seed & 12→24 Upgrade"
+            onClick={() => setShowSeedVault(true)}
+          >
+            <KeyRound size={15} />
+          </button>
+        </div>
+
+        {/* Hero Balance Area */}
+        <div className="hp-hero">
+          <div className="hp-balance-usd">
+            {activeNetwork.isTestnet
+              ? `${formatTokenBalance(nativeBal, nativeToken.decimals, 4)} ${nativeToken.symbol}`
+              : `$${totalUsd.toLocaleString(undefined, {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })}`}
+          </div>
+
+          <div className="hp-balance-native">
+            {activeNetwork.isTestnet
+              ? `${activeNetwork.name} • Chain ID ${activeNetwork.chainId}`
+              : `${formatTokenBalance(nativeBal, nativeToken.decimals, 5)} ${nativeToken.symbol} on ${activeNetwork.shortName}`}
+          </div>
+
+          <div>
+            {accountSupportsActiveNetwork ? (
+              <button className="hp-addr-row" onClick={handleCopyActiveAddress} title="Copy shielded address">
+                {activeNetwork.kind === "fortitude" && <Shield size={13} color="var(--fortitude-soft)" />}
+                <span>
+                  {activeNetwork.kind === "fortitude"
+                    ? fortShieldedAddress
+                      ? `${fortShieldedAddress.slice(0, 13)}…${fortShieldedAddress.slice(-8)}`
+                      : "forts1:loading…"
+                    : `${activeAddress.slice(0, 10)}…${activeAddress.slice(-8)}`}
+                </span>
+                {copiedAddr ? <Check size={13} color="var(--success)" /> : <Copy size={13} />}
+              </button>
+            ) : (
+              <div className="hp-alert" style={{ marginTop: 12, marginBottom: 0, textAlign: "center" }}>
+                <strong>{activeAccount.label}</strong> is an imported{" "}
+                {activeAccount.source === "imported-evm" ? "EVM-only" : "Fortitude-only"} key.
+                Switch accounts or networks to use {activeNetwork.shortName}.
+              </div>
+            )}
+          </div>
+
+          {activeNetwork.key === "fortitude-testnet" && (
+            <div style={{ display: "flex", justifyContent: "center", gap: 8, marginTop: 12 }}>
+              <button
+                className="hp-pill-btn"
+                style={{ fontSize: "0.75rem", borderColor: "rgba(155,81,255,0.4)" }}
+                disabled={faucetBusy}
+                onClick={() => handleFortitudeFaucet("FORT")}
+              >
+                <Droplets size={13} color="var(--fortitude-soft)" />
+                {faucetBusy ? "Dripping..." : "Faucet +10 FORT"}
+              </button>
+              <button
+                className="hp-pill-btn"
+                style={{ fontSize: "0.75rem", borderColor: "rgba(155,81,255,0.4)" }}
+                disabled={faucetBusy}
+                onClick={() => handleFortitudeFaucet("FRC20")}
+              >
+                <Droplets size={13} color="var(--fortitude-soft)" />
+                Faucet +tFRC20
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* 5 Primary MetaMask-Style Actions */}
+        <div className="hp-actions-grid">
+          <button
+            className="hp-action-btn"
+            onClick={() => {
+              setSendInitialToken(undefined);
+              setShowSend(true);
+            }}
+          >
+            <span className="hp-action-circle">
+              <ArrowUpRight size={18} />
+            </span>
+            Send
+          </button>
+
+          <button className="hp-action-btn" onClick={() => setShowReceive(true)}>
+            <span className="hp-action-circle">
+              <ArrowDownLeft size={18} />
+            </span>
+            Receive
+          </button>
+
+          <button className="hp-action-btn" onClick={() => setMainTab("swap")}>
+            <span className="hp-action-circle">
+              <ArrowDownUp size={18} />
+            </span>
+            Swap
+          </button>
+
+          <button className="hp-action-btn" onClick={() => setMainTab("bridge")}>
+            <span className="hp-action-circle">
+              <ArrowRightLeft size={18} />
+            </span>
+            Bridge
+          </button>
+
+          <button className="hp-action-btn" onClick={() => setShowWcModal(true)}>
+            <span className="hp-action-circle">
+              <Link2 size={18} />
+            </span>
+            Connect
+          </button>
+        </div>
+
+        {/* Tabs */}
+        <div className="hp-tabs">
+          <button
+            className={`hp-tab ${mainTab === "tokens" ? "active" : ""}`}
+            onClick={() => setMainTab("tokens")}
+          >
+            Tokens
+          </button>
+          <button
+            className={`hp-tab ${mainTab === "swap" ? "active" : ""}`}
+            onClick={() => setMainTab("swap")}
+          >
+            Swap
+          </button>
+          <button
+            className={`hp-tab ${mainTab === "bridge" ? "active" : ""}`}
+            onClick={() => setMainTab("bridge")}
+          >
+            Bridge
+          </button>
+          <button
+            className={`hp-tab ${mainTab === "activity" ? "active" : ""}`}
+            onClick={() => setMainTab("activity")}
+          >
+            Activity
+          </button>
+        </div>
+
+        {/* Tab Body */}
+        <div className="hp-section">
+          {mainTab === "tokens" && (
+            <>
+              <div className="hp-row" style={{ marginBottom: 8 }}>
+                <span className="hp-muted" style={{ fontSize: "0.77rem" }}>
+                  {activeNetwork.name} Assets
+                </span>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    className="hp-pill-btn"
+                    style={{ padding: "4px 9px", fontSize: "0.73rem" }}
+                    onClick={() => void refreshBalances()}
+                  >
+                    <RefreshCw size={12} className={loadingBal ? "spin" : ""} />
+                    Refresh
+                  </button>
+                  <button
+                    className="hp-pill-btn"
+                    style={{ padding: "4px 9px", fontSize: "0.73rem" }}
+                    onClick={() => setShowAddToken((v) => !v)}
+                  >
+                    <Plus size={12} /> Import
+                  </button>
+                </div>
+              </div>
+
+              {showAddToken && (
+                <form
+                  className="hp-card-box"
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!customTokAddr.trim() || !customTokSym.trim()) return;
+                    await persistPayload({
+                      ...session.payload,
+                      customTokens: [
+                        ...session.payload.customTokens,
+                        {
+                          chainKey: activeNetwork.key,
+                          address: customTokAddr.trim(),
+                          symbol: customTokSym.trim().toUpperCase(),
+                          name: customTokSym.trim().toUpperCase(),
+                          decimals: Number(customTokDec) || 18,
+                          kind: activeNetwork.kind === "fortitude" ? "frc20" : "erc20",
+                        },
+                      ],
+                    });
+                    setCustomTokAddr("");
+                    setCustomTokSym("");
+                    setShowAddToken(false);
+                    flash("Custom token added to your encrypted vault.");
+                  }}
+                >
+                  <div className="hp-field">
+                    <label className="hp-label">
+                      Token Contract ({activeNetwork.kind === "fortitude" ? "FRC-20 fort1..." : "ERC-20 0x..."})
+                    </label>
+                    <input
+                      className="hp-input hp-mono"
+                      value={customTokAddr}
+                      onChange={(e) => setCustomTokAddr(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 10 }}>
+                    <input
+                      className="hp-input"
+                      placeholder="Symbol (e.g. UNI)"
+                      value={customTokSym}
+                      onChange={(e) => setCustomTokSym(e.target.value)}
+                      required
+                    />
+                    <input
+                      className="hp-input"
+                      placeholder="Decimals (18)"
+                      value={customTokDec}
+                      onChange={(e) => setCustomTokDec(e.target.value)}
+                    />
+                  </div>
+                  <button className="hp-btn-primary" type="submit" style={{ padding: "9px 14px" }}>
+                    Save Token
+                  </button>
+                </form>
+              )}
+
+              <div>
+                {activeTokens.map((tok) => {
+                  const raw = balances[tok.address] ?? 0n;
+                  const formatted = formatTokenBalance(raw, tok.decimals, 5);
+                  const spot = tok.llamaPriceKey ? prices[tok.llamaPriceKey] ?? 0 : 0;
+                  const usdVal = Number(formatted) * spot;
+                  return (
+                    <div
+                      key={tok.address}
+                      className="hp-token-row"
+                      onClick={() => {
+                        setSendInitialToken(tok);
+                        setShowSend(true);
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 11 }}>
+                        <TokenIcon token={tok} network={activeNetwork} size={38} />
+                        <div>
+                          <div style={{ fontWeight: 650, fontSize: "0.93rem" }}>{tok.name}</div>
+                          <div className="hp-muted" style={{ fontSize: "0.76rem" }}>
+                            {tok.symbol}
+                            {spot > 0 ? ` • $${spot.toLocaleString(undefined, { maximumFractionDigits: 2 })}` : ""}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div style={{ textAlign: "right" }}>
+                        <div className="hp-mono" style={{ fontWeight: 650, fontSize: "0.92rem" }}>
+                          {formatted} {tok.symbol}
+                        </div>
+                        {spot > 0 && (
+                          <div className="hp-muted" style={{ fontSize: "0.75rem" }}>
+                            ${usdVal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+
+          {(mainTab === "swap" || mainTab === "bridge") && (
+            <SwapBridgePanel
+              mode={mainTab}
+              activeNetwork={activeNetwork}
+              account={activeAccount}
+              balances={balances}
+              customTokens={session.payload.customTokens}
+              onTxSubmitted={async (rec) => {
+                await persistPayload({
+                  ...session.payload,
+                  activity: [
+                    {
+                      id: `tx_${Date.now()}`,
+                      ts: Date.now(),
+                      chainKey: rec.chainKey,
+                      chainName: rec.chainName,
+                      type: rec.type,
+                      summary: rec.summary,
+                      amount: rec.amount,
+                      symbol: rec.symbol,
+                      from: activeAccount.evmAddress ?? "",
+                      txHash: rec.txHash,
+                      status: "confirmed" as const,
+                    },
+                    ...session.payload.activity,
+                  ].slice(0, 80),
+                });
+                flash(`${rec.summary} broadcast!`);
+                setTimeout(() => void refreshBalances(), 3000);
+              }}
+            />
+          )}
+
+          {mainTab === "activity" && (
+            <>
+              {session.payload.activity.length === 0 ? (
+                <div className="hp-card-box hp-muted" style={{ textAlign: "center", fontSize: "0.83rem" }}>
+                  <ActivityIcon size={20} style={{ marginBottom: 6, opacity: 0.6 }} />
+                  <div>No transactions recorded in this Honeypot yet.</div>
+                </div>
+              ) : (
+                session.payload.activity.map((ev) => {
+                  const net = findNetwork(ev.chainKey, allNetworks);
+                  return (
+                    <div key={ev.id} className="hp-card-box">
+                      <div className="hp-row" style={{ marginBottom: 4 }}>
+                        <strong style={{ fontSize: "0.85rem" }}>{ev.summary}</strong>
+                        <span className="hp-badge green">{ev.chainName}</span>
+                      </div>
+                      <div className="hp-row hp-muted" style={{ fontSize: "0.74rem" }}>
+                        <span>{new Date(ev.ts).toLocaleString()}</span>
+                        {ev.txHash && net && (
+                          <a
+                            href={`${net.explorerUrl}/tx/${ev.txHash}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{ display: "inline-flex", alignItems: "center", gap: 3 }}
+                          >
+                            {ev.txHash.slice(0, 10)}… <ExternalLink size={11} />
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Footer */}
+      <div className="hp-footer">
+        <span>Honeypot by Grexie</span>
+        <a href="/dapp" target="_blank" rel="noreferrer">
+          dApp WalletConnect Tester ↗
+        </a>
+        <a href="https://fortitude.grexie.com" target="_blank" rel="noreferrer">
+          Fortitude Testnet ↗
+        </a>
+        <a href="https://grexie.com" target="_blank" rel="noreferrer">
+          grexie.com
+        </a>
+      </div>
+
+      {/* Network Switcher Modal */}
+      {showNetworks && (
+        <div className="hp-modal-backdrop" onClick={() => setShowNetworks(false)}>
+          <div className="hp-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="hp-modal-header">
+              <div className="hp-modal-title">Select Network</div>
+              <button className="hp-icon-btn" onClick={() => setShowNetworks(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="hp-modal-body">
+              <div className="hp-row" style={{ marginBottom: 12 }}>
+                <IosSwitch
+                  checked={session.payload.showTestnets}
+                  onChange={(checked) =>
+                    void persistPayload({
+                      ...session.payload,
+                      showTestnets: checked,
+                    })
+                  }
+                  label="Show test networks"
+                />
+                <button
+                  className="hp-pill-btn"
+                  style={{ fontSize: "0.74rem", padding: "4px 9px" }}
+                  onClick={() => setShowAddNet((v) => !v)}
+                >
+                  <Plus size={12} /> Custom
+                </button>
+              </div>
+
+              {showAddNet && (
+                <form
+                  className="hp-card-box"
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const cid = Number(customNetChainId);
+                    if (!customNetName.trim() || !cid || !customNetRpc.startsWith("https://")) {
+                      flash("Enter a name, numeric chain ID, and HTTPS RPC URL.");
+                      return;
+                    }
+                    const key = `custom-${cid}-${Date.now()}`;
+                    await persistPayload({
+                      ...session.payload,
+                      customNetworks: [
+                        ...session.payload.customNetworks,
+                        {
+                          key,
+                          name: customNetName.trim(),
+                          chainId: cid,
+                          symbol: customNetSym.trim() || "ETH",
+                          rpcUrl: customNetRpc.trim(),
+                          explorerUrl: "https://etherscan.io",
+                          isTestnet: customNetTestnet,
+                          kind: "evm",
+                        },
+                      ],
+                      activeChainKey: key,
+                    });
+                    setShowAddNet(false);
+                    setShowNetworks(false);
+                  }}
+                >
+                  <div className="hp-field">
+                    <input
+                      className="hp-input"
+                      placeholder="Network Name"
+                      value={customNetName}
+                      onChange={(e) => setCustomNetName(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+                    <input
+                      className="hp-input"
+                      placeholder="Chain ID"
+                      value={customNetChainId}
+                      onChange={(e) => setCustomNetChainId(e.target.value)}
+                      required
+                    />
+                    <input
+                      className="hp-input"
+                      placeholder="Symbol (ETH)"
+                      value={customNetSym}
+                      onChange={(e) => setCustomNetSym(e.target.value)}
+                    />
+                  </div>
+                  <div className="hp-field">
+                    <input
+                      className="hp-input"
+                      placeholder="https://rpc.example.com"
+                      value={customNetRpc}
+                      onChange={(e) => setCustomNetRpc(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div style={{ marginBottom: 10 }}>
+                    <IosSwitch
+                      checked={customNetTestnet}
+                      onChange={setCustomNetTestnet}
+                      label="Testnet"
+                    />
+                  </div>
+                  <button className="hp-btn-primary" type="submit" style={{ padding: "9px 14px" }}>
+                    Add &amp; Switch
+                  </button>
+                </form>
+              )}
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                {visibleNetworks.map((net) => {
+                  const selected = net.key === activeNetwork.key;
+                  return (
+                    <button
+                      key={net.key}
+                      className="hp-card-box hp-row"
+                      style={{
+                        marginBottom: 0,
+                        cursor: "pointer",
+                        width: "100%",
+                        borderColor: selected ? "var(--honey)" : "var(--border)",
+                        background: selected ? "rgba(245,166,35,0.1)" : "rgba(255,255,255,0.025)",
+                      }}
+                      onClick={async () => {
+                        await persistPayload({ ...session.payload, activeChainKey: net.key });
+                        setShowNetworks(false);
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                        <span className="hp-dot" style={{ background: net.color, width: 10, height: 10 }} />
+                        <div style={{ textAlign: "left" }}>
+                          <div style={{ fontWeight: 650, fontSize: "0.9rem" }}>{net.name}</div>
+                          <div className="hp-muted" style={{ fontSize: "0.73rem" }}>
+                            {net.symbol} • Chain ID {net.chainId}
+                            {net.kind === "fortitude" ? " • Post-Quantum ML-DSA-65" : ""}
+                          </div>
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        {net.isTestnet && <span className="hp-badge purple">Testnet</span>}
+                        {selected && <Check size={16} color="#f5a623" />}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Accounts Modal */}
+      {showAccounts && (
+        <AccountsModal
+          accounts={derivedAccounts}
+          activeAccountId={activeAccount.id}
+          onSelect={(id) => void persistPayload({ ...session.payload, activeAccountId: id })}
+          onCreateAccount={(label, customEvmPath) => {
+            const primaryIndices = session.payload.accounts
+              .filter((a) => a.source === (session.payload.wordCount === 24 ? "primary24" : "legacy12"))
+              .map((a) => a.index);
+            const nextIdx = primaryIndices.length ? Math.max(...primaryIndices) + 1 : 0;
+            const src = session.payload.wordCount === 24 ? "primary24" : "legacy12";
+            void persistPayload({
+              ...session.payload,
+              accounts: [
+                ...session.payload.accounts,
+                { index: nextIdx, label, source: src, customEvmPath },
+              ],
+              activeAccountId: `${src}:${nextIdx}`,
+            });
+            flash(`Derived ${label} (EVM + Fortitude BIP-44) & synced backup.`);
+          }}
+          onImportEvmKey={(label, privateKeyHex) => {
+            const id = `evm_${Date.now()}`;
+            void persistPayload({
+              ...session.payload,
+              importedKeys: [
+                ...(session.payload.importedKeys ?? []),
+                { id, label, kind: "evm", privateKeyHex, importedAt: Date.now() },
+              ],
+              activeAccountId: `imp_evm:${id}`,
+            });
+            flash(`Imported EVM key "${label}" into encrypted vault.`);
+          }}
+          onImportFortKey={(label, keyHex) => {
+            const id = `fort_${Date.now()}`;
+            void persistPayload({
+              ...session.payload,
+              importedKeys: [
+                ...(session.payload.importedKeys ?? []),
+                { id, label, kind: "fortitude", privateKeyHex: keyHex, importedAt: Date.now() },
+              ],
+              activeAccountId: `imp_fort:${id}`,
+            });
+            flash(`Imported Fortitude key "${label}" into encrypted vault.`);
+          }}
+          onImportSeedWallet={(label, mnemonic, wordCount) => {
+            const id = `seed_${Date.now()}`;
+            void persistPayload({
+              ...session.payload,
+              importedWallets: [
+                ...(session.payload.importedWallets ?? []),
+                {
+                  id,
+                  label,
+                  mnemonic,
+                  wordCount,
+                  importedAt: Date.now(),
+                  accountIndices: [0],
+                },
+              ],
+              activeAccountId: `imp_seed:${id}:0`,
+            });
+            flash(`Imported ${wordCount}-word seed wallet "${label}" (EVM + Fortitude).`);
+          }}
+          onDeleteAccount={(acct) => {
+            const remaining = derivedAccounts.filter((a) => a.id !== acct.id);
+            const nextActiveId =
+              session.payload.activeAccountId === acct.id
+                ? remaining[0]?.id ?? "primary24:0"
+                : session.payload.activeAccountId;
+
+            if (acct.source === "imported-evm" || acct.source === "imported-fort") {
+              void persistPayload({
+                ...session.payload,
+                importedKeys: (session.payload.importedKeys ?? []).filter(
+                  (k) => k.id !== acct.walletId
+                ),
+                activeAccountId: nextActiveId,
+              });
+            } else if (acct.source === "imported-seed") {
+              void persistPayload({
+                ...session.payload,
+                importedWallets: (session.payload.importedWallets ?? []).filter(
+                  (w) => w.id !== acct.walletId
+                ),
+                activeAccountId: nextActiveId,
+              });
+            } else if (acct.source === "legacy12" && acct.walletId) {
+              void persistPayload({
+                ...session.payload,
+                accounts: session.payload.accounts.filter(
+                  (a) => !(a.source === "legacy12" && a.legacyId === acct.walletId && a.index === acct.index)
+                ),
+                activeAccountId: nextActiveId,
+              });
+            } else {
+              void persistPayload({
+                ...session.payload,
+                accounts: session.payload.accounts.filter(
+                  (a) => !(a.source === acct.source && !a.legacyId && a.index === acct.index)
+                ),
+                activeAccountId: nextActiveId,
+              });
+            }
+            flash(`Deleted account "${acct.label}".`);
+          }}
+          onClose={() => setShowAccounts(false)}
+        />
+      )}
+
+      {/* Send Modal */}
+      {showSend && (
+        <SendModal
+          network={activeNetwork}
+          account={activeAccount}
+          tokens={activeTokens}
+          balances={balances}
+          initialToken={sendInitialToken}
+          onClose={() => setShowSend(false)}
+          onSuccess={async (rec) => {
+            await persistPayload({
+              ...session.payload,
+              activity: [
+                {
+                  id: `send_${Date.now()}`,
+                  ts: Date.now(),
+                  chainKey: activeNetwork.key,
+                  chainName: activeNetwork.shortName,
+                  type: "send" as const,
+                  summary: `Sent ${rec.amount} ${rec.symbol}`,
+                  amount: rec.amount,
+                  symbol: rec.symbol,
+                  to: rec.to,
+                  from: activeAddress,
+                  txHash: rec.txHash,
+                  status: "confirmed" as const,
+                },
+                ...session.payload.activity,
+              ].slice(0, 80),
+            });
+            flash(`Sent ${rec.amount} ${rec.symbol}! Tx: ${rec.txHash.slice(0, 14)}…`);
+            setTimeout(() => void refreshBalances(), 2500);
+          }}
+        />
+      )}
+
+      {/* Receive Modal */}
+      {showReceive && (
+        <ReceiveModal
+          network={activeNetwork}
+          account={activeAccount}
+          onClose={() => setShowReceive(false)}
+        />
+      )}
+
+      {/* Seed Vault & 12w -> 24w Upgrade Modal */}
+      {showSeedVault && (
+        <SeedVaultModal
+          payload={session.payload}
+          cloudSynced={session.cloudSynced}
+          activeNetwork={activeNetwork}
+          primaryAccount={derivedAccounts[0]}
+          sessionPassphrase={session.passphrase}
+          credentialId={session.credentialId}
+          onUpdatePayload={persistPayload}
+          onRebindPasskey={handleRebindPasskey}
+          onClose={() => setShowSeedVault(false)}
+        />
+      )}
+
+      {/* WalletConnect Sessions Modal */}
+      {showWcModal && (
+        <WalletConnectModal
+          sessions={wcSessions}
+          onPairUri={async (uri) => {
+            if (!wcRef.current) return;
+            await wcRef.current.pairFromUri(uri);
+            setShowWcModal(false);
+          }}
+          onDisconnect={async (topic) => {
+            await wcRef.current?.disconnectSession(topic);
+            flash("Disconnected WalletConnect session.");
+          }}
+          onClose={() => setShowWcModal(false)}
+        />
+      )}
+
+      {/* WalletConnect Incoming Proposal Approval */}
+      {wcProposal && (
+        <WcProposalModal
+          proposal={wcProposal}
+          account={activeAccount}
+          allNetworks={allNetworks}
+          onApprove={async () => {
+            if (!wcRef.current) return;
+            const caipAccounts = wcProposal.requiredChains
+              .map((c) => {
+                if (c.startsWith("fortitude:")) {
+                  const cid = parseFortitudeCaip2(c);
+                  const supported =
+                    cid !== null &&
+                    allNetworks.some(
+                      (n) => n.kind === "fortitude" && n.caip2 === c && n.chainId === cid
+                    );
+                  if (!supported) return null;
+                  return activeAccount.fortitude ? `${c}:${activeAccount.fortitude.address}` : null;
+                }
+                return activeAccount.evmAddress ? `${c}:${activeAccount.evmAddress}` : null;
+              })
+              .filter((x): x is string => Boolean(x));
+            if (caipAccounts.length === 0) {
+              await wcRef.current.rejectProposal(wcProposal);
+              setWcProposal(null);
+              flash("Rejected session: no supported networks for this account.");
+              return;
+            }
+            const s = await wcRef.current.approveProposal(wcProposal, caipAccounts);
+            setWcProposal(null);
+            flash(`Connected to ${s.peer.name} (E2E Code: ${s.safetyCode})`);
+          }}
+          onReject={async () => {
+            await wcRef.current?.rejectProposal(wcProposal);
+            setWcProposal(null);
+          }}
+        />
+      )}
+
+      {/* WalletConnect Incoming Tx / Signature Confirmation */}
+      {wcRequest && (
+        <WcRequestModal
+          key={wcRequest.id}
+          request={wcRequest}
+          account={activeAccount}
+          activeNetwork={activeNetwork}
+          allNetworks={allNetworks}
+          onConfirm={handleConfirmWcRequest}
+          onReject={async () => {
+            const rejectedId = wcRequest.id;
+            await wcRef.current?.respondToRequest(wcRequest, {
+              error: { code: 4001, message: "User rejected request in Honeypot Wallet" },
+            });
+            setWcRequestQueue((prev) => prev.filter((item) => item.id !== rejectedId));
+          }}
+        />
+      )}
+    </div>
+  );
+};
+
+export default App;

@@ -1,0 +1,201 @@
+/**
+ * Honeypot — Curated Token Registry & Public Asset Icon Resolution
+ * across Ethereum, BSC, Base, Polygon, Arbitrum, Optimism, Avalanche & Fortitude
+ */
+
+import { getAddress } from "viem";
+
+export interface TokenConfig {
+  chainKey: string;
+  address: string; // "native" for native coin, 0x... for ERC-20, fort1... for FRC-20
+  symbol: string;
+  name: string;
+  decimals: number;
+  kind: "native" | "erc20" | "frc20";
+  llamaPriceKey?: string;
+  color: string;
+  iconUrl?: string;
+  lifiAddress?: string; // 0x0000000000000000000000000000000000000000 for native in LI.FI
+}
+
+export const NATIVE_ZERO = "0x0000000000000000000000000000000000000000";
+
+const TW_BASE = "https://raw.githubusercontent.com/trustwallet/assets/master/blockchains";
+const SMOLDAPP_BASE = "https://raw.githubusercontent.com/SmolDapp/tokenAssets/main/tokens";
+
+const CHAIN_KEY_TO_TW_SLUG: Record<string, string> = {
+  "eth-mainnet": "ethereum",
+  "eth-sepolia": "ethereum",
+  "base-mainnet": "base",
+  "base-sepolia": "base",
+  "bsc-mainnet": "smartchain",
+  "bsc-testnet": "smartchain",
+  "polygon-mainnet": "polygon",
+  "polygon-amoy": "polygon",
+  "arbitrum-mainnet": "arbitrum",
+  "optimism-mainnet": "optimism",
+  "avax-mainnet": "avalanchec",
+};
+
+const CHAIN_ID_TO_TW_SLUG: Record<number, string> = {
+  1: "ethereum",
+  11155111: "ethereum",
+  8453: "base",
+  84532: "base",
+  56: "smartchain",
+  97: "smartchain",
+  137: "polygon",
+  80002: "polygon",
+  42161: "arbitrum",
+  10: "optimism",
+  43114: "avalanchec",
+};
+
+export const DEFAULT_TOKENS: TokenConfig[] = [
+  // Ethereum Mainnet
+  { chainKey: "eth-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "ETH", name: "Ether", decimals: 18, kind: "native", llamaPriceKey: "coingecko:ethereum", color: "#627eea", iconUrl: `${TW_BASE}/ethereum/info/logo.png` },
+  { chainKey: "eth-mainnet", address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", symbol: "USDC", name: "USD Coin", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca" },
+  { chainKey: "eth-mainnet", address: "0xdAC17F958D2ee523a2206206994597C13D831ec7", symbol: "USDT", name: "Tether USD", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:tether", color: "#26a17b" },
+  { chainKey: "eth-mainnet", address: "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599", symbol: "WBTC", name: "Wrapped BTC", decimals: 8, kind: "erc20", llamaPriceKey: "coingecko:wrapped-bitcoin", color: "#f7931a" },
+  { chainKey: "eth-mainnet", address: "0x6B175474E89094C44Da98b954EedeAC495271d0F", symbol: "DAI", name: "Dai Stablecoin", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:dai", color: "#f5ac37" },
+
+  // Base
+  { chainKey: "base-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "ETH", name: "Ether", decimals: 18, kind: "native", llamaPriceKey: "coingecko:ethereum", color: "#0052ff", iconUrl: `${TW_BASE}/ethereum/info/logo.png` },
+  { chainKey: "base-mainnet", address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", symbol: "USDC", name: "USD Coin", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca" },
+  { chainKey: "base-mainnet", address: "0x4200000000000000000000000000000000000006", symbol: "WETH", name: "Wrapped Ether", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:weth", color: "#627eea" },
+  { chainKey: "base-mainnet", address: "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf", symbol: "cbBTC", name: "Coinbase Wrapped BTC", decimals: 8, kind: "erc20", llamaPriceKey: "coingecko:coinbase-wrapped-btc", color: "#f7931a" },
+
+  // BSC
+  { chainKey: "bsc-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "BNB", name: "BNB", decimals: 18, kind: "native", llamaPriceKey: "coingecko:binancecoin", color: "#f0b90b", iconUrl: `${TW_BASE}/smartchain/info/logo.png` },
+  { chainKey: "bsc-mainnet", address: "0x55d398326f99059fF775485246999027B3197955", symbol: "USDT", name: "Tether USD", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:tether", color: "#26a17b" },
+  { chainKey: "bsc-mainnet", address: "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", symbol: "USDC", name: "USD Coin", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca" },
+  { chainKey: "bsc-mainnet", address: "0x2170Ed0880ac9A755fd29B2688956BD959F933F8", symbol: "ETH", name: "Binance-Peg ETH", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:ethereum", color: "#627eea" },
+
+  // Polygon
+  { chainKey: "polygon-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "POL", name: "POL (ex-MATIC)", decimals: 18, kind: "native", llamaPriceKey: "coingecko:polygon-ecosystem-token", color: "#8247e5", iconUrl: `${TW_BASE}/polygon/info/logo.png` },
+  { chainKey: "polygon-mainnet", address: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", symbol: "USDC", name: "USD Coin", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca" },
+  { chainKey: "polygon-mainnet", address: "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", symbol: "USDT", name: "Tether USD", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:tether", color: "#26a17b" },
+  { chainKey: "polygon-mainnet", address: "0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619", symbol: "WETH", name: "Wrapped Ether", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:weth", color: "#627eea" },
+
+  // Arbitrum
+  { chainKey: "arbitrum-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "ETH", name: "Ether", decimals: 18, kind: "native", llamaPriceKey: "coingecko:ethereum", color: "#28a0f0", iconUrl: `${TW_BASE}/ethereum/info/logo.png` },
+  { chainKey: "arbitrum-mainnet", address: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", symbol: "USDC", name: "USD Coin", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca" },
+  { chainKey: "arbitrum-mainnet", address: "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", symbol: "USDT", name: "Tether USD", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:tether", color: "#26a17b" },
+  { chainKey: "arbitrum-mainnet", address: "0x912CE59144191C1204E64559FE8253a0e49E6548", symbol: "ARB", name: "Arbitrum", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:arbitrum", color: "#28a0f0" },
+
+  // Optimism
+  { chainKey: "optimism-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "ETH", name: "Ether", decimals: 18, kind: "native", llamaPriceKey: "coingecko:ethereum", color: "#ff0420", iconUrl: `${TW_BASE}/ethereum/info/logo.png` },
+  { chainKey: "optimism-mainnet", address: "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", symbol: "USDC", name: "USD Coin", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca" },
+  { chainKey: "optimism-mainnet", address: "0x4200000000000000000000000000000000000042", symbol: "OP", name: "Optimism", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:optimism", color: "#ff0420" },
+
+  // Avalanche
+  { chainKey: "avax-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "AVAX", name: "Avalanche", decimals: 18, kind: "native", llamaPriceKey: "coingecko:avalanche-2", color: "#e84142", iconUrl: `${TW_BASE}/avalanchec/info/logo.png` },
+  { chainKey: "avax-mainnet", address: "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E", symbol: "USDC", name: "USD Coin", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca" },
+
+  // Fortitude Testnet
+  {
+    chainKey: "fortitude-testnet",
+    address: "native",
+    symbol: "FORT",
+    name: "Fortitude (Testnet)",
+    decimals: 18,
+    kind: "native",
+    color: "#9340ff",
+    iconUrl: "https://grexie.com/brands/fortitude.png",
+  },
+  {
+    chainKey: "fortitude-testnet",
+    address: "fort1hagddr7esupy9sz3f7l3vps8qghdjexvf6nnqyepzmkezvdextgqpqr64k",
+    symbol: "tFRC20",
+    name: "Testnet FRC-20",
+    decimals: 18,
+    kind: "frc20",
+    color: "#c084fc",
+    iconUrl: "https://fortitude.grexie.com/tokens/tfrc20.svg",
+  },
+
+  // EVM Testnets
+  { chainKey: "eth-sepolia", address: "native", lifiAddress: NATIVE_ZERO, symbol: "SepoliaETH", name: "Sepolia Ether", decimals: 18, kind: "native", color: "#627eea", iconUrl: `${TW_BASE}/ethereum/info/logo.png` },
+  { chainKey: "base-sepolia", address: "native", lifiAddress: NATIVE_ZERO, symbol: "ETH", name: "Base Sepolia Ether", decimals: 18, kind: "native", color: "#0052ff", iconUrl: `${TW_BASE}/ethereum/info/logo.png` },
+  { chainKey: "polygon-amoy", address: "native", lifiAddress: NATIVE_ZERO, symbol: "POL", name: "Amoy POL", decimals: 18, kind: "native", color: "#8247e5", iconUrl: `${TW_BASE}/polygon/info/logo.png` },
+  { chainKey: "bsc-testnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "tBNB", name: "BSC Testnet BNB", decimals: 18, kind: "native", color: "#f0b90b", iconUrl: `${TW_BASE}/smartchain/info/logo.png` },
+];
+
+export function toProxiedIconSrc(rawUrl: string): string {
+  const u = rawUrl.trim();
+  if (!u) return "";
+  if (u.startsWith("data:image/") || u.startsWith("/")) return u;
+  if (u.startsWith("https://")) {
+    return `/api/icon?url=${encodeURIComponent(u)}`;
+  }
+  return "";
+}
+
+/**
+ * Returns ordered candidate same-origin/data icon URLs for any native, ERC-20, or FRC-20 token.
+ * Uses TrustWallet Assets + SmolDapp TokenAssets public repositories for ERC-20 tokens, and
+ * contract `iconUrl()` for FRC-20 tokens.
+ */
+export function getTokenIconCandidates(
+  token: TokenConfig,
+  chainId: number,
+  resolvedFrc20IconUrl?: string | null
+): string[] {
+  const rawUrls: string[] = [];
+
+  if (resolvedFrc20IconUrl) {
+    rawUrls.push(resolvedFrc20IconUrl);
+  }
+  if (token.iconUrl) {
+    rawUrls.push(token.iconUrl);
+  }
+
+  if (token.kind === "erc20" && token.address.startsWith("0x")) {
+    const slug = CHAIN_KEY_TO_TW_SLUG[token.chainKey] ?? CHAIN_ID_TO_TW_SLUG[chainId];
+    let checksummed = token.address;
+    try {
+      checksummed = getAddress(token.address);
+    } catch {
+      // keep raw address
+    }
+    if (slug) {
+      rawUrls.push(`${TW_BASE}/${slug}/assets/${checksummed}/logo.png`);
+    }
+    rawUrls.push(`${SMOLDAPP_BASE}/${chainId}/${token.address.toLowerCase()}/logo-128.png`);
+  } else if (token.kind === "native") {
+    const slug = CHAIN_KEY_TO_TW_SLUG[token.chainKey] ?? CHAIN_ID_TO_TW_SLUG[chainId];
+    if (slug && rawUrls.length === 0) {
+      rawUrls.push(`${TW_BASE}/${slug}/info/logo.png`);
+    }
+  }
+
+  const out: string[] = [];
+  for (const u of rawUrls) {
+    const proxied = toProxiedIconSrc(u);
+    if (proxied && !out.includes(proxied)) out.push(proxied);
+  }
+  return out;
+}
+
+export function getTokensForChain(
+  chainKey: string,
+  customTokens: {
+    chainKey: string;
+    address: string;
+    symbol: string;
+    name: string;
+    decimals: number;
+    kind: "erc20" | "frc20";
+    iconUrl?: string;
+  }[] = []
+): TokenConfig[] {
+  const base = DEFAULT_TOKENS.filter((t) => t.chainKey === chainKey);
+  const custom = customTokens
+    .filter((t) => t.chainKey === chainKey)
+    .map<TokenConfig>((t) => ({
+      ...t,
+      color: "#d99326",
+    }));
+  const seen = new Set(base.map((t) => t.address.toLowerCase()));
+  return [...base, ...custom.filter((c) => !seen.has(c.address.toLowerCase()))];
+}
