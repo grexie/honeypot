@@ -1,7 +1,7 @@
 /**
  * Honeypot — Native Post-Quantum Fortitude (FORT) Cryptography & Transaction Signing
  *
- * Bit-for-bit compatible with `libfortitude` & Fortitude v0.2.0 Testnet (`chain_id = 4077`):
+ * Bit-for-bit compatible with `libfortitude` & Fortitude v0.5.0 Testnet (`chain_id = 4314`, KoalaBear + Poseidon2):
  * - NIST FIPS 204 ML-DSA-65 signing with domain context `fort:sig:v1`
  * - NIST FIPS 203 ML-KEM-768 shielded viewing key
  * - Bech32m `fort1...` 32-byte addresses (`SHA3-256("fort:addr:v1:" || pubkey)`)
@@ -31,7 +31,7 @@ import {
 } from "libfortitude";
 
 export const FORT_ADDRESS_HRP = "fort";
-export const FORT_TESTNET_CHAIN_ID = 4080;
+export const FORT_TESTNET_CHAIN_ID = 4314;
 export const FORT_DECIMALS = 18;
 export const FORT_SHIELDED_TRANSFER_FEE = 5_000_000n;
 export const FORT_SHIELDED_CALL_FEE = 10_000_000n;
@@ -119,7 +119,7 @@ export function scanFortOwnedNotes(
 
 function requireExplicitFortChainId(chainId: number): number {
   if (!Number.isSafeInteger(chainId) || chainId <= 0) {
-    throw new Error("Explicit positive integer Fortitude chainId is required (fallback to 4080 is disallowed).");
+    throw new Error("Explicit positive integer Fortitude chainId is required (implicit chain fallback is disallowed).");
   }
   return chainId;
 }

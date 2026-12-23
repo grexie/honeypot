@@ -272,7 +272,7 @@ export const SendModal: React.FC<SendModalProps> = ({
               <span className="hp-muted">Proof / Signing</span>
               <span className="hp-mono">
                 {network.kind === "fortitude"
-                  ? "Winterfell FRI ZK-STARK (Shielded V5)"
+                  ? "Plonky3 KoalaBear + Poseidon2 ZK-STARK (v0.5.0)"
                   : "secp256k1 EIP-1559"}
               </span>
             </div>

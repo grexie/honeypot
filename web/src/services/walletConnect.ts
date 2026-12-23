@@ -258,7 +258,7 @@ export class HoneypotWcWalletEngine {
                 description: "WalletConnect E2E dApp",
                 url: "https://honeypot.grexie.com/dapp",
               },
-              requiredChains: dec.requiredChains ?? ["eip155:1", "eip155:8453", "fortitude:4080"],
+              requiredChains: dec.requiredChains ?? ["eip155:1", "eip155:8453", "fortitude:4314"],
               methods: dec.methods ?? [
                 "eth_sendTransaction",
                 "personal_sign",
@@ -463,7 +463,7 @@ export class HoneypotWcDappClient {
   }
 
   async connectAndOpenWalletTab(
-    requiredChains: string[] = ["eip155:1", "eip155:8453", "eip155:11155111", "fortitude:4080"],
+    requiredChains: string[] = ["eip155:1", "eip155:8453", "eip155:11155111", "fortitude:4314"],
     onUri?: (uri: string, walletUrl: string) => void
   ): Promise<WcActiveSession> {
     const symKey = generateSymKeyHex();

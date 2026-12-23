@@ -118,7 +118,7 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
         if path == "/healthz" {
             let u = db::usage();
             let mut s = String::from(
-                r#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"1.1.0","closed_source":true,"runtime":"solid-hosted-wasip2","solid_db":{"rcu":"#,
+                r#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"1.2.0","fortitude_protocol":"v0.5.0-koalabear","closed_source":true,"runtime":"solid-hosted-wasip2","solid_db":{"rcu":"#,
             );
             push_u64(&mut s, u.rcu_consumed as u64);
             s.push_str(r#","wcu":"#);

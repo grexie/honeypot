@@ -464,7 +464,7 @@ export const App: React.FC = () => {
             n.chainId === validation.chainId
         ) ?? undefined;
       if (!validatedNet) {
-        const msg = `Unsupported Fortitude chain: ${req.chainId}. Fallback to 4080 is disallowed.`;
+        const msg = `Unsupported Fortitude chain: ${req.chainId}. Implicit chain fallback is disallowed.`;
         await wcRef.current.respondToRequest(req, { error: { code: 4902, message: msg } });
         popRequest();
         flash(msg);

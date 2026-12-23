@@ -33,7 +33,7 @@ export const DappPlayground: React.FC = () => {
       clientRef.current = client;
       pushLog("Generating ephemeral X25519 keypair + pairing symKey...");
       const s = await client.connectAndOpenWalletTab(
-        ["eip155:1", "eip155:8453", "eip155:11155111", "fortitude:4080"],
+        ["eip155:1", "eip155:8453", "eip155:11155111", "fortitude:4314"],
         (wcUri, url) => {
           setUri(wcUri);
           setWalletUrl(url);
@@ -96,7 +96,7 @@ export const DappPlayground: React.FC = () => {
     try {
       const fortAcct = session.accounts.find((a) => a.startsWith("fortitude:"))?.split(":")[2];
       pushLog("Sending E2E-encrypted fort_signMessage (ML-DSA-65 PQ) to Wallet tab...");
-      const res = await clientRef.current.request<any>("fortitude:4080", "fort_signMessage", [
+      const res = await clientRef.current.request<any>("fortitude:4314", "fort_signMessage", [
         `Fortitude PQ Auth @ ${new Date().toISOString()}`,
         fortAcct,
       ]);

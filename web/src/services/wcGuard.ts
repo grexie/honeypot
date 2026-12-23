@@ -240,7 +240,7 @@ export type FortSignTxValidationResult =
 
 /**
  * Strictly validates a WalletConnect `fort_signTransaction` request before signing.
- * Disallows any fallback to 4080 or mismatched chains, genesis hashes, or RPC networks.
+ * Disallows any implicit fallback to Chain 4314 or mismatched chains, genesis hashes, or RPC networks.
  */
 export function validateFortSignTransactionRequest(input: {
   reqChainId: unknown;
@@ -256,7 +256,7 @@ export function validateFortSignTransactionRequest(input: {
     return {
       ok: false,
       code: 4902,
-      error: `Invalid or missing Fortitude chain identifier: ${String(input.reqChainId ?? "")}. Fallback to 4080 is disallowed.`,
+      error: `Invalid or missing Fortitude chain identifier: ${String(input.reqChainId ?? "")}. Implicit fallback is disallowed.`,
     };
   }
   const reqCaip2 = input.reqChainId.trim();
@@ -276,7 +276,7 @@ export function validateFortSignTransactionRequest(input: {
     return {
       ok: false,
       code: 4902,
-      error: `Unsupported Fortitude chain: ${reqCaip2}. Fallback to 4080 is disallowed.`,
+      error: `Unsupported Fortitude chain: ${reqCaip2}. Implicit fallback is disallowed.`,
     };
   }
 

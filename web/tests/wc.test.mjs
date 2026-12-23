@@ -22,20 +22,23 @@ const {
 const { DEFAULT_NETWORKS } = networks;
 const { parseWcUri } = wcCrypto;
 
-const GENESIS_4080 = "e8896c7584fc1d12fbca2f0710035c8e7207bb75cb21b1171036609b87fdd05f";
-const GENESIS_4080_BYTES = Array.from(Buffer.from(GENESIS_4080, "hex"));
+const GENESIS_4314 = "79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd";
+const GENESIS_4314_BYTES = Array.from(Buffer.from(GENESIS_4314, "hex"));
 const OTHER_GENESIS = "11".repeat(32);
 
-const fort4080 = DEFAULT_NETWORKS.find((n) => n.key === "fortitude-testnet");
-assert.ok(fort4080, "fortitude-testnet must exist in DEFAULT_NETWORKS");
+const fort4314 = DEFAULT_NETWORKS.find((n) => n.key === "fortitude-testnet");
+assert.ok(fort4314, "fortitude-testnet must exist in DEFAULT_NETWORKS");
 
-test("DEFAULT_NETWORKS excludes unlaunched 4134 and 4314", () => {
+test("DEFAULT_NETWORKS exposes v0.5.0 testnet 4314 and excludes unlaunched mainnet 4134 and retired 4080", () => {
+  assert.equal(fort4314.chainId, 4314);
+  assert.equal(fort4314.caip2, "fortitude:4314");
+  assert.equal(fort4314.genesisHash, GENESIS_4314);
   assert.equal(
     DEFAULT_NETWORKS.some((n) => n.kind === "fortitude" && n.chainId === 4134),
     false
   );
   assert.equal(
-    DEFAULT_NETWORKS.some((n) => n.kind === "fortitude" && n.chainId === 4314),
+    DEFAULT_NETWORKS.some((n) => n.kind === "fortitude" && n.chainId === 4080),
     false
   );
 });
@@ -88,13 +91,13 @@ test("extractWcUriFromLocation handles encoded/raw #wc=, #uri=, legacy ?wc=, ?ur
 });
 
 test("parseFortitudeCaip2 and normalizeGenesisHash are strict", () => {
-  assert.equal(parseFortitudeCaip2("fortitude:4080"), 4080);
-  assert.equal(parseFortitudeCaip2("fortitude:04080"), null);
+  assert.equal(parseFortitudeCaip2("fortitude:4314"), 4314);
+  assert.equal(parseFortitudeCaip2("fortitude:04314"), null);
   assert.equal(parseFortitudeCaip2("eip155:1"), null);
   assert.equal(parseFortitudeCaip2("fortitude:abc"), null);
-  assert.equal(normalizeGenesisHash(GENESIS_4080), GENESIS_4080);
-  assert.equal(normalizeGenesisHash("0x" + GENESIS_4080.toUpperCase()), GENESIS_4080);
-  assert.equal(normalizeGenesisHash(GENESIS_4080_BYTES), GENESIS_4080);
+  assert.equal(normalizeGenesisHash(GENESIS_4314), GENESIS_4314);
+  assert.equal(normalizeGenesisHash("0x" + GENESIS_4314.toUpperCase()), GENESIS_4314);
+  assert.equal(normalizeGenesisHash(GENESIS_4314_BYTES), GENESIS_4314);
   assert.equal(normalizeGenesisHash("deadbeef"), null);
 });
 
@@ -103,72 +106,72 @@ test("validateFortSignTransactionRequest full security matrix", () => {
     to: "fort1recipient",
     value: "100",
     data: [],
-    chain_id: 4080,
-    genesis_hash: GENESIS_4080,
-    rpc_url: fort4080.rpcUrl,
+    chain_id: 4314,
+    genesis_hash: GENESIS_4314,
+    rpc_url: fort4314.rpcUrl,
     gas_limit: 500_000,
   };
 
   // Exact match via /status
   const okStatus = validateFortSignTransactionRequest({
-    reqChainId: "fortitude:4080",
-    sessionChains: ["fortitude:4080"],
+    reqChainId: "fortitude:4314",
+    sessionChains: ["fortitude:4314"],
     txObj: baseTx,
     allNetworks: DEFAULT_NETWORKS,
-    activeNetwork: fort4080,
-    liveStatus: { chain_id: 4080, genesis_hash: GENESIS_4080 },
+    activeNetwork: fort4314,
+    liveStatus: { chain_id: 4314, genesis_hash: GENESIS_4314 },
   });
   assert.equal(okStatus.ok, true);
   if (okStatus.ok) {
-    assert.equal(okStatus.chainId, 4080);
-    assert.equal(okStatus.genesisHash, GENESIS_4080);
+    assert.equal(okStatus.chainId, 4314);
+    assert.equal(okStatus.genesisHash, GENESIS_4314);
   }
 
   // Exact match via /finality/latest byte-array fallback
   const okFinality = validateFortSignTransactionRequest({
-    reqChainId: "fortitude:4080",
-    sessionChains: ["fortitude:4080"],
+    reqChainId: "fortitude:4314",
+    sessionChains: ["fortitude:4314"],
     txObj: baseTx,
     allNetworks: DEFAULT_NETWORKS,
-    activeNetwork: fort4080,
-    liveStatus: { chain_id: 4080 },
-    liveFinality: { chain_id: 4080, genesis_hash: GENESIS_4080_BYTES },
+    activeNetwork: fort4314,
+    liveStatus: { chain_id: 4314 },
+    liveFinality: { chain_id: 4314, genesis_hash: GENESIS_4314_BYTES },
   });
   assert.equal(okFinality.ok, true);
 
-  // Reject unlaunched 4134 and 4314
-  for (const chain of ["fortitude:4134", "fortitude:4314"]) {
+  // Reject unlaunched mainnet 4134 and retired legacy testnet 4080
+  for (const chain of ["fortitude:4134", "fortitude:4080"]) {
     const res = validateFortSignTransactionRequest({
       reqChainId: chain,
       sessionChains: [chain],
       txObj: { ...baseTx, chain_id: Number(chain.split(":")[1]) },
       allNetworks: DEFAULT_NETWORKS,
-      activeNetwork: fort4080,
-      liveStatus: { chain_id: 4080, genesis_hash: GENESIS_4080 },
+      activeNetwork: fort4314,
+      liveStatus: { chain_id: 4314, genesis_hash: GENESIS_4314 },
     });
     assert.equal(res.ok, false);
   }
 
   // Reject missing / malformed reqChainId
-  for (const badChain of [undefined, "", "4080", "eip155:4080", "fortitude:0"]) {
+  for (const badChain of [undefined, "", "4314", "eip155:4314", "fortitude:0"]) {
     const res = validateFortSignTransactionRequest({
       reqChainId: badChain,
       txObj: baseTx,
       allNetworks: DEFAULT_NETWORKS,
-      activeNetwork: fort4080,
-      liveStatus: { chain_id: 4080, genesis_hash: GENESIS_4080 },
+      activeNetwork: fort4314,
+      liveStatus: { chain_id: 4314, genesis_hash: GENESIS_4314 },
     });
     assert.equal(res.ok, false);
   }
 
   // Reject unauthorized sessionChains
   const unauth = validateFortSignTransactionRequest({
-    reqChainId: "fortitude:4080",
+    reqChainId: "fortitude:4314",
     sessionChains: ["eip155:1"],
     txObj: baseTx,
     allNetworks: DEFAULT_NETWORKS,
-    activeNetwork: fort4080,
-    liveStatus: { chain_id: 4080, genesis_hash: GENESIS_4080 },
+    activeNetwork: fort4314,
+    liveStatus: { chain_id: 4314, genesis_hash: GENESIS_4314 },
   });
   assert.equal(unauth.ok, false);
   if (!unauth.ok) assert.equal(unauth.code, 4100);
@@ -176,23 +179,23 @@ test("validateFortSignTransactionRequest full security matrix", () => {
   // Reject active network mismatch
   const eth = DEFAULT_NETWORKS.find((n) => n.key === "eth-mainnet");
   const activeMismatch = validateFortSignTransactionRequest({
-    reqChainId: "fortitude:4080",
-    sessionChains: ["fortitude:4080"],
+    reqChainId: "fortitude:4314",
+    sessionChains: ["fortitude:4314"],
     txObj: baseTx,
     allNetworks: DEFAULT_NETWORKS,
     activeNetwork: eth,
-    liveStatus: { chain_id: 4080, genesis_hash: GENESIS_4080 },
+    liveStatus: { chain_id: 4314, genesis_hash: GENESIS_4314 },
   });
   assert.equal(activeMismatch.ok, false);
 
   // Reject txObj.chain_id mismatch
   const txChainMismatch = validateFortSignTransactionRequest({
-    reqChainId: "fortitude:4080",
-    sessionChains: ["fortitude:4080"],
+    reqChainId: "fortitude:4314",
+    sessionChains: ["fortitude:4314"],
     txObj: { ...baseTx, chain_id: 4134 },
     allNetworks: DEFAULT_NETWORKS,
-    activeNetwork: fort4080,
-    liveStatus: { chain_id: 4080, genesis_hash: GENESIS_4080 },
+    activeNetwork: fort4314,
+    liveStatus: { chain_id: 4314, genesis_hash: GENESIS_4314 },
   });
   assert.equal(txChainMismatch.ok, false);
 
@@ -200,11 +203,11 @@ test("validateFortSignTransactionRequest full security matrix", () => {
   const { genesis_hash: _drop, ...noGen } = baseTx;
   assert.equal(
     validateFortSignTransactionRequest({
-      reqChainId: "fortitude:4080",
+      reqChainId: "fortitude:4314",
       txObj: noGen,
       allNetworks: DEFAULT_NETWORKS,
-      activeNetwork: fort4080,
-      liveStatus: { chain_id: 4080, genesis_hash: GENESIS_4080 },
+      activeNetwork: fort4314,
+      liveStatus: { chain_id: 4314, genesis_hash: GENESIS_4314 },
     }).ok,
     false
   );
@@ -212,21 +215,21 @@ test("validateFortSignTransactionRequest full security matrix", () => {
   // Reject mismatched genesis_hash vs live / pinned
   assert.equal(
     validateFortSignTransactionRequest({
-      reqChainId: "fortitude:4080",
+      reqChainId: "fortitude:4314",
       txObj: { ...baseTx, genesis_hash: OTHER_GENESIS },
       allNetworks: DEFAULT_NETWORKS,
-      activeNetwork: fort4080,
-      liveStatus: { chain_id: 4080, genesis_hash: GENESIS_4080 },
+      activeNetwork: fort4314,
+      liveStatus: { chain_id: 4314, genesis_hash: GENESIS_4314 },
     }).ok,
     false
   );
   assert.equal(
     validateFortSignTransactionRequest({
-      reqChainId: "fortitude:4080",
+      reqChainId: "fortitude:4314",
       txObj: { ...baseTx, genesis_hash: OTHER_GENESIS },
       allNetworks: DEFAULT_NETWORKS,
-      activeNetwork: fort4080,
-      liveStatus: { chain_id: 4080, genesis_hash: OTHER_GENESIS },
+      activeNetwork: fort4314,
+      liveStatus: { chain_id: 4314, genesis_hash: OTHER_GENESIS },
     }).ok,
     false
   );
@@ -234,21 +237,21 @@ test("validateFortSignTransactionRequest full security matrix", () => {
   // Reject missing / invalid live RPC status
   assert.equal(
     validateFortSignTransactionRequest({
-      reqChainId: "fortitude:4080",
+      reqChainId: "fortitude:4314",
       txObj: baseTx,
       allNetworks: DEFAULT_NETWORKS,
-      activeNetwork: fort4080,
+      activeNetwork: fort4314,
       liveStatus: null,
     }).ok,
     false
   );
   assert.equal(
     validateFortSignTransactionRequest({
-      reqChainId: "fortitude:4080",
+      reqChainId: "fortitude:4314",
       txObj: baseTx,
       allNetworks: DEFAULT_NETWORKS,
-      activeNetwork: fort4080,
-      liveStatus: { chain_id: 4080 },
+      activeNetwork: fort4314,
+      liveStatus: { chain_id: 4314 },
     }).ok,
     false
   );
@@ -256,11 +259,11 @@ test("validateFortSignTransactionRequest full security matrix", () => {
   // Reject txObj.rpc_url mismatch
   assert.equal(
     validateFortSignTransactionRequest({
-      reqChainId: "fortitude:4080",
+      reqChainId: "fortitude:4314",
       txObj: { ...baseTx, rpc_url: "https://evil.example/rpc" },
       allNetworks: DEFAULT_NETWORKS,
-      activeNetwork: fort4080,
-      liveStatus: { chain_id: 4080, genesis_hash: GENESIS_4080 },
+      activeNetwork: fort4314,
+      liveStatus: { chain_id: 4314, genesis_hash: GENESIS_4314 },
     }).ok,
     false
   );

@@ -230,7 +230,7 @@ export const WcProposalModal: React.FC<WcProposalModalProps> = ({
             {unsupportedFortChains.length > 0 && (
               <div className="hp-alert error" style={{ fontSize: "0.74rem", marginBottom: 8 }}>
                 Unsupported Fortitude network(s) ({unsupportedFortChains.join(", ")}) will NOT be
-                authorized or mapped to Chain 4080.
+                authorized or mapped to Chain 4314.
               </div>
             )}
             <div className="hp-muted hp-mono" style={{ fontSize: "0.72rem" }}>
