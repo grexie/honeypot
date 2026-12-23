@@ -153,7 +153,7 @@ export const DEFAULT_NETWORKS: NetworkConfig[] = [
     decimals: 18,
     kind: "fortitude",
     isTestnet: true,
-    rpcUrl: "https://rpc-testnet-v0.1.2.fortitude.grexie.com",
+    rpcUrl: "https://rpc.testnet.fortitude.grexie.com",
     explorerUrl: "https://fortitude.grexie.com",
     genesisHash: "79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd",
     color: "#9340ff",
