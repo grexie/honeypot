@@ -125,17 +125,26 @@ async function publishEncrypted(
 }
 
 async function pollTopic(topic: string, afterSk?: string, relayOrigin = ""): Promise<RelayEnvelope[]> {
-  const res = await fetch(`${relayOrigin}/api/wc/poll`, {
-    method: "POST",
-    credentials: "omit",
-    cache: "no-store",
-    redirect: "error",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ topic, afterSk, limit: 40 }),
-  });
-  if (!res.ok) return [];
-  const data = await res.json();
-  return Array.isArray(data?.messages) ? (data.messages as RelayEnvelope[]) : [];
+  const all: RelayEnvelope[] = [];
+  let cursor = afterSk;
+  for (let page = 0; page < 25; page++) {
+    const res = await fetch(`${relayOrigin}/api/wc/poll`, {
+      method: "POST",
+      credentials: "omit",
+      cache: "no-store",
+      redirect: "error",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ topic, afterSk: cursor, limit: 40 }),
+    });
+    if (!res.ok) break;
+    const data = await res.json();
+    const msgs = Array.isArray(data?.messages) ? (data.messages as RelayEnvelope[]) : [];
+    all.push(...msgs);
+    const nextSk = typeof data?.nextSk === "string" && data.nextSk.length > 0 ? data.nextSk : undefined;
+    if (!nextSk || nextSk === cursor) break;
+    cursor = nextSk;
+  }
+  return all;
 }
 
 async function ackTopic(topic: string, sks: string[], relayOrigin = ""): Promise<void> {

@@ -486,15 +486,16 @@ fn handle_wc_poll(body: &str, out: ResponseOutparam) {
         return;
     };
     let after = json_get_str(body, "afterSk").unwrap_or_default();
-    let limit = json_get_u64(body, "limit").unwrap_or(50).min(100) as u32;
-    let q = db::QueryRequest {
+    let limit = json_get_u64(body, "limit").unwrap_or(50).clamp(1, 100) as u32;
+    let q = db::QueryPageRequest {
         table: TABLE_WC.to_string(),
         pk: prefixed("WC#", &topic),
         sk_prefix: None,
+        after_sk: if after.is_empty() { None } else { Some(after.clone()) },
         limit: Some(limit),
         consistent_read: true,
     };
-    match db::query(&q) {
+    match db::query_page(&q) {
         Ok(res) => {
             let mut resp = String::from(r#"{"messages":["#);
             let mut first = true;
@@ -509,7 +510,13 @@ fn handle_wc_poll(body: &str, out: ResponseOutparam) {
                 first = false;
                 resp.push_str(&it.attributes_json);
             }
-            resp.push_str("]}");
+            resp.push(']');
+            if let Some(next_sk) = res.next_sk {
+                resp.push_str(r#","nextSk":""#);
+                push_json_escaped(&mut resp, &next_sk);
+                resp.push('"');
+            }
+            resp.push('}');
             send_wc_bytes(out, 200, "application/json; charset=utf-8", resp.as_bytes());
         }
         Err(e) => send_wc_err(out, 500, &e),
