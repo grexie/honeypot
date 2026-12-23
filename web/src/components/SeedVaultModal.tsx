@@ -23,6 +23,7 @@ import {
 import { formatTokenBalance, signEvmTransaction } from "../crypto/evm";
 import {
   buildFortShieldedTransfer,
+  ensureFortZkReady,
   getFortShieldedAddressString,
 } from "../crypto/fortitude";
 import {
@@ -37,9 +38,12 @@ import {
   fetchFortConsistentMerklePaths,
   getEvmNativeBalance,
   getEvmTxParams,
+  getFortitudeFinalityLatest,
+  getFortitudeStatus,
   getFortitudeUnspentNotes,
   submitFortitudeTx,
 } from "../services/rpc";
+import { normalizeGenesisHash, resolveLiveFortitudeIdentity } from "../services/wcGuard";
 
 interface SeedVaultModalProps {
   payload: VaultPayload;
@@ -82,8 +86,8 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
   const [passConfirm, setPassConfirm] = useState("");
   const [passBusy, setPassBusy] = useState(false);
 
-  // 12-word import / convert / upgrade state
-  const [import12, setImport12] = useState(payload.wordCount === 12 ? payload.mnemonic : "");
+  // 12-word import / convert / upgrade state (never pre-populate plaintext mnemonic before passphrase verification)
+  const [import12, setImport12] = useState("");
   const [upgradeMode, setUpgradeMode] = useState<"fresh-entropy" | "entropy-extend">(
     "fresh-entropy"
   );
@@ -119,9 +123,23 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
   };
 
   const performCopySeed = async () => {
-    await navigator.clipboard.writeText(payload.mnemonic);
+    const copiedPhrase = payload.mnemonic;
+    await navigator.clipboard.writeText(copiedPhrase);
     setCopied(true);
     setTimeout(() => setCopied(false), 2200);
+    // Auto-clear clipboard after 45 seconds to limit exposure
+    setTimeout(() => {
+      void navigator.clipboard
+        .readText()
+        .then((cur) => {
+          if (cur === copiedPhrase) {
+            return navigator.clipboard.writeText("");
+          }
+        })
+        .catch(() => {
+          void navigator.clipboard.writeText("").catch(() => {});
+        });
+    }, 45_000);
   };
 
   const handleRevealClick = () => {
@@ -259,10 +277,11 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
       });
 
       setPreview24(null);
+      setImport12("");
       setTab("seed");
-      setRevealed(true);
+      setRevealed(false);
       setMessage(
-        "Upgraded to a 256-bit 24-word master seed and re-encrypted your cloud backup! Your imported 12-word account remains accessible under Accounts for balance sweeping."
+        "Upgraded to a 256-bit 24-word master seed and re-encrypted your cloud backup! Use Reveal Words (passphrase-protected) to view your new phrase; your imported 12-word account remains accessible under Accounts for balance sweeping."
       );
     } catch (e: any) {
       setError(e?.message || "Failed to upgrade seed phrase.");
@@ -282,7 +301,31 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
         if (!legacyAcct.fortitude || !primaryAccount.fortitude) {
           throw new Error("Primary account has no Fortitude account to sweep into.");
         }
-        const { notes } = await getFortitudeUnspentNotes(activeNetwork, legacyAcct.fortitude);
+        await ensureFortZkReady();
+        const [{ notes }, status] = await Promise.all([
+          getFortitudeUnspentNotes(activeNetwork, legacyAcct.fortitude),
+          getFortitudeStatus(activeNetwork),
+        ]);
+        const finality = status?.genesis_hash
+          ? undefined
+          : await getFortitudeFinalityLatest(activeNetwork).catch(() => undefined);
+        const identity = resolveLiveFortitudeIdentity(status, finality);
+        if (!identity.ok) {
+          throw new Error(identity.error);
+        }
+        if (identity.chainId !== activeNetwork.chainId) {
+          throw new Error(
+            `Fortitude RPC chain_id (${identity.chainId}) does not match active network (${activeNetwork.chainId}).`
+          );
+        }
+        if (activeNetwork.genesisHash) {
+          const pinned = normalizeGenesisHash(activeNetwork.genesisHash);
+          if (!pinned || pinned !== identity.genesisHash) {
+            throw new Error(
+              "Fortitude RPC genesis_hash does not match Honeypot's pinned network genesis."
+            );
+          }
+        }
         const fee = 5_000_000n;
         const spendable = notes.slice(0, 2);
         const totalIn = spendable.reduce((acc, n) => acc + n.value, 0n);
@@ -297,13 +340,13 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
         );
         const recipientStr = await getFortShieldedAddressString(primaryAccount.fortitude);
         const sendVal = totalIn - fee;
-        const env = await buildFortShieldedTransfer({
+        const env = buildFortShieldedTransfer({
           account: legacyAcct.fortitude,
           spends,
           recipientStr,
           amount: sendVal,
           anchorRoot,
-          chainId: activeNetwork.chainId,
+          chainId: identity.chainId,
         });
         const res = await submitFortitudeTx(activeNetwork, env);
         setMessage(

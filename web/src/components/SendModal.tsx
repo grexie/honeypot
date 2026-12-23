@@ -22,13 +22,15 @@ import {
   broadcastEvmRawTx,
   fetchFortConsistentMerklePaths,
   getEvmTxParams,
+  getFortitudeFinalityLatest,
   getFortitudeStatus,
   getFortitudeUnspentNotes,
   resolveLiveFortFrc20Contract,
   selectFortNotesForSpend,
   submitFortitudeTx,
 } from "../services/rpc";
-import type { TokenConfig } from "../services/tokens";
+import { DEFAULT_FORT_TFRC20_ADDR, type TokenConfig } from "../services/tokens";
+import { normalizeGenesisHash, resolveLiveFortitudeIdentity } from "../services/wcGuard";
 
 interface SendModalProps {
   network: NetworkConfig;
@@ -104,9 +106,29 @@ export const SendModal: React.FC<SendModalProps> = ({
         await ensureFortZkReady();
         const [{ notes }, status] = await Promise.all([
           getFortitudeUnspentNotes(network, account.fortitude),
-          getFortitudeStatus(network).catch(() => ({ chain_id: network.chainId })),
+          getFortitudeStatus(network),
         ]);
-        const liveChainId = Number(status?.chain_id || network.chainId);
+        const finality = status?.genesis_hash
+          ? undefined
+          : await getFortitudeFinalityLatest(network).catch(() => undefined);
+        const identity = resolveLiveFortitudeIdentity(status, finality);
+        if (!identity.ok) {
+          throw new Error(identity.error);
+        }
+        if (identity.chainId !== network.chainId) {
+          throw new Error(
+            `Fortitude RPC chain_id (${identity.chainId}) does not match selected network (${network.chainId}).`
+          );
+        }
+        if (network.genesisHash) {
+          const pinned = normalizeGenesisHash(network.genesisHash);
+          if (!pinned || pinned !== identity.genesisHash) {
+            throw new Error(
+              "Fortitude RPC genesis_hash does not match Honeypot's pinned network genesis."
+            );
+          }
+        }
+        const liveChainId = identity.chainId;
         const isNative = token.kind === "native";
 
         if (isNative) {
@@ -125,7 +147,10 @@ export const SendModal: React.FC<SendModalProps> = ({
           onClose();
           return;
         } else {
-          const liveContract = await resolveLiveFortFrc20Contract(network, token.address);
+          const liveContract =
+            token.address.toLowerCase() === DEFAULT_FORT_TFRC20_ADDR.toLowerCase()
+              ? await resolveLiveFortFrc20Contract(network, token.address)
+              : token.address;
           const chosen = selectFortNotesForSpend(notes, FORT_SHIELDED_CALL_FEE);
           const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(network, chosen);
           const env = buildFortShieldedFrc20Transfer({
@@ -272,7 +297,7 @@ export const SendModal: React.FC<SendModalProps> = ({
               <span className="hp-muted">Proof / Signing</span>
               <span className="hp-mono">
                 {network.kind === "fortitude"
-                  ? "Plonky3 KoalaBear + Poseidon2 ZK-STARK (v0.5.0)"
+                  ? "Plonky3 KoalaBear + Poseidon2 ZK-STARK (v0.5.1)"
                   : "secp256k1 EIP-1559"}
               </span>
             </div>

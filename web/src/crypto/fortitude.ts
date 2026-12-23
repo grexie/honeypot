@@ -1,7 +1,7 @@
 /**
  * Honeypot — Native Post-Quantum Fortitude (FORT) Cryptography & Transaction Signing
  *
- * Bit-for-bit compatible with `libfortitude` & Fortitude v0.5.0 Testnet (`chain_id = 4314`, KoalaBear + Poseidon2):
+ * Bit-for-bit compatible with `libfortitude` & Fortitude v0.5.1 Testnet (`chain_id = 4314`, KoalaBear + Poseidon2):
  * - NIST FIPS 204 ML-DSA-65 signing with domain context `fort:sig:v1`
  * - NIST FIPS 203 ML-KEM-768 shielded viewing key
  * - Bech32m `fort1...` 32-byte addresses (`SHA3-256("fort:addr:v1:" || pubkey)`)
@@ -53,6 +53,13 @@ export function toLibFortitudeWallet(account: FortitudeAccount): any {
   return {
     address: account.address,
     spendKey: account.spendKey,
+    assertNotZeroized() {
+      let nonzero = 0;
+      for (let i = 0; i < account.spendKey.length; i++) nonzero |= account.spendKey[i];
+      if (account.spendKey.length !== 32 || nonzero === 0) {
+        throw new Error("Fortitude wallet has been zeroized");
+      }
+    },
     viewing: {
       encapsulationKey: account.viewingEk,
       decapsulationKey: account.viewingDk,
@@ -199,6 +206,7 @@ const td = new TextDecoder();
 
 const ADDR_DOMAIN_SEP = te.encode("fort:addr:v1:");
 const FORT_SIG_CONTEXT = te.encode("fort:sig:v1");
+const FORT_MSG_DOMAIN_SEP = te.encode("fort:msg:v1:");
 const SPEND_PK_DOMAIN = te.encode("fort:spend-pk:v1:");
 const PUB_CALLTAG_DOMAIN = te.encode("fort:pub-calltag:v1:");
 const TX_BODY_V3_DOMAIN = te.encode("fort:tx:body:v3:");
@@ -222,7 +230,6 @@ export interface FortitudeAccount {
   viewingDk: Uint8Array;
   spendKey: Uint8Array;
   spendPk: Uint8Array;
-  shieldedPaymentAddress: ShieldedPaymentAddress;
 }
 
 export interface FortStateKey {
@@ -358,12 +365,6 @@ export function deriveFortitudeFromMaster32(
   const address = encodeFortAddress(addressBytes);
   const spendPk = sha3_256(concatBytes(SPEND_PK_DOMAIN, spendKey));
 
-  const shieldedPaymentAddress: ShieldedPaymentAddress = {
-    display_id: encodeFortAddress(deriveFortAddressBytes(kem.publicKey)),
-    spend_pk: Array.from(spendPk),
-    viewing_ek: Array.from(kem.publicKey),
-  };
-
   return {
     accountIndex,
     address,
@@ -374,13 +375,18 @@ export function deriveFortitudeFromMaster32(
     viewingDk: kem.secretKey,
     spendKey,
     spendPk,
-    shieldedPaymentAddress,
   };
 }
 
 export function signMlDsa65(secretKey: Uint8Array, msg: Uint8Array): Uint8Array {
   const framed = getMessage(msg, FORT_SIG_CONTEXT);
   return ml_dsa65.internal.sign(secretKey, framed, new Uint8Array(32));
+}
+
+/** Domain-separated off-chain message signing so user messages can never collide with protocol digests. */
+export function signFortMessage(secretKey: Uint8Array, message: string | Uint8Array): Uint8Array {
+  const raw = typeof message === "string" ? te.encode(message) : message;
+  return signMlDsa65(secretKey, concatBytes(FORT_MSG_DOMAIN_SEP, raw));
 }
 
 function encodeStateKeys(keys: FortStateKey[]): Uint8Array {
@@ -577,11 +583,6 @@ export function importFortitudeFromKeyInput(rawInput: string): {
       viewingDk: kem.secretKey,
       spendKey,
       spendPk,
-      shieldedPaymentAddress: {
-        display_id: encodeFortAddress(deriveFortAddressBytes(kem.publicKey)),
-        spend_pk: Array.from(spendPk),
-        viewing_ek: Array.from(kem.publicKey),
-      },
     };
     return {
       account,

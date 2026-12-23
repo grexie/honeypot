@@ -19,6 +19,8 @@ export interface TokenConfig {
 }
 
 export const NATIVE_ZERO = "0x0000000000000000000000000000000000000000";
+export const DEFAULT_FORT_TFRC20_ADDR =
+  "fort1hagddr7esupy9sz3f7l3vps8qghdjexvf6nnqyepzmkezvdextgqpqr64k";
 
 const TW_BASE = "https://raw.githubusercontent.com/trustwallet/assets/master/blockchains";
 const SMOLDAPP_BASE = "https://raw.githubusercontent.com/SmolDapp/tokenAssets/main/tokens";
@@ -105,7 +107,7 @@ export const DEFAULT_TOKENS: TokenConfig[] = [
   },
   {
     chainKey: "fortitude-testnet",
-    address: "fort1hagddr7esupy9sz3f7l3vps8qghdjexvf6nnqyepzmkezvdextgqpqr64k",
+    address: DEFAULT_FORT_TFRC20_ADDR,
     symbol: "tFRC20",
     name: "Testnet FRC-20",
     decimals: 18,

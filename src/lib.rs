@@ -9,6 +9,7 @@ use alloc::alloc::{GlobalAlloc, Layout};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+use wasi::clocks::wall_clock;
 use wasi::http::outgoing_handler;
 use wasi::http::types::{
     Fields, IncomingRequest, Method, OutgoingBody, OutgoingRequest, OutgoingResponse,
@@ -102,6 +103,9 @@ const FORTITUDE_DEFAULT_RPC: &str = "https://rpc.testnet.fortitude.grexie.com";
 const TABLE_VAULTS: &str = "honeypot_vaults";
 const TABLE_WC: &str = "honeypot_wc";
 const MAX_REQ_BODY: usize = 512 * 1024;
+const MAX_VAULT_BODY: usize = 128 * 1024;
+const MAX_WC_BODY: usize = 32 * 1024;
+const MAX_WC_CIPHERTEXT: usize = 28 * 1024;
 
 struct HoneypotServer;
 
@@ -116,17 +120,14 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
         let path = raw_path.split('?').next().unwrap_or("/");
 
         if path == "/healthz" {
-            let u = db::usage();
-            let mut s = String::from(
-                r#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"1.2.0","fortitude_protocol":"v0.5.0-koalabear","closed_source":true,"runtime":"solid-hosted-wasip2","solid_db":{"rcu":"#,
+            send_bytes(
+                response_out,
+                200,
+                "application/json; charset=utf-8",
+                "no-store",
+                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"1.2.1","fortitude_protocol":"v0.5.1-koalabear","closed_source":true,"runtime":"solid-hosted-wasip2"}"#,
+                false,
             );
-            push_u64(&mut s, u.rcu_consumed as u64);
-            s.push_str(r#","wcu":"#);
-            push_u64(&mut s, u.wcu_consumed as u64);
-            s.push_str(r#","storage_bytes":"#);
-            push_u64(&mut s, u.storage_bytes);
-            s.push_str("}}");
-            send_bytes(response_out, 200, "application/json; charset=utf-8", "no-store", s.as_bytes(), false);
             return;
         }
 
@@ -148,8 +149,32 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 handle_icon_proxy(&raw_path, response_out);
                 return;
             }
-            let body = read_incoming_body(&request, MAX_REQ_BODY);
-            let body_str = core::str::from_utf8(&body).unwrap_or("");
+            let body_cap = if is_wc_relay_path(path) {
+                MAX_WC_BODY
+            } else if path.starts_with("/api/vault/") {
+                MAX_VAULT_BODY
+            } else {
+                MAX_REQ_BODY
+            };
+            let body = match read_incoming_body_checked(&request, body_cap) {
+                Ok(b) => b,
+                Err(()) => {
+                    if is_wc_relay_path(path) {
+                        send_wc_err(response_out, 413, "payload too large");
+                    } else {
+                        send_err(response_out, 413, "payload too large");
+                    }
+                    return;
+                }
+            };
+            let Ok(body_str) = core::str::from_utf8(&body) else {
+                if is_wc_relay_path(path) {
+                    send_wc_err(response_out, 400, "invalid utf-8 body");
+                } else {
+                    send_err(response_out, 400, "invalid utf-8 body");
+                }
+                return;
+            };
             match (method, path) {
                 (Method::Post, "/api/vault/put") => handle_vault_put(body_str, response_out),
                 (Method::Post, "/api/vault/get") => handle_vault_get(body_str, response_out),
@@ -186,7 +211,7 @@ fn serve_static(path: &str, is_head: bool, out: ResponseOutparam) {
         send_bytes(out, 200, "text/html; charset=utf-8", "no-cache", INDEX_HTML, is_head);
         return;
     }
-    let mut url = String::from("http://");
+    let mut url = String::from("https://");
     url.push_str(ASSETS_S3_HOST);
     url.push('/');
     url.push_str(trimmed);
@@ -242,6 +267,78 @@ fn prefixed(p: &str, v: &str) -> String {
     s
 }
 
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn ct_eq_ascii_hex(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..ab.len() {
+        diff |= ab[i].to_ascii_lowercase() ^ bb[i].to_ascii_lowercase();
+    }
+    diff == 0
+}
+
+fn verify_vault_auth(stored_doc: &str, auth_token: Option<&str>) -> Result<bool, &'static str> {
+    let Some(stored_hash) = json_get_str(stored_doc, "authHash") else {
+        return Err("corrupt vault auth record");
+    };
+    if !is_valid_sha256_hex(&stored_hash) {
+        return Err("corrupt vault auth record");
+    }
+    let Some(tok) = auth_token.filter(|t| !t.is_empty()) else {
+        return Ok(false);
+    };
+    Ok(ct_eq_ascii_hex(&sha256_hex(tok.as_bytes()), &stored_hash))
+}
+
+fn verify_index_overwrite_auth(
+    idx_pk: String,
+    target_vault_id: &str,
+    auth_token: Option<&str>,
+    prev_auth_token: Option<&str>,
+) -> Result<(), (u16, &'static str)> {
+    let idx_key = db::KeyValue { pk: idx_pk, sk: Some("VAULT".to_string()) };
+    let existing_idx = match db::get_item(TABLE_VAULTS, &idx_key, true) {
+        Ok(v) => v,
+        Err(_) => return Err((500, "vault storage error")),
+    };
+    let Some(idx_item) = existing_idx else {
+        return Ok(());
+    };
+    let Some(existing_vid) = json_get_str(&idx_item.attributes_json, "vaultId") else {
+        return Err((403, "vault index ownership check failed"));
+    };
+    if existing_vid == target_vault_id {
+        return Ok(());
+    }
+    let old_key = db::KeyValue { pk: prefixed("VAULT#", &existing_vid), sk: Some("LATEST".to_string()) };
+    let old_vault = match db::get_item(TABLE_VAULTS, &old_key, true) {
+        Ok(v) => v,
+        Err(_) => return Err((500, "vault storage error")),
+    };
+    let Some(old_item) = old_vault else {
+        return Ok(());
+    };
+    let ok_cur = verify_vault_auth(&old_item.attributes_json, auth_token)
+        .map_err(|_| (403, "vault auth record invalid"))?;
+    let ok_prev = if !ok_cur && prev_auth_token.is_some() {
+        verify_vault_auth(&old_item.attributes_json, prev_auth_token)
+            .map_err(|_| (403, "vault auth record invalid"))?
+    } else {
+        false
+    };
+    if !ok_cur && !ok_prev {
+        return Err((403, "index already bound to another vault"));
+    }
+    Ok(())
+}
+
 fn handle_vault_put(body: &str, out: ResponseOutparam) {
     let Some(vault_id) = json_get_str(body, "vaultId") else {
         send_err(out, 400, "missing vaultId");
@@ -255,29 +352,72 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
         send_err(out, 400, "missing envelope");
         return;
     };
-    if !validate_id(&vault_id, 128) || auth_hash.len() != 64 {
+    if !validate_id(&vault_id, 128) || !is_valid_sha256_hex(&auth_hash) {
         send_err(out, 400, "invalid vaultId or authHash");
+        return;
+    }
+    if !is_valid_json_object(envelope_raw) {
+        send_err(out, 400, "invalid envelope json");
         return;
     }
 
     let cred_id = json_get_str(body, "credentialId");
     let seed_fp = json_get_str(body, "seedFingerprint");
     let auth_token = json_get_str(body, "authToken");
+    let prev_auth_token = json_get_str(body, "previousAuthToken");
     let updated_at = json_get_u64(body, "updatedAt").unwrap_or(0);
 
     let pk = prefixed("VAULT#", &vault_id);
     let key = db::KeyValue { pk: pk.clone(), sk: Some("LATEST".to_string()) };
 
-    if let Ok(Some(existing)) = db::get_item(TABLE_VAULTS, &key, true) {
-        if let Some(stored_hash) = json_get_str(&existing.attributes_json, "authHash") {
-            let ok = auth_token
-                .as_deref()
-                .map(|t| sha256_hex(t.as_bytes()).eq_ignore_ascii_case(&stored_hash))
-                .unwrap_or(false);
-            if !ok {
+    match db::get_item(TABLE_VAULTS, &key, true) {
+        Ok(Some(existing)) => match verify_vault_auth(&existing.attributes_json, auth_token.as_deref()) {
+            Ok(true) => {}
+            Ok(false) => {
                 send_err(out, 403, "vault auth verification failed");
                 return;
             }
+            Err(msg) => {
+                send_err(out, 403, msg);
+                return;
+            }
+        },
+        Ok(None) => {}
+        Err(_) => {
+            send_err(out, 500, "vault storage error");
+            return;
+        }
+    }
+
+    if let Some(cid) = cred_id.as_deref() {
+        if !validate_id(cid, 256) {
+            send_err(out, 400, "invalid credentialId");
+            return;
+        }
+        if let Err((st, msg)) = verify_index_overwrite_auth(
+            prefixed("CRED#", cid),
+            &vault_id,
+            auth_token.as_deref(),
+            prev_auth_token.as_deref(),
+        ) {
+            send_err(out, st, msg);
+            return;
+        }
+    }
+
+    if let Some(fp) = seed_fp.as_deref() {
+        if !validate_id(fp, 128) {
+            send_err(out, 400, "invalid seedFingerprint");
+            return;
+        }
+        if let Err((st, msg)) = verify_index_overwrite_auth(
+            prefixed("SEEDFP#", fp),
+            &vault_id,
+            auth_token.as_deref(),
+            prev_auth_token.as_deref(),
+        ) {
+            send_err(out, st, msg);
+            return;
         }
     }
 
@@ -295,11 +435,13 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
     push_u64(&mut doc, updated_at);
     doc.push('}');
 
-    if let Err(e) = db::put_item(
+    if db::put_item(
         TABLE_VAULTS,
         &db::Item { pk, sk: Some("LATEST".to_string()), attributes_json: doc },
-    ) {
-        send_err(out, 500, &e);
+    )
+    .is_err()
+    {
+        send_err(out, 500, "vault storage error");
         return;
     }
 
@@ -310,29 +452,25 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
     idx_doc.push('}');
 
     if let Some(cid) = cred_id.as_deref() {
-        if validate_id(cid, 256) {
-            let _ = db::put_item(
-                TABLE_VAULTS,
-                &db::Item {
-                    pk: prefixed("CRED#", cid),
-                    sk: Some("VAULT".to_string()),
-                    attributes_json: idx_doc.clone(),
-                },
-            );
-        }
+        let _ = db::put_item(
+            TABLE_VAULTS,
+            &db::Item {
+                pk: prefixed("CRED#", cid),
+                sk: Some("VAULT".to_string()),
+                attributes_json: idx_doc.clone(),
+            },
+        );
     }
 
     if let Some(fp) = seed_fp.as_deref() {
-        if validate_id(fp, 128) {
-            let _ = db::put_item(
-                TABLE_VAULTS,
-                &db::Item {
-                    pk: prefixed("SEEDFP#", fp),
-                    sk: Some("VAULT".to_string()),
-                    attributes_json: idx_doc,
-                },
-            );
-        }
+        let _ = db::put_item(
+            TABLE_VAULTS,
+            &db::Item {
+                pk: prefixed("SEEDFP#", fp),
+                sk: Some("VAULT".to_string()),
+                attributes_json: idx_doc,
+            },
+        );
     }
 
     let mut resp = String::from(r#"{"ok":true,"vaultId":""#);
@@ -344,13 +482,23 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
 }
 
 fn handle_vault_get(body: &str, out: ResponseOutparam) {
+    let Some(auth_token) = json_get_str(body, "authToken").filter(|t| !t.is_empty()) else {
+        send_err(out, 401, "missing authToken");
+        return;
+    };
+
     let mut vid = json_get_str(body, "vaultId").filter(|s| validate_id(s, 128));
 
     if vid.is_none() {
         if let Some(cid) = json_get_str(body, "credentialId").filter(|s| validate_id(s, 256)) {
             let key = db::KeyValue { pk: prefixed("CRED#", &cid), sk: Some("VAULT".to_string()) };
-            if let Ok(Some(item)) = db::get_item(TABLE_VAULTS, &key, true) {
-                vid = json_get_str(&item.attributes_json, "vaultId");
+            match db::get_item(TABLE_VAULTS, &key, true) {
+                Ok(Some(item)) => vid = json_get_str(&item.attributes_json, "vaultId"),
+                Ok(None) => {}
+                Err(_) => {
+                    send_err(out, 500, "vault storage error");
+                    return;
+                }
             }
         }
     }
@@ -358,8 +506,13 @@ fn handle_vault_get(body: &str, out: ResponseOutparam) {
     if vid.is_none() {
         if let Some(fp) = json_get_str(body, "seedFingerprint").filter(|s| validate_id(s, 128)) {
             let key = db::KeyValue { pk: prefixed("SEEDFP#", &fp), sk: Some("VAULT".to_string()) };
-            if let Ok(Some(item)) = db::get_item(TABLE_VAULTS, &key, true) {
-                vid = json_get_str(&item.attributes_json, "vaultId");
+            match db::get_item(TABLE_VAULTS, &key, true) {
+                Ok(Some(item)) => vid = json_get_str(&item.attributes_json, "vaultId"),
+                Ok(None) => {}
+                Err(_) => {
+                    send_err(out, 500, "vault storage error");
+                    return;
+                }
             }
         }
     }
@@ -372,6 +525,17 @@ fn handle_vault_get(body: &str, out: ResponseOutparam) {
     let key = db::KeyValue { pk: prefixed("VAULT#", &resolved), sk: Some("LATEST".to_string()) };
     match db::get_item(TABLE_VAULTS, &key, true) {
         Ok(Some(item)) => {
+            match verify_vault_auth(&item.attributes_json, Some(&auth_token)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    send_err(out, 403, "vault auth verification failed");
+                    return;
+                }
+                Err(msg) => {
+                    send_err(out, 403, msg);
+                    return;
+                }
+            }
             let doc = &item.attributes_json;
             let cid = json_get_raw(doc, "credentialId").unwrap_or("null");
             let fp = json_get_raw(doc, "seedFingerprint").unwrap_or("null");
@@ -391,7 +555,16 @@ fn handle_vault_get(body: &str, out: ResponseOutparam) {
             send_bytes(out, 200, "application/json; charset=utf-8", "no-store", resp.as_bytes(), false);
         }
         Ok(None) => send_bytes(out, 200, "application/json; charset=utf-8", "no-store", br#"{"found":false}"#, false),
-        Err(e) => send_err(out, 500, &e),
+        Err(_) => send_err(out, 500, "vault storage error"),
+    }
+}
+
+fn delete_index_if_owned(idx_pk: String, owner_vid: &str) {
+    let key = db::KeyValue { pk: idx_pk, sk: Some("VAULT".to_string()) };
+    if let Ok(Some(item)) = db::get_item(TABLE_VAULTS, &key, true) {
+        if json_get_str(&item.attributes_json, "vaultId").as_deref() == Some(owner_vid) {
+            let _ = db::delete_item(TABLE_VAULTS, &key);
+        }
     }
 }
 
@@ -400,32 +573,109 @@ fn handle_vault_delete(body: &str, out: ResponseOutparam) {
         send_err(out, 400, "invalid vaultId");
         return;
     };
-    let Some(tok) = json_get_str(body, "authToken") else {
+    let Some(tok) = json_get_str(body, "authToken").filter(|t| !t.is_empty()) else {
         send_err(out, 400, "missing authToken");
         return;
     };
     let key = db::KeyValue { pk: prefixed("VAULT#", &vid), sk: Some("LATEST".to_string()) };
-    let Ok(Some(existing)) = db::get_item(TABLE_VAULTS, &key, true) else {
-        send_bytes(out, 200, "application/json; charset=utf-8", "no-store", br#"{"ok":true,"deleted":false}"#, false);
-        return;
+    let existing = match db::get_item(TABLE_VAULTS, &key, true) {
+        Ok(Some(item)) => item,
+        Ok(None) => {
+            send_bytes(out, 200, "application/json; charset=utf-8", "no-store", br#"{"ok":true,"deleted":false}"#, false);
+            return;
+        }
+        Err(_) => {
+            send_err(out, 500, "vault storage error");
+            return;
+        }
     };
-    let stored_hash = json_get_str(&existing.attributes_json, "authHash").unwrap_or_default();
-    if !sha256_hex(tok.as_bytes()).eq_ignore_ascii_case(&stored_hash) {
-        send_err(out, 403, "vault auth verification failed");
+    match verify_vault_auth(&existing.attributes_json, Some(&tok)) {
+        Ok(true) => {}
+        Ok(false) => {
+            send_err(out, 403, "vault auth verification failed");
+            return;
+        }
+        Err(msg) => {
+            send_err(out, 403, msg);
+            return;
+        }
+    }
+    if db::delete_item(TABLE_VAULTS, &key).is_err() {
+        send_err(out, 500, "vault storage error");
         return;
     }
-    let _ = db::delete_item(TABLE_VAULTS, &key);
     if let Some(cid) = json_get_str(&existing.attributes_json, "credentialId") {
-        let _ = db::delete_item(
-            TABLE_VAULTS,
-            &db::KeyValue { pk: prefixed("CRED#", &cid), sk: Some("VAULT".to_string()) },
-        );
+        if validate_id(&cid, 256) {
+            delete_index_if_owned(prefixed("CRED#", &cid), &vid);
+        }
+    }
+    if let Some(fp) = json_get_str(&existing.attributes_json, "seedFingerprint") {
+        if validate_id(&fp, 128) {
+            delete_index_if_owned(prefixed("SEEDFP#", &fp), &vid);
+        }
     }
     send_bytes(out, 200, "application/json; charset=utf-8", "no-store", br#"{"ok":true,"deleted":true}"#, false);
 }
 
 fn is_wc_relay_path(path: &str) -> bool {
     matches!(path, "/api/wc/publish" | "/api/wc/poll" | "/api/wc/ack")
+}
+
+fn server_now_ms() -> u64 {
+    let dt = wall_clock::now();
+    dt.seconds.saturating_mul(1000).saturating_add((dt.nanoseconds / 1_000_000) as u64)
+}
+
+/// Verifies topic-scoped relay auth token (HKDF-SHA256 derived from topic key).
+/// On first publish (`allow_register = true`), binds `SHA-256(auth)` to `WCAUTH#<topic>`.
+fn verify_or_register_wc_auth(
+    topic: &str,
+    auth: &str,
+    allow_register: bool,
+) -> Result<bool, (u16, &'static str)> {
+    if !is_valid_sha256_hex(auth) {
+        return Err((401, "invalid relay auth"));
+    }
+    let auth_key = db::KeyValue {
+        pk: prefixed("WCAUTH#", topic),
+        sk: Some("META".to_string()),
+    };
+    let existing = match db::get_item(TABLE_WC, &auth_key, true) {
+        Ok(v) => v,
+        Err(_) => return Err((500, "relay storage error")),
+    };
+    let computed_hash = sha256_hex(auth.as_bytes());
+    if let Some(item) = existing {
+        let Some(stored_hash) = json_get_str(&item.attributes_json, "authHash") else {
+            return Err((403, "relay auth record invalid"));
+        };
+        if !is_valid_sha256_hex(&stored_hash) {
+            return Err((403, "relay auth record invalid"));
+        }
+        if !ct_eq_ascii_hex(&computed_hash, &stored_hash) {
+            return Err((403, "relay auth verification failed"));
+        }
+        return Ok(true);
+    }
+    if !allow_register {
+        return Ok(false);
+    }
+    let mut doc = String::from(r#"{"authHash":""#);
+    doc.push_str(&computed_hash);
+    doc.push_str(r#""}"#);
+    if db::put_item(
+        TABLE_WC,
+        &db::Item {
+            pk: auth_key.pk,
+            sk: auth_key.sk,
+            attributes_json: doc,
+        },
+    )
+    .is_err()
+    {
+        return Err((500, "relay storage error"));
+    }
+    Ok(true)
 }
 
 fn handle_wc_publish(body: &str, out: ResponseOutparam) {
@@ -437,20 +687,47 @@ fn handle_wc_publish(body: &str, out: ResponseOutparam) {
         send_wc_err(out, 400, "invalid id");
         return;
     };
+    let Some(auth) = json_get_str(body, "auth") else {
+        send_wc_err(out, 401, "missing relay auth");
+        return;
+    };
+    if let Err((st, msg)) = verify_or_register_wc_auth(&topic, &auth, true) {
+        send_wc_err(out, st, msg);
+        return;
+    }
     let sender = json_get_str(body, "sender").unwrap_or_default();
+    if sender.len() > 128 {
+        send_wc_err(out, 400, "invalid sender");
+        return;
+    }
     let Some(ct) = json_get_str(body, "ciphertext") else {
         send_wc_err(out, 400, "missing ciphertext");
         return;
     };
-    if ct.len() > 131_072 {
-        send_wc_err(out, 400, "ciphertext too large");
+    if ct.len() > MAX_WC_CIPHERTEXT {
+        send_wc_err(out, 413, "ciphertext too large");
         return;
     }
-    let ts = json_get_u64(body, "ts").unwrap_or(0);
+    // Always stamp sort key with server-side WASI wall clock (never trust client `ts`)
+    let ts = server_now_ms();
     let mut sk = String::with_capacity(16 + id.len());
     push_u64_padded15(&mut sk, ts);
     sk.push('#');
     sk.push_str(&id);
+
+    let pk = prefixed("WC#", &topic);
+    let item_key = db::KeyValue { pk: pk.clone(), sk: Some(sk.clone()) };
+    match db::get_item(TABLE_WC, &item_key, true) {
+        Ok(Some(_)) => {
+            send_wc_err(out, 409, "duplicate message");
+            return;
+        }
+        Ok(None) => {}
+        Err(_) => {
+            send_wc_err(out, 500, "relay storage error");
+            return;
+        }
+    }
 
     let mut attrs = String::from(r#"{"id":""#);
     push_json_escaped(&mut attrs, &id);
@@ -468,7 +745,7 @@ fn handle_wc_publish(body: &str, out: ResponseOutparam) {
 
     match db::put_item(
         TABLE_WC,
-        &db::Item { pk: prefixed("WC#", &topic), sk: Some(sk.clone()), attributes_json: attrs },
+        &db::Item { pk, sk: Some(sk.clone()), attributes_json: attrs },
     ) {
         Ok(()) => {
             let mut resp = String::from(r#"{"ok":true,"sk":""#);
@@ -476,7 +753,7 @@ fn handle_wc_publish(body: &str, out: ResponseOutparam) {
             resp.push_str(r#""}"#);
             send_wc_bytes(out, 200, "application/json; charset=utf-8", resp.as_bytes());
         }
-        Err(e) => send_wc_err(out, 500, &e),
+        Err(_) => send_wc_err(out, 500, "relay storage error"),
     }
 }
 
@@ -485,6 +762,21 @@ fn handle_wc_poll(body: &str, out: ResponseOutparam) {
         send_wc_err(out, 400, "invalid topic");
         return;
     };
+    let Some(auth) = json_get_str(body, "auth") else {
+        send_wc_err(out, 401, "missing relay auth");
+        return;
+    };
+    match verify_or_register_wc_auth(&topic, &auth, false) {
+        Ok(true) => {}
+        Ok(false) => {
+            send_wc_bytes(out, 200, "application/json; charset=utf-8", br#"{"messages":[]}"#);
+            return;
+        }
+        Err((st, msg)) => {
+            send_wc_err(out, st, msg);
+            return;
+        }
+    }
     let after = json_get_str(body, "afterSk").unwrap_or_default();
     let limit = json_get_u64(body, "limit").unwrap_or(50).clamp(1, 100) as u32;
     let q = db::QueryPageRequest {
@@ -519,7 +811,7 @@ fn handle_wc_poll(body: &str, out: ResponseOutparam) {
             resp.push('}');
             send_wc_bytes(out, 200, "application/json; charset=utf-8", resp.as_bytes());
         }
-        Err(e) => send_wc_err(out, 500, &e),
+        Err(_) => send_wc_err(out, 500, "relay storage error"),
     }
 }
 
@@ -528,6 +820,21 @@ fn handle_wc_ack(body: &str, out: ResponseOutparam) {
         send_wc_err(out, 400, "invalid topic");
         return;
     };
+    let Some(auth) = json_get_str(body, "auth") else {
+        send_wc_err(out, 401, "missing relay auth");
+        return;
+    };
+    match verify_or_register_wc_auth(&topic, &auth, false) {
+        Ok(true) => {}
+        Ok(false) => {
+            send_wc_err(out, 403, "relay auth verification failed");
+            return;
+        }
+        Err((st, msg)) => {
+            send_wc_err(out, st, msg);
+            return;
+        }
+    }
     let pk = prefixed("WC#", &topic);
     if let Some(arr) = json_get_raw(body, "sks") {
         for sk in parse_json_string_array(arr).into_iter().take(25) {
@@ -537,17 +844,14 @@ fn handle_wc_ack(body: &str, out: ResponseOutparam) {
     send_wc_bytes(out, 200, "application/json; charset=utf-8", br#"{"ok":true}"#);
 }
 
-fn handle_ws(path: &str, request: &IncomingRequest, out: ResponseOutparam) {
+fn handle_ws(path: &str, _request: &IncomingRequest, out: ResponseOutparam) {
     if path == "/_solid/ws/connect" || path == "/_solid/ws/disconnect" {
         send_bytes(out, 200, "application/json", "no-store", b"", false);
         return;
     }
     if path == "/_solid/ws/message" {
-        let body = read_incoming_body(request, 64 * 1024);
-        let headers = Fields::new();
-        let _ = headers.set(&"content-type".to_string(), &[b"application/json; charset=utf-8".to_vec()]);
-        let _ = headers.set(&"x-solid-ws-broadcast".to_string(), &[b"true".to_vec()]);
-        send_raw_with_headers(out, 200, headers, &body, false);
+        // Never broadcast raw frames globally across clients; clients use authenticated /api/wc/poll.
+        send_bytes(out, 200, "application/json; charset=utf-8", "no-store", br#"{"ok":true}"#, false);
         return;
     }
     send_bytes(out, 404, "text/plain", "no-store", b"unknown ws hook", false);
@@ -574,22 +878,134 @@ fn is_safe_https(url: &str) -> bool {
     if !url.starts_with("https://") || url.len() > 512 {
         return false;
     }
-    let host = url["https://".len()..]
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("");
+    if url.bytes().any(|b| b <= 0x20 || b >= 0x7f || b == b'\\') {
+        return false;
+    }
+    let rest = &url["https://".len()..];
+    let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('[')
+        || authority.contains(']')
+    {
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port)) => {
+            if port != "443" {
+                return false;
+            }
+            h
+        }
+        None => authority,
+    };
     let lower = host.to_ascii_lowercase();
-    !lower.is_empty()
-        && lower != "localhost"
-        && !lower.ends_with(".local")
-        && !lower.ends_with(".internal")
-        && !lower.starts_with("127.")
-        && !lower.starts_with("10.")
-        && !lower.starts_with("192.168.")
-        && !lower.starts_with("169.254.")
+    if lower.is_empty()
+        || lower.len() > 253
+        || lower.starts_with('.')
+        || lower.ends_with('.')
+        || lower.contains("..")
+        || !lower.contains('.')
+    {
+        return false;
+    }
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".localdomain")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa")
+    {
+        return false;
+    }
+    let mut last_label = "";
+    for label in lower.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return false;
+        }
+        last_label = label;
+    }
+    // Reject all IPv4, octal, hex, and integer IP literals by requiring an alphabetic/punycode TLD.
+    let valid_tld = (last_label.len() >= 2 && last_label.bytes().all(|b| b.is_ascii_lowercase()))
+        || (last_label.starts_with("xn--") && last_label.len() > 4);
+    valid_tld
+}
+
+fn is_allowed_fortitude_path(path: &str) -> bool {
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains("..")
+        || path.contains('\\')
+        || path.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+    {
+        return false;
+    }
+    path == "/status"
+        || path == "/notes"
+        || path.starts_with("/notes?")
+        || path == "/call"
+        || path == "/tx"
+        || path == "/faucet"
+        || path == "/faucet/info"
+        || path == "/supply"
+        || path.starts_with("/finality/")
+        || path.starts_with("/account/")
+        || path.starts_with("/note-path/")
+        || path.starts_with("/nullifier/")
+        || path.starts_with("/tx-status/")
+        || path.starts_with("/receipt/")
+        || path.starts_with("/block/")
+        || path.starts_with("/block-header/")
+        || path.starts_with("/storage/")
+}
+
+/// Validates slippage decimal string strictly in [0.0001, 0.5] using exact fixed-point scaling (10^6).
+fn is_valid_slippage(s: &str) -> bool {
+    if s.is_empty() || s.len() > 12 {
+        return false;
+    }
+    let mut parts = s.split('.');
+    let whole_str = parts.next().unwrap_or("");
+    let frac_str = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    if whole_str.is_empty() && frac_str.map_or(true, |f| f.is_empty()) {
+        return false;
+    }
+    if !whole_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut whole: u64 = 0;
+    for b in whole_str.bytes() {
+        whole = match whole.checked_mul(10).and_then(|v| v.checked_add((b - b'0') as u64)) {
+            Some(v) => v,
+            None => return false,
+        };
+    }
+    let mut frac_scaled: u64 = 0;
+    if let Some(fs) = frac_str {
+        if fs.is_empty() || !fs.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let mut scale: u64 = 100_000;
+        for b in fs.bytes() {
+            let d = (b - b'0') as u64;
+            if scale > 0 {
+                frac_scaled += d * scale;
+                scale /= 10;
+            }
+        }
+    }
+    let Some(total_micro) = whole.checked_mul(1_000_000).and_then(|v| v.checked_add(frac_scaled)) else {
+        return false;
+    };
+    (100..=500_000).contains(&total_micro)
 }
 
 fn handle_evm_rpc(body: &str, out: ResponseOutparam) {
@@ -631,8 +1047,13 @@ fn handle_fortitude_rpc(body: &str, out: ResponseOutparam) {
         send_err(out, 400, "missing path");
         return;
     };
-    if !path.starts_with('/') || path.contains("..") {
-        send_err(out, 400, "invalid path");
+    if !is_allowed_fortitude_path(&path) {
+        send_err(out, 400, "disallowed fortitude rpc path");
+        return;
+    }
+    let method = json_get_str(body, "method").unwrap_or_else(|| "GET".to_string());
+    if method != "GET" && method != "POST" {
+        send_err(out, 405, "disallowed rpc method");
         return;
     }
     let base = json_get_str(body, "rpcUrl")
@@ -640,7 +1061,6 @@ fn handle_fortitude_rpc(body: &str, out: ResponseOutparam) {
         .unwrap_or_else(|| FORTITUDE_DEFAULT_RPC.to_string());
     let mut full = String::from(base.trim_end_matches('/'));
     full.push_str(&path);
-    let method = json_get_str(body, "method").unwrap_or_else(|| "GET".to_string());
     let json_body_raw = json_get_raw(body, "body");
     let raw_body_str = if json_body_raw.is_none() {
         json_get_str(body, "rawBody")
@@ -679,7 +1099,11 @@ fn handle_swap_quote(body: &str, out: ResponseOutparam) {
         send_err(out, 400, "missing quote params");
         return;
     };
-    let slip = json_get_raw(body, "slippage").unwrap_or("0.005");
+    let slip = json_get_raw(body, "slippage").unwrap_or("0.005").trim_matches('"');
+    if !is_valid_slippage(slip) {
+        send_err(out, 400, "invalid slippage");
+        return;
+    }
     let mut url = String::from("https://li.quest/v1/quote?fromChain=");
     push_u64(&mut url, from_chain);
     url.push_str("&toChain=");
@@ -767,13 +1191,6 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
         return Some("image/x-icon");
     }
-    // Check UTF-8 SVG (skipping leading whitespace / XML prolog)
-    if let Ok(head) = core::str::from_utf8(&bytes[..bytes.len().min(256)]) {
-        let t = head.trim_start();
-        if t.starts_with("<svg") || (t.starts_with("<?xml") && t.contains("<svg")) {
-            return Some("image/svg+xml");
-        }
-    }
     None
 }
 
@@ -796,10 +1213,20 @@ fn handle_icon_proxy(raw_path: &str, out: ResponseOutparam) {
         send_err(out, 400, "invalid icon url");
         return;
     }
-    match forward_http("GET", &url, None, &[("accept", "image/*")]) {
+    match forward_http("GET", &url, None, &[("accept", "image/png,image/jpeg,image/webp,image/gif,image/x-icon")]) {
         Ok((st, bytes)) if (200..300).contains(&st) && !bytes.is_empty() && bytes.len() <= 262_144 => {
             if let Some(mime) = sniff_image_mime(&bytes) {
-                send_bytes(out, 200, mime, "public, max-age=86400", &bytes, false);
+                let headers = Fields::new();
+                let _ = headers.set(&"content-type".to_string(), &[mime.as_bytes().to_vec()]);
+                let _ = headers.set(&"content-length".to_string(), &[u64_to_bytes(bytes.len() as u64)]);
+                let _ = headers.set(&"cache-control".to_string(), &[b"public, max-age=86400".to_vec()]);
+                let _ = headers.set(
+                    &"content-security-policy".to_string(),
+                    &[b"default-src 'none'; sandbox".to_vec()],
+                );
+                let _ = headers.set(&"x-content-type-options".to_string(), &[b"nosniff".to_vec()]);
+                let _ = headers.set(&"content-disposition".to_string(), &[b"attachment".to_vec()]);
+                send_raw_with_headers(out, 200, headers, &bytes, false);
             } else {
                 send_err(out, 404, "not an image");
             }
@@ -1028,6 +1455,84 @@ fn json_get_raw<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     Some(&json[start..i])
 }
 
+fn is_valid_json_object(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'{' || bytes[bytes.len() - 1] != b'}' {
+        return false;
+    }
+    let mut stack: Vec<u8> = Vec::new();
+    let mut in_str = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_str {
+            if c < 0x20 {
+                return false;
+            }
+            if c == b'\\' {
+                if i + 1 >= bytes.len() {
+                    return false;
+                }
+                let next = bytes[i + 1];
+                if next == b'u' {
+                    if i + 5 >= bytes.len()
+                        || !bytes[i + 2..i + 6].iter().all(|b| b.is_ascii_hexdigit())
+                    {
+                        return false;
+                    }
+                    i += 6;
+                    continue;
+                }
+                if !matches!(next, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'{' => {
+                if stack.len() >= 32 {
+                    return false;
+                }
+                stack.push(b'}');
+            }
+            b'[' => {
+                if stack.len() >= 32 {
+                    return false;
+                }
+                stack.push(b']');
+            }
+            b'}' | b']' => {
+                if stack.pop() != Some(c) {
+                    return false;
+                }
+                if stack.is_empty() && i + 1 != bytes.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    !in_str && stack.is_empty()
+}
+
+fn parse_hex4(chars: &mut core::str::Chars<'_>) -> Option<u16> {
+    let mut v = 0u16;
+    for _ in 0..4 {
+        let d = chars.next()?.to_digit(16)? as u16;
+        v = (v << 4) | d;
+    }
+    Some(v)
+}
+
 fn json_unescape_str(raw: &str) -> Option<String> {
     let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
     let mut out = String::with_capacity(inner.len());
@@ -1038,9 +1543,29 @@ fn json_unescape_str(raw: &str) -> Option<String> {
                 '"' => out.push('"'),
                 '\\' => out.push('\\'),
                 '/' => out.push('/'),
+                'b' => out.push('\x08'),
+                'f' => out.push('\x0c'),
                 'n' => out.push('\n'),
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
+                'u' => {
+                    let u1 = parse_hex4(&mut chars)?;
+                    if (0xD800..=0xDBFF).contains(&u1) {
+                        if chars.next()? != '\\' || chars.next()? != 'u' {
+                            return None;
+                        }
+                        let u2 = parse_hex4(&mut chars)?;
+                        if !(0xDC00..=0xDFFF).contains(&u2) {
+                            return None;
+                        }
+                        let cp = 0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                        out.push(char::from_u32(cp)?);
+                    } else if (0xDC00..=0xDFFF).contains(&u1) {
+                        return None;
+                    } else {
+                        out.push(char::from_u32(u1 as u32)?);
+                    }
+                }
                 other => out.push(other),
             }
         } else {
@@ -1107,9 +1632,17 @@ fn push_json_escaped(out: &mut String, s: &str) {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let b = c as u8;
+                out.push_str("\\u00");
+                out.push(hex_nibble(b >> 4).to_ascii_lowercase());
+                out.push(hex_nibble(b & 0x0f).to_ascii_lowercase());
+            }
             c => out.push(c),
         }
     }
@@ -1143,31 +1676,26 @@ fn push_u64_padded15(out: &mut String, n: u64) {
     }
 }
 
-fn read_incoming_body(request: &IncomingRequest, max_bytes: usize) -> Vec<u8> {
+fn read_incoming_body_checked(request: &IncomingRequest, max_bytes: usize) -> Result<Vec<u8>, ()> {
     let mut out = Vec::new();
     let Ok(in_body) = request.consume() else {
-        return out;
+        return Ok(out);
     };
     let Ok(stream) = in_body.stream() else {
-        return out;
+        return Ok(out);
     };
     loop {
         match stream.blocking_read(8192) {
             Ok(chunk) if !chunk.is_empty() => {
-                let rem = max_bytes.saturating_sub(out.len());
-                if rem == 0 {
-                    break;
+                if out.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(());
                 }
-                let take = chunk.len().min(rem);
-                out.extend_from_slice(&chunk[..take]);
-                if take < chunk.len() {
-                    break;
-                }
+                out.extend_from_slice(&chunk);
             }
             _ => break,
         }
     }
-    out
+    Ok(out)
 }
 
 fn send_err(out: ResponseOutparam, status: u16, msg: &str) {
@@ -1221,6 +1749,33 @@ fn send_raw_with_headers(
     body: &[u8],
     is_head: bool,
 ) {
+    if !headers.has(&"content-security-policy".to_string()) {
+        let _ = headers.set(
+            &"content-security-policy".to_string(),
+            &[b"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss:; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".to_vec()],
+        );
+    }
+    if !headers.has(&"x-frame-options".to_string()) {
+        let _ = headers.set(&"x-frame-options".to_string(), &[b"DENY".to_vec()]);
+    }
+    if !headers.has(&"x-content-type-options".to_string()) {
+        let _ = headers.set(&"x-content-type-options".to_string(), &[b"nosniff".to_vec()]);
+    }
+    if !headers.has(&"referrer-policy".to_string()) {
+        let _ = headers.set(&"referrer-policy".to_string(), &[b"no-referrer".to_vec()]);
+    }
+    if !headers.has(&"strict-transport-security".to_string()) {
+        let _ = headers.set(
+            &"strict-transport-security".to_string(),
+            &[b"max-age=31536000; includeSubDomains".to_vec()],
+        );
+    }
+    if !headers.has(&"permissions-policy".to_string()) {
+        let _ = headers.set(
+            &"permissions-policy".to_string(),
+            &[b"camera=(), microphone=(), geolocation=()".to_vec()],
+        );
+    }
     let resp = OutgoingResponse::new(headers);
     let _ = resp.set_status_code(status);
     let ob = resp.body().expect("outgoing body");

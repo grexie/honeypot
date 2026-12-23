@@ -12,6 +12,7 @@ import {
   broadcastEvmRawTx,
   getErc20Allowance,
   getEvmTxParams,
+  waitForEvmTransactionReceipt,
 } from "../services/rpc";
 import { fetchSwapOrBridgeQuote, type SwapBridgeQuote } from "../services/swapBridge";
 import { getTokensForChain, type TokenConfig } from "../services/tokens";
@@ -68,6 +69,7 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
   const [slippagePct, setSlippagePct] = useState(0.5);
 
   const [quote, setQuote] = useState<SwapBridgeQuote | null>(null);
+  const [highImpactConfirmed, setHighImpactConfirmed] = useState(false);
   const [quoting, setQuoting] = useState(false);
   const [executing, setExecuting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -102,6 +104,7 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
     setError(null);
     setStatusMsg(null);
     setQuote(null);
+    setHighImpactConfirmed(false);
     if (!account.evmAddress) {
       setError("Swaps & bridges require an account with an EVM address.");
       return;
@@ -143,6 +146,31 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
     const evmAddress = account.evmAddress;
     const evmPrivateKeyHex = account.evmPrivateKeyHex;
     setError(null);
+    const quoteAgeMs = Date.now() - quote.fetchedAt;
+    if (quoteAgeMs > 60_000) {
+      setError("Quote expired (>60s old). Refresh the quote before signing.");
+      return;
+    }
+    const impactNum = quote.priceImpactPct !== undefined ? Number(quote.priceImpactPct) : 0;
+    if (Number.isFinite(impactNum) && impactNum > 5 && !highImpactConfirmed) {
+      setError("High price impact (>5%). Check the confirmation box before proceeding.");
+      return;
+    }
+    let userAmountRaw: bigint;
+    try {
+      userAmountRaw = parseTokenAmount(amountIn, fromToken.decimals);
+    } catch {
+      setError("Invalid input amount.");
+      return;
+    }
+    if (BigInt(quote.fromAmount) !== userAmountRaw) {
+      setError("Quote input amount no longer matches form amount. Please refresh quote.");
+      return;
+    }
+    if (quote.transactionRequest.chainId !== fromNetwork.chainId) {
+      setError("Quote chainId does not match the selected source network.");
+      return;
+    }
     setExecuting(true);
     try {
       const amountRaw = BigInt(quote.fromAmount);
@@ -182,8 +210,8 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
             symbol: fromToken.symbol,
             txHash: appHash,
           });
-          setStatusMsg("Approval submitted! Waiting 4s before executing route...");
-          await new Promise((r) => setTimeout(r, 4000));
+          setStatusMsg("Approval submitted! Waiting for on-chain receipt...");
+          await waitForEvmTransactionReceipt(fromNetwork, appHash, 90_000);
         }
       }
 
@@ -415,7 +443,36 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
                 ${quote.gasUsd} gas • ${quote.feeUsd} fee
               </span>
             </div>
+            {quote.priceImpactPct !== undefined && (
+              <div className="hp-row">
+                <span>Price Impact</span>
+                <span
+                  className="hp-mono"
+                  style={{
+                    color: Number(quote.priceImpactPct) > 5 ? "#f87171" : undefined,
+                    fontWeight: Number(quote.priceImpactPct) > 5 ? 700 : undefined,
+                  }}
+                >
+                  {quote.priceImpactPct}%
+                </span>
+              </div>
+            )}
           </div>
+          {quote.priceImpactPct !== undefined && Number(quote.priceImpactPct) > 5 && (
+            <div className="hp-alert error" style={{ marginTop: 10, marginBottom: 0, fontSize: "0.75rem" }}>
+              <div>
+                <strong>High price impact ({quote.priceImpactPct}%).</strong> Verify the route before signing.
+              </div>
+              <label style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={highImpactConfirmed}
+                  onChange={(e) => setHighImpactConfirmed(e.target.checked)}
+                />
+                I understand and want to proceed anyway
+              </label>
+            </div>
+          )}
         </div>
       )}
 
@@ -426,7 +483,16 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
         </button>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <button className="hp-btn-primary" onClick={handleExecute} disabled={executing}>
+          <button
+            className="hp-btn-primary"
+            onClick={handleExecute}
+            disabled={
+              executing ||
+              (quote.priceImpactPct !== undefined &&
+                Number(quote.priceImpactPct) > 5 &&
+                !highImpactConfirmed)
+            }
+          >
             {executing
               ? "Signing & Broadcasting..."
               : `Confirm ${mode === "swap" ? "Swap" : "Bridge"} via ${quote.toolName}`}

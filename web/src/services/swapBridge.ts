@@ -7,11 +7,15 @@
  * locally using the user's self-custodial key).
  */
 
+import { isAddress } from "viem";
 import { NATIVE_ZERO, type TokenConfig } from "./tokens";
 import type { NetworkConfig } from "./networks";
 
+const MAX_BRIDGE_NATIVE_FEE_WEI = 100_000_000_000_000_000n; // 0.1 native token ceiling for ERC-20 bridge messaging fees
+
 export interface SwapBridgeQuote {
   id: string;
+  fetchedAt: number;
   tool: string;
   toolName: string;
   toolLogo?: string;
@@ -80,6 +84,45 @@ export async function fetchSwapOrBridgeQuote(params: {
   }
 
   const est = data.estimate ?? {};
+  const txReq = data.transactionRequest;
+  const returnedFromAmount = String(est.fromAmount ?? params.fromAmountRaw.toString());
+  if (BigInt(returnedFromAmount) !== params.fromAmountRaw) {
+    throw new Error("Aggregator quote fromAmount does not match requested input amount.");
+  }
+  const txChainId = Number(txReq.chainId ?? params.fromNetwork.chainId);
+  if (txChainId !== params.fromNetwork.chainId) {
+    throw new Error(
+      `Aggregator quote chainId (${txChainId}) does not match selected network (${params.fromNetwork.chainId}).`
+    );
+  }
+  const routerTo = typeof txReq.to === "string" ? txReq.to.trim() : "";
+  if (!isAddress(routerTo) || routerTo.toLowerCase() === NATIVE_ZERO) {
+    throw new Error("Aggregator returned an invalid or zero router address.");
+  }
+  const rawApproval = typeof est.approvalAddress === "string" ? est.approvalAddress.trim() : undefined;
+  if (rawApproval !== undefined) {
+    if (!isAddress(rawApproval) || rawApproval.toLowerCase() === NATIVE_ZERO) {
+      throw new Error("Aggregator returned an invalid or zero ERC-20 approval spender address.");
+    }
+  }
+  const txValue = BigInt(txReq.value ?? "0x0");
+  const isSwap = params.fromNetwork.chainId === params.toNetwork.chainId;
+  if (params.fromToken.kind === "erc20") {
+    if (isSwap && txValue > 0n) {
+      throw new Error("Unexpected non-zero native value on an ERC-20 swap transaction.");
+    }
+    if (!isSwap && txValue > MAX_BRIDGE_NATIVE_FEE_WEI) {
+      throw new Error("Bridge transaction native fee exceeds safety bound (0.1 native).");
+    }
+  } else {
+    if (isSwap && txValue !== params.fromAmountRaw) {
+      throw new Error("Native swap transaction value does not match requested input amount.");
+    }
+    if (!isSwap && (txValue < params.fromAmountRaw || txValue > params.fromAmountRaw + MAX_BRIDGE_NATIVE_FEE_WEI)) {
+      throw new Error("Native bridge transaction value is outside expected bounds.");
+    }
+  }
+
   const gasUsd = (est.gasCosts ?? [])
     .reduce((acc: number, g: any) => acc + Number(g.amountUSD || 0), 0)
     .toFixed(2);
@@ -89,21 +132,22 @@ export async function fetchSwapOrBridgeQuote(params: {
 
   return {
     id: data.id ?? `${Date.now()}`,
+    fetchedAt: Date.now(),
     tool: data.tool ?? "aggregator",
     toolName: data.toolDetails?.name ?? data.tool ?? "DEX Aggregator",
     toolLogo: data.toolDetails?.logoURI,
-    type: params.fromNetwork.chainId === params.toNetwork.chainId ? "swap" : "bridge",
+    type: isSwap ? "swap" : "bridge",
     fromChainId: params.fromNetwork.chainId,
     toChainId: params.toNetwork.chainId,
     fromTokenSymbol: params.fromToken.symbol,
     fromTokenDecimals: params.fromToken.decimals,
     toTokenSymbol: params.toToken.symbol,
     toTokenDecimals: params.toToken.decimals,
-    fromAmount: est.fromAmount ?? params.fromAmountRaw.toString(),
+    fromAmount: returnedFromAmount,
     toAmount: est.toAmount ?? "0",
     toAmountMin: est.toAmountMin ?? est.toAmount ?? "0",
     estimatedDurationSec: Number(est.executionDuration ?? 30),
-    approvalAddress: est.approvalAddress as `0x${string}` | undefined,
+    approvalAddress: rawApproval as `0x${string}` | undefined,
     gasUsd,
     feeUsd,
     priceImpactPct:
@@ -115,11 +159,11 @@ export async function fetchSwapOrBridgeQuote(params: {
           ).toFixed(2)
         : undefined,
     transactionRequest: {
-      to: data.transactionRequest.to,
-      data: data.transactionRequest.data,
-      value: data.transactionRequest.value ?? "0x0",
-      gasLimit: data.transactionRequest.gasLimit,
-      chainId: Number(data.transactionRequest.chainId ?? params.fromNetwork.chainId),
+      to: routerTo as `0x${string}`,
+      data: txReq.data,
+      value: txReq.value ?? "0x0",
+      gasLimit: txReq.gasLimit,
+      chainId: txChainId,
     },
   };
 }

@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { HDKey } from "@scure/bip32";
 import { Check, KeyRound, Plus, Shield, Trash2, Upload, Users, X } from "lucide-react";
 import {
   isValidMnemonic,
@@ -75,8 +76,23 @@ export const AccountsModal: React.FC<AccountsModalProps> = ({
   const handleDerive = (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    let validatedPath: string | undefined;
+    if (showCustomPath && customEvmPath.trim()) {
+      const candidate = customEvmPath.trim();
+      try {
+        const probe = HDKey.fromMasterSeed(new Uint8Array(32).fill(1));
+        const child = probe.derive(candidate);
+        if (!child.privateKey) {
+          throw new Error("Derivation path does not yield a private key.");
+        }
+        validatedPath = candidate;
+      } catch (err: any) {
+        setError(`Invalid BIP-32/44 EVM derivation path "${candidate}": ${err?.message || "check syntax (e.g. m/44'/60'/0'/0/1)"}`);
+        return;
+      }
+    }
     const label = newLabel.trim() || `Account ${primaryCount + 1}`;
-    onCreateAccount(label, showCustomPath && customEvmPath.trim() ? customEvmPath.trim() : undefined);
+    onCreateAccount(label, validatedPath);
     setNewLabel("");
     setCustomEvmPath("");
     setShowCustomPath(false);

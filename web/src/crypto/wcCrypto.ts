@@ -29,8 +29,36 @@ export function generateSymKeyHex(): string {
   return bytesToHex(key);
 }
 
+export function generateCsprngId(prefix: string, byteLen = 12): string {
+  const buf = new Uint8Array(byteLen);
+  crypto.getRandomValues(buf);
+  return `${prefix}_${bytesToHex(buf)}`;
+}
+
 export function deriveTopicFromKeyHex(symKeyHex: string): string {
   return bytesToHex(sha256(hexToBytes(symKeyHex)));
+}
+
+export async function deriveRelayAuthHex(keyHex: string): Promise<string> {
+  const keyBytes = hexToBytes(keyHex);
+  const hkdfKey = await crypto.subtle.importKey(
+    "raw",
+    keyBytes.buffer as ArrayBuffer,
+    "HKDF",
+    false,
+    ["deriveBits"]
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: new Uint8Array(32),
+      info: te.encode("honeypot:wc:relay-auth:v1"),
+    },
+    hkdfKey,
+    256
+  );
+  return bytesToHex(new Uint8Array(bits));
 }
 
 export function generateX25519Keypair(): X25519Keypair {
@@ -75,7 +103,16 @@ export async function deriveSessionKeyHex(
   return { sessionKeyHex, sessionTopic, safetyCode };
 }
 
-export async function e2eEncrypt(keyHex: string, payload: unknown): Promise<string> {
+function toAadBytes(aad?: string | Uint8Array): Uint8Array | undefined {
+  if (aad === undefined) return undefined;
+  return typeof aad === "string" ? te.encode(aad) : aad;
+}
+
+export async function e2eEncrypt(
+  keyHex: string,
+  payload: unknown,
+  aad?: string | Uint8Array
+): Promise<string> {
   const keyBytes = hexToBytes(keyHex);
   const iv = new Uint8Array(12);
   crypto.getRandomValues(iv);
@@ -87,7 +124,11 @@ export async function e2eEncrypt(keyHex: string, payload: unknown): Promise<stri
     ["encrypt"]
   );
   const plaintext = te.encode(JSON.stringify(payload));
-  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, cryptoKey, plaintext);
+  const additionalData = toAadBytes(aad);
+  const algo: AesGcmParams = additionalData
+    ? { name: "AES-GCM", iv, additionalData: additionalData.buffer as ArrayBuffer }
+    : { name: "AES-GCM", iv };
+  const ct = await crypto.subtle.encrypt(algo, cryptoKey, plaintext);
   const combined = new Uint8Array(1 + 12 + ct.byteLength);
   combined[0] = 0x01; // Envelope version 1 (AES-256-GCM E2E)
   combined.set(iv, 1);
@@ -95,7 +136,11 @@ export async function e2eEncrypt(keyHex: string, payload: unknown): Promise<stri
   return toBase64Url(combined);
 }
 
-export async function e2eDecrypt<T = any>(keyHex: string, ciphertextB64: string): Promise<T> {
+export async function e2eDecrypt<T = any>(
+  keyHex: string,
+  ciphertextB64: string,
+  aad?: string | Uint8Array
+): Promise<T> {
   const raw = fromBase64Url(ciphertextB64);
   if (raw.length < 14 || raw[0] !== 0x01) {
     throw new Error("Invalid E2E envelope");
@@ -110,11 +155,15 @@ export async function e2eDecrypt<T = any>(keyHex: string, ciphertextB64: string)
     false,
     ["decrypt"]
   );
-  const pt = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: iv.buffer as ArrayBuffer },
-    cryptoKey,
-    ct.buffer as ArrayBuffer
-  );
+  const additionalData = toAadBytes(aad);
+  const algo: AesGcmParams = additionalData
+    ? {
+        name: "AES-GCM",
+        iv: iv.buffer as ArrayBuffer,
+        additionalData: additionalData.buffer as ArrayBuffer,
+      }
+    : { name: "AES-GCM", iv: iv.buffer as ArrayBuffer };
+  const pt = await crypto.subtle.decrypt(algo, cryptoKey, ct.buffer as ArrayBuffer);
   return JSON.parse(td.decode(pt)) as T;
 }
 

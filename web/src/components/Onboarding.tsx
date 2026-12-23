@@ -26,9 +26,11 @@ import {
   decryptVaultWithPassphrase,
   decryptVaultWithPrf,
   deriveCloudAuth,
+  derivePassphraseCloudAuth,
   encryptVaultWithPassphrase,
   encryptVaultWithPrf,
   isWebAuthnSupported,
+  toBase64Url,
   type VaultPayload,
 } from "../crypto/passkey";
 import {
@@ -43,6 +45,7 @@ export interface UnlockedSession {
   credentialId?: string;
   prfSecret?: Uint8Array;
   passphrase?: string;
+  passphraseSaltB64?: string;
   authToken: string;
   authHash: string;
   payload: VaultPayload;
@@ -207,7 +210,10 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
     setError(null);
     setBusy(true);
     try {
-      if (localRec?.envelope?.scheme === "passphrase-pbkdf2-aes256gcm") {
+      if (
+        localRec?.envelope?.scheme === "passphrase-pbkdf2-aes256gcm" ||
+        localRec?.envelope?.scheme === "passphrase-pbkdf2-hkdf-aes256gcm"
+      ) {
         setFallbackAction("unlock");
         setMode("passphrase-fallback");
         return;
@@ -220,9 +226,11 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
         );
       }
 
+      const { authToken, authHash } = await deriveCloudAuth(auth.prfSecret);
       setStatus("Fetching encrypted cloud vault...");
       let rec: StoredVaultRecord | null = await fetchEncryptedVaultFromCloud({
         credentialId: auth.credentialId,
+        authToken,
       });
       if (!rec && localRec && localRec.credentialId === auth.credentialId) {
         rec = localRec;
@@ -235,7 +243,6 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
 
       setStatus("Decrypting vault locally with AES-256-GCM...");
       const payload = await decryptVaultWithPrf(rec.envelope, auth.prfSecret);
-      const { authToken, authHash } = await deriveCloudAuth(auth.prfSecret);
       onUnlocked({
         vaultId: rec.vaultId,
         credentialId: auth.credentialId,
@@ -316,15 +323,17 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
     }
     setBusy(true);
     try {
-      const secretBytes = new TextEncoder().encode(`hp-fallback:${fallbackPassphrase}`);
-      const { authToken, authHash } = await deriveCloudAuth(secretBytes);
-
       if (fallbackAction === "unlock") {
         if (!localRec) throw new Error("No local encrypted vault found.");
         const payload = await decryptVaultWithPassphrase(localRec.envelope, fallbackPassphrase);
+        const { authToken, authHash } = await derivePassphraseCloudAuth(
+          fallbackPassphrase,
+          localRec.envelope.saltB64
+        );
         onUnlocked({
           vaultId: localRec.vaultId,
           passphrase: fallbackPassphrase,
+          passphraseSaltB64: localRec.envelope.saltB64,
           authToken,
           authHash,
           payload,
@@ -338,7 +347,11 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
       const payload = buildInitialVault(mnemonic, wc, pendingLegacy12ForFallback ?? undefined);
       const seedFingerprint = computeSeedFingerprint(mnemonic);
       const vaultId = `hp_pp_${seedFingerprint.slice(0, 20)}`;
-      const envelope = await encryptVaultWithPassphrase(payload, fallbackPassphrase);
+      const salt = new Uint8Array(16);
+      crypto.getRandomValues(salt);
+      const saltB64 = toBase64Url(salt);
+      const { authToken, authHash } = await derivePassphraseCloudAuth(fallbackPassphrase, saltB64);
+      const envelope = await encryptVaultWithPassphrase(payload, fallbackPassphrase, saltB64);
       const sync = await pushEncryptedVaultToCloud({
         vaultId,
         seedFingerprint,
@@ -350,6 +363,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
       onUnlocked({
         vaultId,
         passphrase: fallbackPassphrase,
+        passphraseSaltB64: saltB64,
         authToken,
         authHash,
         payload,
@@ -584,13 +598,13 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
 
       <div className="hp-footer">
         <span>Honeypot by Grexie</span>
-        <a href="/dapp" target="_blank" rel="noreferrer">
+        <a href="/dapp" target="_blank" rel="noopener noreferrer">
           Open WalletConnect dApp Tester ↗
         </a>
-        <a href="https://fortitude.grexie.com" target="_blank" rel="noreferrer">
+        <a href="https://fortitude.grexie.com" target="_blank" rel="noopener noreferrer">
           Fortitude Testnet ↗
         </a>
-        <a href="https://grexie.com" target="_blank" rel="noreferrer">
+        <a href="https://grexie.com" target="_blank" rel="noopener noreferrer">
           grexie.com
         </a>
       </div>

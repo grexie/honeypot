@@ -146,7 +146,7 @@ export const DappPlayground: React.FC = () => {
                 <div className="hp-mono" style={{ wordBreak: "break-all", marginBottom: 8 }}>
                   {uri}
                 </div>
-                <a href={walletUrl} target="honeypot-wallet-tab" className="hp-pill-btn">
+                <a href={walletUrl} target="honeypot-wallet-tab" rel="noopener noreferrer" className="hp-pill-btn">
                   Open Honeypot Wallet Tab <ExternalLink size={13} />
                 </a>
               </div>

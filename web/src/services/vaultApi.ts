@@ -42,6 +42,7 @@ export async function pushEncryptedVaultToCloud(params: {
   seedFingerprint?: string;
   authHash: string;
   authToken?: string;
+  previousAuthToken?: string;
   envelope: EncryptedVaultEnvelope;
   updatedAt: number;
 }): Promise<{ ok: boolean; synced: boolean; error?: string }> {
@@ -73,6 +74,7 @@ export async function fetchEncryptedVaultFromCloud(query: {
   vaultId?: string;
   credentialId?: string;
   seedFingerprint?: string;
+  authToken: string;
 }): Promise<StoredVaultRecord | null> {
   try {
     const res = await fetch("/api/vault/get", {
@@ -96,5 +98,25 @@ export async function fetchEncryptedVaultFromCloud(query: {
     return null;
   } catch {
     return null;
+  }
+}
+
+export async function deleteEncryptedVaultFromCloud(params: {
+  vaultId: string;
+  authToken: string;
+}): Promise<{ ok: boolean; deleted: boolean; error?: string }> {
+  try {
+    const res = await fetch("/api/vault/delete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(params),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) {
+      return { ok: false, deleted: false, error: data?.error || `HTTP ${res.status}` };
+    }
+    return { ok: true, deleted: Boolean(data.deleted) };
+  } catch (err: any) {
+    return { ok: false, deleted: false, error: err?.message || "cloud delete unreachable" };
   }
 }

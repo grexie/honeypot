@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { AlertTriangle, Check, ExternalLink, Link2, Lock, ShieldCheck, Trash2, X } from "lucide-react";
-import type { DerivedWalletAccount } from "../crypto/bip";
+import { bytesToHex, hexToBytes, type DerivedWalletAccount } from "../crypto/bip";
+import { formatTokenBalance } from "../crypto/evm";
 import type { NetworkConfig } from "../services/networks";
 import {
   normalizeGenesisHash,
@@ -90,7 +91,7 @@ export const WalletConnectModal: React.FC<WalletConnectModalProps> = ({
             <a
               href="/dapp"
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               style={{ fontSize: "0.76rem", display: "inline-flex", alignItems: "center", gap: 4 }}
             >
               Launch dApp Tab Tester <ExternalLink size={12} />
@@ -278,6 +279,47 @@ interface WcRequestModalProps {
   onReject: () => Promise<void>;
 }
 
+interface DecodedErc20Call {
+  action: "approve" | "transfer";
+  target: string;
+  rawAmount: bigint;
+  isUnlimited: boolean;
+}
+
+function decodeErc20Calldata(dataHex: unknown): DecodedErc20Call | null {
+  if (typeof dataHex !== "string") return null;
+  const clean = dataHex.trim().toLowerCase();
+  if (!clean.startsWith("0x") || clean.length !== 138) return null;
+  const selector = clean.slice(0, 10);
+  if (selector !== "0x095ea7b3" && selector !== "0xa9059cbb") return null;
+  const addrWord = clean.slice(10, 74);
+  const amtWord = clean.slice(74, 138);
+  if (!/^[0-9a-f]{64}$/.test(addrWord) || !/^[0-9a-f]{64}$/.test(amtWord)) return null;
+  const target = `0x${addrWord.slice(24)}`;
+  const rawAmount = BigInt(`0x${amtWord}`);
+  const isUnlimited = selector === "0x095ea7b3" && rawAmount >= 1n << 255n;
+  return {
+    action: selector === "0x095ea7b3" ? "approve" : "transfer",
+    target,
+    rawAmount,
+    isUnlimited,
+  };
+}
+
+function decodePersonalSignPreview(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  if (raw.startsWith("0x") && /^0x[0-9a-fA-F]+$/.test(raw) && raw.length % 2 === 0) {
+    try {
+      const bytes = hexToBytes(raw);
+      const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      return decoded;
+    } catch {
+      return `Binary (${(raw.length - 2) / 2} bytes): 0x${bytesToHex(hexToBytes(raw)).slice(0, 64)}`;
+    }
+  }
+  return raw;
+}
+
 export const WcRequestModal: React.FC<WcRequestModalProps> = ({
   request,
   account,
@@ -290,6 +332,28 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
   const [err, setErr] = useState<string | null>(null);
 
   const isFortSignTx = request.method === "fort_signTransaction";
+  const isEvmSendTx = request.method === "eth_sendTransaction";
+  const isPersonalSign = request.method === "personal_sign";
+  const isFortSignMsg = request.method === "fort_signMessage";
+  const evmTxObj =
+    isEvmSendTx && request.params[0] && typeof request.params[0] === "object"
+      ? (request.params[0] as Record<string, unknown>)
+      : null;
+  const evmNet =
+    isEvmSendTx && allNetworks
+      ? allNetworks.find((n) => n.kind === "evm" && n.caip2 === request.chainId)
+      : undefined;
+  let evmValueFormatted: string | null = null;
+  if (evmTxObj) {
+    try {
+      const wei = evmTxObj.value ? BigInt(String(evmTxObj.value)) : 0n;
+      evmValueFormatted = `${formatTokenBalance(wei, 18, 6)} ${evmNet?.symbol ?? "ETH"}`;
+    } catch {
+      evmValueFormatted = String(evmTxObj.value ?? "0");
+    }
+  }
+  const decodedErc20 = evmTxObj ? decodeErc20Calldata(evmTxObj.data) : null;
+  const personalSignText = isPersonalSign ? decodePersonalSignPreview(request.params[0]) : null;
   const txObj =
     isFortSignTx && request.params[0] && typeof request.params[0] === "object"
       ? (request.params[0] as Record<string, unknown>)
@@ -337,6 +401,89 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
               Account: {account.label} ({(account.evmAddress ?? account.fortitude?.address ?? "").slice(0, 10)}…)
             </div>
           </div>
+
+          {isEvmSendTx && evmTxObj && (
+            <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
+              <div className="hp-label">Decoded EVM Transaction Summary</div>
+              <div className="hp-row" style={{ marginBottom: 4 }}>
+                <span className="hp-muted">To</span>
+                <span className="hp-mono" style={{ maxWidth: 230, overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {typeof evmTxObj.to === "string" ? evmTxObj.to : "Contract Deployment"}
+                </span>
+              </div>
+              <div className="hp-row" style={{ marginBottom: 4 }}>
+                <span className="hp-muted">Native Value</span>
+                <span className="hp-mono" style={{ fontWeight: 700 }}>
+                  {evmValueFormatted}
+                </span>
+              </div>
+              {decodedErc20 && (
+                <>
+                  <div className="hp-row" style={{ marginBottom: 4 }}>
+                    <span className="hp-muted">ERC-20 Call</span>
+                    <span className="hp-badge" style={{ color: decodedErc20.isUnlimited ? "#f87171" : undefined }}>
+                      {decodedErc20.action === "approve" ? "ERC-20 approve()" : "ERC-20 transfer()"}
+                    </span>
+                  </div>
+                  <div className="hp-row" style={{ marginBottom: 4 }}>
+                    <span className="hp-muted">
+                      {decodedErc20.action === "approve" ? "Spender" : "Recipient"}
+                    </span>
+                    <span className="hp-mono">{decodedErc20.target}</span>
+                  </div>
+                  <div className="hp-row">
+                    <span className="hp-muted">Raw Token Units</span>
+                    <span className="hp-mono">
+                      {decodedErc20.isUnlimited
+                        ? "UNLIMITED (MAX_UINT256)"
+                        : decodedErc20.rawAmount.toString()}
+                    </span>
+                  </div>
+                  {decodedErc20.isUnlimited && (
+                    <div className="hp-alert error" style={{ marginTop: 8, marginBottom: 0, fontSize: "0.73rem" }}>
+                      Warning: This request grants unlimited ERC-20 spending allowance to {decodedErc20.target}.
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {isPersonalSign && personalSignText !== null && (
+            <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
+              <div className="hp-label">Human-Readable Message (EIP-191)</div>
+              <pre
+                style={{
+                  margin: 0,
+                  fontSize: "0.76rem",
+                  whiteSpace: "pre-wrap",
+                  wordBreak: "break-word",
+                  maxHeight: 140,
+                  overflowY: "auto",
+                }}
+              >
+                {personalSignText}
+              </pre>
+            </div>
+          )}
+
+          {isFortSignMsg && (
+            <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
+              <div className="hp-label">Domain-Separated Fortitude Message (fort:msg:v1:)</div>
+              <pre
+                style={{
+                  margin: 0,
+                  fontSize: "0.76rem",
+                  whiteSpace: "pre-wrap",
+                  wordBreak: "break-word",
+                  maxHeight: 140,
+                  overflowY: "auto",
+                }}
+              >
+                {String(request.params[0] ?? "")}
+              </pre>
+            </div>
+          )}
 
           {isFortSignTx && (
             <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>

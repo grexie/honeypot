@@ -8,6 +8,7 @@ import {
 } from "../crypto/fortitude";
 import type { NetworkConfig } from "../services/networks";
 import { resolveLiveFortFrc20Contract } from "../services/rpc";
+import { DEFAULT_FORT_TFRC20_ADDR } from "../services/tokens";
 
 interface ReceiveModalProps {
   network: NetworkConfig;
@@ -39,10 +40,7 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({ network, account, on
         if (!cancelled) setShieldedStr(s);
       })
       .catch(() => {});
-    resolveLiveFortFrc20Contract(
-      network,
-      "fort1hagddr7esupy9sz3f7l3vps8qghdjexvf6nnqyepzmkezvdextgqpqr64k"
-    )
+    resolveLiveFortFrc20Contract(network, DEFAULT_FORT_TFRC20_ADDR)
       .then((contract) => getFortShieldedContractTag(account.fortitude!, contract))
       .then((tag) => {
         if (!cancelled) setFrc20TagHex(bytesToHex(tag));
@@ -57,13 +55,10 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({ network, account, on
     addrTab === "evm"
       ? account.evmAddress ?? ""
       : addrTab === "shielded"
-        ? shieldedStr || account.fortitude?.shieldedPaymentAddress.display_id || ""
+        ? shieldedStr
         : frc20TagHex;
 
-  const qrSource =
-    addrTab === "shielded"
-      ? account.fortitude?.shieldedPaymentAddress.display_id ?? ""
-      : activeValue;
+  const qrSource = activeValue;
 
   useEffect(() => {
     if (!qrSource) {
@@ -73,11 +68,12 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({ network, account, on
     QRCode.toDataURL(qrSource, {
       width: 220,
       margin: 1,
+      errorCorrectionLevel: addrTab === "shielded" ? "L" : "M",
       color: { dark: "#160e02", light: "#fff8eb" },
     })
       .then(setQrUrl)
       .catch(() => setQrUrl(""));
-  }, [qrSource]);
+  }, [qrSource, addrTab]);
 
   const copyAddr = async () => {
     if (!activeValue) return;
@@ -148,7 +144,7 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({ network, account, on
                 {addrTab === "evm"
                   ? `Ethereum / BSC / Base / Polygon (${account.evmPath})`
                   : addrTab === "shielded"
-                    ? `Fortitude v0.5.0 Shielded Address (ML-KEM-768 + KoalaBear STARK)`
+                    ? `Fortitude v0.5.1 Shielded Address (ML-KEM-768 + KoalaBear STARK)`
                     : "Anonymous tFRC20 Holder Tag (64-char hex tag32)"}
               </span>
             </div>

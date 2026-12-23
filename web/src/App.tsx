@@ -45,7 +45,7 @@ import {
   getFortShieldedAddress,
   getFortShieldedAddressString,
   getFortShieldedContractTag,
-  signMlDsa65,
+  signFortMessage,
 } from "./crypto/fortitude";
 import {
   authenticateWithPasskey,
@@ -78,9 +78,11 @@ import {
   shouldRedirectFaucetToGistUi,
   validateFortSignTransactionRequest,
 } from "./services/wcGuard";
-import { getTokensForChain, type TokenConfig } from "./services/tokens";
-import { pushEncryptedVaultToCloud } from "./services/vaultApi";
+import { DEFAULT_FORT_TFRC20_ADDR, getTokensForChain, type TokenConfig } from "./services/tokens";
+import { deleteEncryptedVaultFromCloud, pushEncryptedVaultToCloud } from "./services/vaultApi";
 import {
+  clearWcSessions,
+  DEFAULT_WC_METHODS,
   HoneypotWcWalletEngine,
   type WcActiveSession,
   type WcPendingRequest,
@@ -103,6 +105,41 @@ import {
 import { useTheme } from "./services/theme";
 
 type MainTab = "tokens" | "swap" | "bridge" | "activity";
+
+function isSafeCustomHttpsUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== "https:" || u.username || u.password) return false;
+    const h = u.hostname.toLowerCase();
+    if (
+      !h ||
+      h === "localhost" ||
+      h.endsWith(".local") ||
+      h.endsWith(".internal") ||
+      h.startsWith("[") ||
+      /^\d+(\.\d+){0,3}$/.test(h)
+    ) {
+      return false;
+    }
+    return h.includes(".");
+  } catch {
+    return false;
+  }
+}
+
+function zeroizeDerivedAccounts(accounts: DerivedWalletAccount[]): void {
+  for (const acct of accounts) {
+    if (acct.fortitude) {
+      acct.fortitude.secretKey.fill(0);
+      acct.fortitude.viewingDk.fill(0);
+      acct.fortitude.spendKey.fill(0);
+      acct.fortitude.viewingEk.fill(0);
+      acct.fortitude.spendPk.fill(0);
+      acct.fortitude.publicKey.fill(0);
+      acct.fortitude.addressBytes.fill(0);
+    }
+  }
+}
 
 export const App: React.FC = () => {
   // Route `/dapp` serves the interactive cross-tab E2E WalletConnect dApp tester
@@ -198,29 +235,33 @@ export const App: React.FC = () => {
     const { payload } = session;
     const out: DerivedWalletAccount[] = [];
     for (const cfg of payload.accounts) {
-      if (cfg.source === "legacy12" && cfg.legacyId) {
-        const leg = payload.legacyMnemonics.find((l) => l.id === cfg.legacyId);
-        if (leg) {
+      try {
+        if (cfg.source === "legacy12" && cfg.legacyId) {
+          const leg = payload.legacyMnemonics.find((l) => l.id === cfg.legacyId);
+          if (leg) {
+            out.push(
+              deriveAccountAt(leg.mnemonic, cfg.index, {
+                id: `legacy12:${cfg.legacyId}:${cfg.index}`,
+                label: cfg.label,
+                source: "legacy12",
+                walletId: cfg.legacyId,
+                wordCount: 12,
+                customEvmPath: cfg.customEvmPath,
+              })
+            );
+          }
+        } else {
           out.push(
-            deriveAccountAt(leg.mnemonic, cfg.index, {
-              id: `legacy12:${cfg.legacyId}:${cfg.index}`,
+            deriveAccountAt(payload.mnemonic, cfg.index, {
               label: cfg.label,
-              source: "legacy12",
-              walletId: cfg.legacyId,
-              wordCount: 12,
+              source: payload.wordCount === 24 ? "primary24" : "legacy12",
+              wordCount: payload.wordCount,
               customEvmPath: cfg.customEvmPath,
             })
           );
         }
-      } else {
-        out.push(
-          deriveAccountAt(payload.mnemonic, cfg.index, {
-            label: cfg.label,
-            source: payload.wordCount === 24 ? "primary24" : "legacy12",
-            wordCount: payload.wordCount,
-            customEvmPath: cfg.customEvmPath,
-          })
-        );
+      } catch {
+        // skip account with invalid derivation path
       }
     }
 
@@ -314,7 +355,11 @@ export const App: React.FC = () => {
       const stamped = { ...next, updatedAt: Date.now() };
       const envelope = session.prfSecret
         ? await encryptVaultWithPrf(stamped, session.prfSecret)
-        : await encryptVaultWithPassphrase(stamped, session.passphrase ?? "");
+        : await encryptVaultWithPassphrase(
+            stamped,
+            session.passphrase ?? "",
+            session.passphraseSaltB64
+          );
 
       const seedFingerprint = computeSeedFingerprint(stamped.mnemonic);
       setSession((prev) => (prev ? { ...prev, payload: stamped } : null));
@@ -387,6 +432,8 @@ export const App: React.FC = () => {
 
   const handleRebindPasskey = async (passkeyName?: string) => {
     if (!session) return;
+    const oldVaultId = session.vaultId;
+    const oldAuthToken = session.authToken;
     const reg = await createPasskeyWithPrf(passkeyName || "Honeypot Wallet");
     let prf = reg.prfSecret;
     if (!prf && reg.prfSupported) {
@@ -404,9 +451,16 @@ export const App: React.FC = () => {
       seedFingerprint,
       authHash,
       authToken,
+      previousAuthToken: oldAuthToken,
       envelope,
       updatedAt: Date.now(),
     });
+    if (sync.synced && oldVaultId && oldVaultId !== vaultId && oldAuthToken) {
+      await deleteEncryptedVaultFromCloud({ vaultId: oldVaultId, authToken: oldAuthToken }).catch(
+        () => {}
+      );
+    }
+    session.prfSecret?.fill(0);
     setSession({
       vaultId,
       credentialId: reg.credentialId,
@@ -423,6 +477,27 @@ export const App: React.FC = () => {
     if (!wcRequest || !wcRef.current || !activeAccount || !session) return;
     const req = wcRequest;
     const popRequest = () => setWcRequestQueue((prev) => prev.filter((item) => item.id !== req.id));
+    const wcSession = wcRef.current.getSession(req.sessionTopic);
+    if (!wcSession) {
+      const msg = "WalletConnect session is no longer active.";
+      popRequest();
+      flash(msg);
+      return;
+    }
+    if (!wcSession.methods.includes(req.method)) {
+      const msg = `Method ${req.method} is not authorized in this WalletConnect session.`;
+      await wcRef.current.respondToRequest(req, { error: { code: 4100, message: msg } });
+      popRequest();
+      flash(msg);
+      return;
+    }
+    if (req.method !== "wallet_switchEthereumChain" && !wcSession.chains.includes(req.chainId)) {
+      const msg = `Chain ${req.chainId} is not authorized in this WalletConnect session.`;
+      await wcRef.current.respondToRequest(req, { error: { code: 4100, message: msg } });
+      popRequest();
+      flash(msg);
+      return;
+    }
     let targetNet: NetworkConfig | undefined;
     let result: unknown;
 
@@ -515,13 +590,25 @@ export const App: React.FC = () => {
         throw new Error(`Unsupported EVM chain for ${req.method}: ${req.chainId}`);
       }
       if (!activeAccount.evmPrivateKeyHex) throw new Error("Active account has no EVM key.");
-      const typedData = (req.params[1] ?? req.params[0]) as any;
-      result = await signTypedDataV4(activeAccount.evmPrivateKeyHex, typedData);
+      const rawTyped = (req.params[1] ?? req.params[0]) as any;
+      const parsedTyped = typeof rawTyped === "string" ? JSON.parse(rawTyped) : rawTyped;
+      if (parsedTyped?.domain?.chainId !== undefined && parsedTyped?.domain?.chainId !== null) {
+        const domainChainId = Number(parsedTyped.domain.chainId);
+        if (!Number.isSafeInteger(domainChainId) || domainChainId !== targetNet.chainId) {
+          throw new Error(
+            `Typed data domain chainId (${String(parsedTyped.domain.chainId)}) does not match requested chain (${targetNet.chainId}).`
+          );
+        }
+      }
+      result = await signTypedDataV4(activeAccount.evmPrivateKeyHex, parsedTyped);
     } else if (req.method === "wallet_switchEthereumChain") {
       const hexId = (req.params[0] as any)?.chainId;
       const numId = typeof hexId === "string" ? parseInt(hexId, 16) : Number(hexId);
       const found = findNetwork(numId, allNetworks);
       if (!found) throw new Error(`Unsupported chainId ${numId}`);
+      if (!wcSession.chains.includes(found.caip2)) {
+        throw new Error(`Chain ${found.caip2} is not authorized in this WalletConnect session.`);
+      }
       targetNet = found;
       await persistPayload({ ...session.payload, activeChainKey: found.key });
       result = null;
@@ -534,6 +621,15 @@ export const App: React.FC = () => {
         throw new Error("Active account has no EVM key.");
       }
       const txObj = (req.params[0] ?? {}) as any;
+      if (
+        txObj.from !== undefined &&
+        txObj.from !== null &&
+        String(txObj.from).trim().toLowerCase() !== activeAccount.evmAddress.toLowerCase()
+      ) {
+        throw new Error(
+          `Transaction sender (${String(txObj.from)}) does not match active EVM account (${activeAccount.evmAddress}).`
+        );
+      }
       const to = txObj.to as `0x${string}` | undefined;
       const value = txObj.value ? BigInt(txObj.value) : 0n;
       const data = (txObj.data || "0x") as `0x${string}`;
@@ -559,8 +655,7 @@ export const App: React.FC = () => {
         throw new Error(`Unsupported Fortitude chain for fort_signMessage: ${req.chainId}`);
       }
       if (!activeAccount.fortitude) throw new Error("Active account has no Fortitude key.");
-      const msgBytes = new TextEncoder().encode(String(req.params[0] ?? ""));
-      const sig = signMlDsa65(activeAccount.fortitude.secretKey, msgBytes);
+      const sig = signFortMessage(activeAccount.fortitude.secretKey, String(req.params[0] ?? ""));
       result = `0x${bytesToHex(sig)}`;
     } else {
       throw new Error(`Unsupported WalletConnect method: ${req.method}`);
@@ -656,10 +751,7 @@ export const App: React.FC = () => {
       await ensureFortZkReady();
       const frc20Contract =
         asset === "FRC20"
-          ? await resolveLiveFortFrc20Contract(
-              activeNetwork,
-              "fort1hagddr7esupy9sz3f7l3vps8qghdjexvf6nnqyepzmkezvdextgqpqr64k"
-            )
+          ? await resolveLiveFortFrc20Contract(activeNetwork, DEFAULT_FORT_TFRC20_ADDR)
           : "";
       recipientToCopy =
         asset === "FORT"
@@ -693,7 +785,7 @@ export const App: React.FC = () => {
             chainName: activeNetwork.shortName,
             type: "faucet" as const,
             summary: `Fortitude Shielded Faucet (${asset})`,
-            amount: asset === "FORT" ? "10" : "1,000",
+            amount: asset === "FORT" ? "0.5" : "10",
             symbol: asset === "FORT" ? "FORT" : "tFRC20",
             from: fortAddr,
             txHash: res.tx_hash,
@@ -760,6 +852,11 @@ export const App: React.FC = () => {
             title="Lock Honeypot"
             onClick={() => {
               session.prfSecret?.fill(0);
+              zeroizeDerivedAccounts(derivedAccounts);
+              clearWcSessions();
+              setWcSessions([]);
+              setWcProposal(null);
+              setWcRequestQueue([]);
               setSession(null);
             }}
           >
@@ -865,7 +962,7 @@ export const App: React.FC = () => {
                 onClick={() => handleFortitudeFaucet("FORT")}
               >
                 <Droplets size={13} color="var(--fortitude-soft)" />
-                {faucetBusy ? "Dripping..." : "Faucet +10 FORT"}
+                {faucetBusy ? "Dripping..." : "Faucet +0.5 FORT"}
               </button>
               <button
                 className="hp-pill-btn"
@@ -1131,11 +1228,11 @@ export const App: React.FC = () => {
                       </div>
                       <div className="hp-row hp-muted" style={{ fontSize: "0.74rem" }}>
                         <span>{new Date(ev.ts).toLocaleString()}</span>
-                        {ev.txHash && net && (
+                        {ev.txHash && net && isSafeCustomHttpsUrl(net.explorerUrl) && (
                           <a
                             href={`${net.explorerUrl}/tx/${ev.txHash}`}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                             style={{ display: "inline-flex", alignItems: "center", gap: 3 }}
                           >
                             {ev.txHash.slice(0, 10)}… <ExternalLink size={11} />
@@ -1154,13 +1251,13 @@ export const App: React.FC = () => {
       {/* Footer */}
       <div className="hp-footer">
         <span>Honeypot by Grexie</span>
-        <a href="/dapp" target="_blank" rel="noreferrer">
+        <a href="/dapp" target="_blank" rel="noopener noreferrer">
           dApp WalletConnect Tester ↗
         </a>
-        <a href="https://fortitude.grexie.com" target="_blank" rel="noreferrer">
+        <a href="https://fortitude.grexie.com" target="_blank" rel="noopener noreferrer">
           Fortitude Testnet ↗
         </a>
-        <a href="https://grexie.com" target="_blank" rel="noreferrer">
+        <a href="https://grexie.com" target="_blank" rel="noopener noreferrer">
           grexie.com
         </a>
       </div>
@@ -1202,8 +1299,14 @@ export const App: React.FC = () => {
                   onSubmit={async (e) => {
                     e.preventDefault();
                     const cid = Number(customNetChainId);
-                    if (!customNetName.trim() || !cid || !customNetRpc.startsWith("https://")) {
-                      flash("Enter a name, numeric chain ID, and HTTPS RPC URL.");
+                    if (
+                      !customNetName.trim() ||
+                      !Number.isSafeInteger(cid) ||
+                      cid <= 0 ||
+                      cid > 2_147_483_647 ||
+                      !isSafeCustomHttpsUrl(customNetRpc)
+                    ) {
+                      flash("Enter a name, valid positive chain ID, and public HTTPS RPC URL.");
                       return;
                     }
                     const key = `custom-${cid}-${Date.now()}`;
@@ -1512,28 +1615,45 @@ export const App: React.FC = () => {
           allNetworks={allNetworks}
           onApprove={async () => {
             if (!wcRef.current) return;
-            const caipAccounts = wcProposal.requiredChains
-              .map((c) => {
-                if (c.startsWith("fortitude:")) {
-                  const cid = parseFortitudeCaip2(c);
-                  const supported =
-                    cid !== null &&
-                    allNetworks.some(
-                      (n) => n.kind === "fortitude" && n.caip2 === c && n.chainId === cid
-                    );
-                  if (!supported) return null;
-                  return activeAccount.fortitude ? `${c}:${activeAccount.fortitude.address}` : null;
+            const approvedChains: string[] = [];
+            const caipAccounts: string[] = [];
+            for (const c of wcProposal.requiredChains) {
+              if (c.startsWith("fortitude:")) {
+                const cid = parseFortitudeCaip2(c);
+                const supported =
+                  cid !== null &&
+                  allNetworks.some(
+                    (n) => n.kind === "fortitude" && n.caip2 === c && n.chainId === cid
+                  );
+                if (supported && activeAccount.fortitude) {
+                  approvedChains.push(c);
+                  caipAccounts.push(`${c}:${activeAccount.fortitude.address}`);
                 }
-                return activeAccount.evmAddress ? `${c}:${activeAccount.evmAddress}` : null;
-              })
-              .filter((x): x is string => Boolean(x));
-            if (caipAccounts.length === 0) {
+              } else if (c.startsWith("eip155:")) {
+                const supported = allNetworks.some(
+                  (n) => n.kind === "evm" && n.caip2 === c
+                );
+                if (supported && activeAccount.evmAddress) {
+                  approvedChains.push(c);
+                  caipAccounts.push(`${c}:${activeAccount.evmAddress}`);
+                }
+              }
+            }
+            const approvedMethods = wcProposal.methods.filter((m) =>
+              DEFAULT_WC_METHODS.includes(m)
+            );
+            if (caipAccounts.length === 0 || approvedMethods.length === 0) {
               await wcRef.current.rejectProposal(wcProposal);
               setWcProposal(null);
-              flash("Rejected session: no supported networks for this account.");
+              flash("Rejected session: no supported networks or methods for this account.");
               return;
             }
-            const s = await wcRef.current.approveProposal(wcProposal, caipAccounts);
+            const s = await wcRef.current.approveProposal(
+              wcProposal,
+              caipAccounts,
+              approvedChains,
+              approvedMethods
+            );
             setWcProposal(null);
             flash(`Connected to ${s.peer.name} (E2E Code: ${s.safetyCode})`);
           }}

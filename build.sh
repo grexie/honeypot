@@ -2,7 +2,15 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
-SOLID_BIN="${SOLID_BIN:-/Users/tim/src/grexie/solid-wasm/target/debug/solid}"
+if [ -z "${SOLID_BIN:-}" ]; then
+  if command -v solid >/dev/null 2>&1; then
+    SOLID_BIN="$(command -v solid)"
+  elif [ -x "/Users/tim/src/grexie/solid-wasm/target/release/solid" ]; then
+    SOLID_BIN="/Users/tim/src/grexie/solid-wasm/target/release/solid"
+  else
+    SOLID_BIN="solid"
+  fi
+fi
 
 echo "==> 1. Building Honeypot web frontend..."
 cd "$ROOT_DIR/web"

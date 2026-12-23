@@ -25,7 +25,7 @@ import {
   type ShieldedTxEnvelope,
 } from "../crypto/fortitude";
 import type { NetworkConfig } from "./networks";
-import type { TokenConfig } from "./tokens";
+import { DEFAULT_FORT_TFRC20_ADDR, type TokenConfig } from "./tokens";
 
 let rpcIdCounter = 1;
 
@@ -163,6 +163,32 @@ export async function broadcastEvmRawTx(
   return evmRpcCall<string>(network, "eth_sendRawTransaction", [signedRawHex]);
 }
 
+export async function waitForEvmTransactionReceipt(
+  network: NetworkConfig,
+  txHash: string,
+  timeoutMs = 90_000
+): Promise<{ status: string; blockNumber: string }> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const receipt = await evmRpcCall<{ status?: string; blockNumber?: string } | null>(
+      network,
+      "eth_getTransactionReceipt",
+      [txHash]
+    ).catch(() => null);
+    if (receipt && receipt.blockNumber) {
+      if (receipt.status === "0x0") {
+        throw new Error(`Approval transaction reverted on-chain (${txHash}).`);
+      }
+      return {
+        status: receipt.status ?? "0x1",
+        blockNumber: receipt.blockNumber,
+      };
+    }
+    await new Promise((r) => setTimeout(r, 2500));
+  }
+  throw new Error(`Timed out waiting for confirmation of transaction ${txHash}.`);
+}
+
 // --- Fortitude Testnet RPC via `/api/fortitude` ---
 
 export async function fortitudeApi<T = any>(
@@ -248,11 +274,13 @@ export async function getFortitudeUnspentNotes(
   await ensureFortZkReady();
   const all: ShieldedNoteRecord[] = [];
   let from = 0;
-  for (let page = 0; page < 50; page++) {
+  for (;;) {
     const batch = await listFortitudeNotes(network, from, 200);
     if (!Array.isArray(batch) || batch.length === 0) break;
     all.push(...batch);
-    from = batch[batch.length - 1].leaf_index + 1;
+    const nextFrom = batch[batch.length - 1].leaf_index + 1;
+    if (nextFrom <= from) break;
+    from = nextFrom;
     if (batch.length < 200) break;
   }
   const owned = scanFortOwnedNotes(account, all);
@@ -330,7 +358,11 @@ export async function getFortitudeFrc20Balance(
   contractAddress: string,
   account: FortitudeAccount
 ): Promise<bigint> {
-  const liveContract = await resolveLiveFortFrc20Contract(network, contractAddress);
+  // Only dynamically resolve the built-in default tFRC20 token; never override custom user-imported FRC-20 contracts.
+  const liveContract =
+    contractAddress.toLowerCase() === DEFAULT_FORT_TFRC20_ADDR.toLowerCase()
+      ? await resolveLiveFortFrc20Contract(network, contractAddress)
+      : contractAddress;
   const callerTag = await getFortShieldedContractTag(account, liveContract);
   const calldata = encodeFrc20BalanceOf(callerTag);
   try {

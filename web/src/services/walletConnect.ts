@@ -15,10 +15,12 @@
 
 import {
   buildWcUri,
+  deriveRelayAuthHex,
   deriveSessionKeyHex,
   deriveTopicFromKeyHex,
   e2eDecrypt,
   e2eEncrypt,
+  generateCsprngId,
   generateSymKeyHex,
   generateX25519Keypair,
   parseWcUri,
@@ -48,7 +50,8 @@ export interface WcActiveSession {
   safetyCode: string;
   peer: WcPeerMeta;
   chains: string[];
-  accounts: string[]; // CAIP-10 e.g. "eip155:1:0x...", "fortitude:4077:fort1..."
+  methods: string[];
+  accounts: string[]; // CAIP-10 e.g. "eip155:1:0x...", "fortitude:4314:fort1..."
   connectedAt: number;
 }
 
@@ -73,18 +76,60 @@ interface RelayEnvelope {
 }
 
 const SESSIONS_STORAGE_KEY = "honeypot:wc_sessions:v1";
+const WC_MAX_SKEW_MS = 5 * 60 * 1000;
+
+export const DEFAULT_WC_METHODS = [
+  "eth_sendTransaction",
+  "personal_sign",
+  "eth_signTypedData_v4",
+  "eth_signTypedData",
+  "wallet_switchEthereumChain",
+  "fort_signTransaction",
+  "fort_signMessage",
+];
+
+function isFreshTimestamp(ts: unknown): boolean {
+  return typeof ts === "number" && Number.isFinite(ts) && Math.abs(Date.now() - ts) <= WC_MAX_SKEW_MS;
+}
+
+function wcAad(topic: string, sender: string): string {
+  return `${topic}:${sender}`;
+}
 
 export function loadSavedWcSessions(): WcActiveSession[] {
   try {
-    const raw = localStorage.getItem(SESSIONS_STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as WcActiveSession[]) : [];
+    // Scrub any legacy plaintext localStorage sessions
+    try {
+      localStorage.removeItem(SESSIONS_STORAGE_KEY);
+    } catch {}
+    const raw = sessionStorage.getItem(SESSIONS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as WcActiveSession[];
+    return parsed.map((s) => ({
+      ...s,
+      methods: Array.isArray(s.methods) ? s.methods : [],
+    }));
   } catch {
     return [];
   }
 }
 
 export function saveWcSessions(sessions: WcActiveSession[]): void {
-  localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify(sessions));
+  try {
+    localStorage.removeItem(SESSIONS_STORAGE_KEY);
+  } catch {}
+  try {
+    sessionStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify(sessions));
+  } catch {}
+}
+
+export function clearWcSessions(): void {
+  try {
+    sessionStorage.removeItem(SESSIONS_STORAGE_KEY);
+  } catch {}
+  try {
+    localStorage.removeItem(SESSIONS_STORAGE_KEY);
+  } catch {}
 }
 
 async function publishEncrypted(
@@ -96,9 +141,10 @@ async function publishEncrypted(
   bc?: BroadcastChannel | null,
   relayOrigin = ""
 ): Promise<void> {
-  const id = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const id = generateCsprngId("msg", 12);
   const ts = Date.now();
-  const ciphertext = await e2eEncrypt(keyHex, payload);
+  const ciphertext = await e2eEncrypt(keyHex, payload, wcAad(topic, senderId));
+  const auth = await deriveRelayAuthHex(keyHex);
   const env: RelayEnvelope = { id, topic, sender: senderId, ciphertext, ts };
 
   // 1. Instant cross-tab broadcast (same origin)
@@ -106,7 +152,7 @@ async function publishEncrypted(
     bc?.postMessage(env);
   } catch {}
 
-  // 2. Instant Lambda WebSocket broadcast
+  // 2. Instant Lambda WebSocket notification
   try {
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(env));
@@ -120,11 +166,17 @@ async function publishEncrypted(
     cache: "no-store",
     redirect: "error",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(env),
+    body: JSON.stringify({ ...env, auth }),
   });
 }
 
-async function pollTopic(topic: string, afterSk?: string, relayOrigin = ""): Promise<RelayEnvelope[]> {
+async function pollTopic(
+  topic: string,
+  keyHex: string,
+  afterSk?: string,
+  relayOrigin = ""
+): Promise<RelayEnvelope[]> {
+  const auth = await deriveRelayAuthHex(keyHex);
   const all: RelayEnvelope[] = [];
   let cursor = afterSk;
   for (let page = 0; page < 25; page++) {
@@ -134,7 +186,7 @@ async function pollTopic(topic: string, afterSk?: string, relayOrigin = ""): Pro
       cache: "no-store",
       redirect: "error",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ topic, afterSk: cursor, limit: 40 }),
+      body: JSON.stringify({ topic, auth, afterSk: cursor, limit: 40 }),
     });
     if (!res.ok) break;
     const data = await res.json();
@@ -147,16 +199,22 @@ async function pollTopic(topic: string, afterSk?: string, relayOrigin = ""): Pro
   return all;
 }
 
-async function ackTopic(topic: string, sks: string[], relayOrigin = ""): Promise<void> {
+async function ackTopic(
+  topic: string,
+  keyHex: string,
+  sks: string[],
+  relayOrigin = ""
+): Promise<void> {
   if (sks.length === 0) return;
   try {
+    const auth = await deriveRelayAuthHex(keyHex);
     await fetch(`${relayOrigin}/api/wc/ack`, {
       method: "POST",
       credentials: "omit",
       cache: "no-store",
       redirect: "error",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ topic, sks }),
+      body: JSON.stringify({ topic, auth, sks }),
     });
   } catch {}
 }
@@ -165,7 +223,7 @@ async function ackTopic(topic: string, sks: string[], relayOrigin = ""): Promise
  * Wallet-side E2E WalletConnect Engine (runs inside the Honeypot Wallet tab).
  */
 export class HoneypotWcWalletEngine {
-  private readonly selfId = `wallet_${Math.random().toString(36).slice(2, 10)}`;
+  private readonly selfId = generateCsprngId("wallet", 12);
   private sessions = new Map<string, WcActiveSession>();
   private seenIds = new Set<string>();
   private cursors = new Map<string, string>();
@@ -250,13 +308,14 @@ export class HoneypotWcWalletEngine {
     // Poll pairing topic for dApp's encrypted session_propose (up to 15s)
     const deadline = Date.now() + 15_000;
     while (Date.now() < deadline) {
-      const msgs = await pollTopic(parsed.topic);
+      const msgs = await pollTopic(parsed.topic, parsed.symKey);
       for (const m of msgs) {
         if (m.sender === this.selfId) continue;
         try {
-          const dec = await e2eDecrypt<any>(parsed.symKey, m.ciphertext);
+          const dec = await e2eDecrypt<any>(parsed.symKey, m.ciphertext, wcAad(parsed.topic, m.sender));
+          if (!isFreshTimestamp(dec?.ts)) continue;
           if (dec?.type === "wc_session_propose" && dec?.proposerPublicKey) {
-            if (m.sk) void ackTopic(parsed.topic, [m.sk]);
+            if (m.sk) void ackTopic(parsed.topic, parsed.symKey, [m.sk]);
             const proposal: WcSessionProposal = {
               id: dec.id ?? m.id,
               pairingTopic: parsed.topic,
@@ -267,14 +326,10 @@ export class HoneypotWcWalletEngine {
                 description: "WalletConnect E2E dApp",
                 url: "https://honeypot.grexie.com/dapp",
               },
-              requiredChains: dec.requiredChains ?? ["eip155:1", "eip155:8453", "fortitude:4314"],
-              methods: dec.methods ?? [
-                "eth_sendTransaction",
-                "personal_sign",
-                "eth_signTypedData_v4",
-                "wallet_switchEthereumChain",
-                "fort_signTransaction",
-              ],
+              requiredChains: Array.isArray(dec.requiredChains)
+                ? dec.requiredChains
+                : ["eip155:1", "eip155:8453", "fortitude:4314"],
+              methods: Array.isArray(dec.methods) ? dec.methods : [...DEFAULT_WC_METHODS],
               ts: dec.ts ?? m.ts,
             };
             this.onProposal?.(proposal);
@@ -290,7 +345,9 @@ export class HoneypotWcWalletEngine {
   /** Approves a dApp session proposal, completing the X25519 ECDH E2E handshake. */
   async approveProposal(
     proposal: WcSessionProposal,
-    accounts: string[]
+    accounts: string[],
+    approvedChains?: string[],
+    approvedMethods?: string[]
   ): Promise<WcActiveSession> {
     const walletKp = generateX25519Keypair();
     const { sessionKeyHex, sessionTopic, safetyCode } = await deriveSessionKeyHex(
@@ -298,12 +355,32 @@ export class HoneypotWcWalletEngine {
       proposal.proposerPublicKey
     );
 
+    const chainsFromAccounts = Array.from(
+      new Set(
+        accounts
+          .map((a) => {
+            const parts = a.split(":");
+            return parts.length >= 2 ? `${parts[0]}:${parts[1]}` : "";
+          })
+          .filter(Boolean)
+      )
+    );
+    const chains =
+      approvedChains && approvedChains.length > 0
+        ? approvedChains.filter((c) => proposal.requiredChains.includes(c))
+        : proposal.requiredChains.filter((c) => chainsFromAccounts.includes(c));
+    const methods =
+      approvedMethods && approvedMethods.length > 0
+        ? approvedMethods.filter((m) => DEFAULT_WC_METHODS.includes(m))
+        : proposal.methods.filter((m) => DEFAULT_WC_METHODS.includes(m));
+
     const session: WcActiveSession = {
       sessionTopic,
       sessionKeyHex,
       safetyCode,
       peer: proposal.proposer,
-      chains: proposal.requiredChains,
+      chains,
+      methods,
       accounts,
       connectedAt: Date.now(),
     };
@@ -322,7 +399,8 @@ export class HoneypotWcWalletEngine {
         proposalId: proposal.id,
         responderPublicKey: walletKp.publicKeyHex,
         accounts,
-        chains: proposal.requiredChains,
+        chains,
+        methods,
         walletMeta: {
           name: "Honeypot",
           description: "Honeypot - A pot to store your honey",
@@ -394,26 +472,43 @@ export class HoneypotWcWalletEngine {
 
   private async pollAllSessions(): Promise<void> {
     for (const session of this.sessions.values()) {
-      const msgs = await pollTopic(session.sessionTopic, this.cursors.get(session.sessionTopic));
+      const msgs = await pollTopic(
+        session.sessionTopic,
+        session.sessionKeyHex,
+        this.cursors.get(session.sessionTopic)
+      );
       const ackSks: string[] = [];
       for (const m of msgs) {
-        if (m.sk) this.cursors.set(session.sessionTopic, m.sk);
-        if (m.sender === this.selfId) continue;
-        await this.handleEnvelope(m);
-        if (m.sk) ackSks.push(m.sk);
+        if (m.sender === this.selfId) {
+          if (m.sk) this.cursors.set(session.sessionTopic, m.sk);
+          continue;
+        }
+        const decryptedOk = await this.handleEnvelope(m);
+        if (decryptedOk && m.sk) {
+          this.cursors.set(session.sessionTopic, m.sk);
+          ackSks.push(m.sk);
+        }
       }
-      if (ackSks.length > 0) void ackTopic(session.sessionTopic, ackSks);
+      if (ackSks.length > 0) void ackTopic(session.sessionTopic, session.sessionKeyHex, ackSks);
     }
   }
 
-  private async handleEnvelope(env: RelayEnvelope): Promise<void> {
-    if (!env?.id || env.sender === this.selfId || this.seenIds.has(env.id)) return;
+  private async handleEnvelope(env: RelayEnvelope): Promise<boolean> {
+    if (!env?.id || env.sender === this.selfId) return false;
     const session = this.sessions.get(env.topic);
-    if (!session) return;
-    this.seenIds.add(env.id);
+    if (!session) return false;
 
     try {
-      const dec = await e2eDecrypt<any>(session.sessionKeyHex, env.ciphertext);
+      const dec = await e2eDecrypt<any>(
+        session.sessionKeyHex,
+        env.ciphertext,
+        wcAad(env.topic, env.sender)
+      );
+      // AEAD authentication succeeded — return true so relay cursor advances & acks
+      // even for duplicate (already seen via BroadcastChannel) or stale messages.
+      if (this.seenIds.has(env.id)) return true;
+      if (!isFreshTimestamp(dec?.ts)) return true;
+      this.seenIds.add(env.id);
       if (dec?.type === "wc_session_request") {
         // Focus attention inside the Wallet tab
         try {
@@ -434,7 +529,10 @@ export class HoneypotWcWalletEngine {
         saveWcSessions(this.getSessions());
         this.onSessionsChanged?.(this.getSessions());
       }
-    } catch {}
+      return true;
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -444,7 +542,7 @@ export class HoneypotWcWalletEngine {
  * E2E-encrypted to the Wallet tab for user confirmation.
  */
 export class HoneypotWcDappClient {
-  private readonly selfId = `dapp_${Math.random().toString(36).slice(2, 10)}`;
+  private readonly selfId = generateCsprngId("dapp", 12);
   private readonly relayOrigin: string;
   private readonly walletOrigin: string;
   private ws: WebSocket | null = null;
@@ -479,7 +577,7 @@ export class HoneypotWcDappClient {
     const pairingTopic = deriveTopicFromKeyHex(symKey);
     const uri = buildWcUri(symKey);
     const proposerKp = generateX25519Keypair();
-    const proposalId = `prop_${Date.now()}`;
+    const proposalId = generateCsprngId("prop", 12);
 
     // Publish encrypted session proposal to solid:db mailbox first so the Wallet tab picks it up immediately
     await publishEncrypted(
@@ -492,13 +590,7 @@ export class HoneypotWcDappClient {
         proposerPublicKey: proposerKp.publicKeyHex,
         proposer: this.dappMeta,
         requiredChains,
-        methods: [
-          "eth_sendTransaction",
-          "personal_sign",
-          "eth_signTypedData_v4",
-          "wallet_switchEthereumChain",
-          "fort_signTransaction",
-        ],
+        methods: [...DEFAULT_WC_METHODS],
         ts: Date.now(),
       },
       this.ws,
@@ -515,16 +607,17 @@ export class HoneypotWcDappClient {
     // Wait for encrypted wc_session_settle (X25519 ECDH response from Wallet tab)
     const deadline = Date.now() + 120_000;
     while (Date.now() < deadline) {
-      const msgs = await pollTopic(pairingTopic, undefined, this.relayOrigin);
+      const msgs = await pollTopic(pairingTopic, symKey, undefined, this.relayOrigin);
       for (const m of msgs) {
         if (m.sender === this.selfId) continue;
         try {
-          const dec = await e2eDecrypt<any>(symKey, m.ciphertext);
+          const dec = await e2eDecrypt<any>(symKey, m.ciphertext, wcAad(pairingTopic, m.sender));
+          if (!isFreshTimestamp(dec?.ts)) continue;
           if (dec?.type === "wc_session_reject" && dec?.proposalId === proposalId) {
             throw new Error(dec.reason || "Connection rejected in Honeypot Wallet");
           }
           if (dec?.type === "wc_session_settle" && dec?.responderPublicKey) {
-            if (m.sk) void ackTopic(pairingTopic, [m.sk], this.relayOrigin);
+            if (m.sk) void ackTopic(pairingTopic, symKey, [m.sk], this.relayOrigin);
             const { sessionKeyHex, sessionTopic, safetyCode } = await deriveSessionKeyHex(
               proposerKp.privateKeyHex,
               dec.responderPublicKey
@@ -539,6 +632,7 @@ export class HoneypotWcDappClient {
                 url: this.walletOrigin,
               },
               chains: dec.chains ?? requiredChains,
+              methods: dec.methods ?? [...DEFAULT_WC_METHODS],
               accounts: dec.accounts ?? [],
               connectedAt: Date.now(),
             };
@@ -555,7 +649,7 @@ export class HoneypotWcDappClient {
 
   async request<T = any>(chainId: string, method: string, params: unknown[]): Promise<T> {
     if (!this.session) throw new Error("Not connected to Honeypot Wallet");
-    const reqId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const reqId = generateCsprngId("req", 12);
 
     await publishEncrypted(
       this.session.sessionTopic,
@@ -581,13 +675,23 @@ export class HoneypotWcDappClient {
 
     const deadline = Date.now() + 120_000;
     while (Date.now() < deadline) {
-      const msgs = await pollTopic(this.session.sessionTopic, undefined, this.relayOrigin);
+      const msgs = await pollTopic(
+        this.session.sessionTopic,
+        this.session.sessionKeyHex,
+        undefined,
+        this.relayOrigin
+      );
       for (const m of msgs) {
         if (m.sender === this.selfId) continue;
         try {
-          const dec = await e2eDecrypt<any>(this.session.sessionKeyHex, m.ciphertext);
+          const dec = await e2eDecrypt<any>(
+            this.session.sessionKeyHex,
+            m.ciphertext,
+            wcAad(this.session.sessionTopic, m.sender)
+          );
+          if (!isFreshTimestamp(dec?.ts)) continue;
           if (dec?.type === "wc_session_response" && dec?.id === reqId) {
-            if (m.sk) void ackTopic(this.session.sessionTopic, [m.sk], this.relayOrigin);
+            if (m.sk) void ackTopic(this.session.sessionTopic, this.session.sessionKeyHex, [m.sk], this.relayOrigin);
             if (dec.error) throw new Error(dec.error.message || "Request rejected");
             return dec.result as T;
           }
