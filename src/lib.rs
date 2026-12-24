@@ -102,6 +102,10 @@ pub unsafe extern "C" fn memcmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
 
 const INDEX_HTML: &[u8] = include_bytes!("../web/dist/index.html");
 const FORT_ZK_WASM: &[u8] = include_bytes!("../web/dist/fort_zk.wasm");
+const FAVICON_ICO: &[u8] = include_bytes!("../web/public/favicon.ico");
+const FAVICON_PNG: &[u8] = include_bytes!("../web/public/favicon.png");
+const APPLE_TOUCH_ICON_PNG: &[u8] = include_bytes!("../web/public/apple-touch-icon.png");
+const OG_IMAGE_JPG: &[u8] = include_bytes!("../web/public/og-image.jpg");
 const ASSETS_S3_HOST: &str = "grexie-honeypot-public-013969385921-eu-west-1.s3.eu-west-1.amazonaws.com";
 const FORTITUDE_DEFAULT_RPC: &str = "https://rpc.testnet.fortitude.grexie.com";
 const TABLE_VAULTS: &str = "honeypot_vaults";
@@ -214,6 +218,8 @@ fn is_allowed_static_extension(path: &str) -> bool {
         || path.ends_with(".mjs")
         || path.ends_with(".css")
         || path.ends_with(".png")
+        || path.ends_with(".jpg")
+        || path.ends_with(".jpeg")
         || path.ends_with(".ico")
         || path.ends_with(".webp")
         || path.ends_with(".wasm")
@@ -300,12 +306,30 @@ fn serve_static(path: &str, is_head: bool, out: ResponseOutparam) {
         "public, max-age=86400"
     };
 
-    // Serve `fort_zk.wasm` directly from the immutable `.solid` component (`include_bytes!`,
-    // verified by SHA-256 at build time in `build.sh` and again in the browser by `LIB-01`),
-    // never from mutable S3 origin and without heap allocation or per-request hashing overhead.
-    if trimmed == "fort_zk.wasm" {
-        send_bytes(out, 200, "application/wasm", cc, FORT_ZK_WASM, is_head);
-        return;
+    // Serve `fort_zk.wasm` and core brand icons/social cards directly from the immutable `.solid`
+    // component (`include_bytes!`) for instant 1ms serving and zero S3 roundtrip.
+    match trimmed {
+        "fort_zk.wasm" => {
+            send_bytes(out, 200, "application/wasm", cc, FORT_ZK_WASM, is_head);
+            return;
+        }
+        "favicon.ico" => {
+            send_bytes(out, 200, "image/x-icon", cc, FAVICON_ICO, is_head);
+            return;
+        }
+        "favicon.png" => {
+            send_bytes(out, 200, "image/png", cc, FAVICON_PNG, is_head);
+            return;
+        }
+        "apple-touch-icon.png" => {
+            send_bytes(out, 200, "image/png", cc, APPLE_TOUCH_ICON_PNG, is_head);
+            return;
+        }
+        "og-image.jpg" => {
+            send_bytes(out, 200, "image/jpeg", cc, OG_IMAGE_JPG, is_head);
+            return;
+        }
+        _ => {}
     }
 
     // 1. Prefer the embedded readonly `/public` VFS bundled inside `honeypot.solid` ([HP-03]).
@@ -335,6 +359,8 @@ fn content_type_for(path: &str) -> &'static str {
         "text/css; charset=utf-8"
     } else if path.ends_with(".png") {
         "image/png"
+    } else if path.ends_with(".jpg") || path.ends_with(".jpeg") {
+        "image/jpeg"
     } else if path.ends_with(".svg") {
         "image/svg+xml"
     } else if path.ends_with(".json") || path.ends_with(".webmanifest") {
