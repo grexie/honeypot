@@ -7,7 +7,7 @@ import {
   getFortShieldedContractTag,
 } from "../crypto/fortitude";
 import type { NetworkConfig } from "../services/networks";
-import { resolveLiveFortFrc20Contract } from "../services/rpc";
+import { resolvePinnedFortFrc20Contract } from "../services/rpc";
 import { DEFAULT_FORT_TFRC20_ADDR } from "../services/tokens";
 
 interface ReceiveModalProps {
@@ -40,8 +40,8 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({ network, account, on
         if (!cancelled) setShieldedStr(s);
       })
       .catch(() => {});
-    resolveLiveFortFrc20Contract(network, DEFAULT_FORT_TFRC20_ADDR)
-      .then((contract) => getFortShieldedContractTag(account.fortitude!, contract))
+    const pinnedContract = resolvePinnedFortFrc20Contract(network, DEFAULT_FORT_TFRC20_ADDR);
+    getFortShieldedContractTag(account.fortitude, pinnedContract)
       .then((tag) => {
         if (!cancelled) setFrc20TagHex(bytesToHex(tag));
       })
@@ -111,7 +111,7 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({ network, account, on
               disabled={!hasFort}
               onClick={() => setAddrTab("shielded")}
             >
-              <Shield size={13} /> FORT (forts1:)
+              <Shield size={13} /> FORT (forts2:)
             </button>
             <button
               className={addrTab === "frc20tag" ? "hp-btn-primary" : "hp-btn-secondary"}
@@ -144,7 +144,7 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({ network, account, on
                 {addrTab === "evm"
                   ? `Ethereum / BSC / Base / Polygon (${account.evmPath})`
                   : addrTab === "shielded"
-                    ? `Fortitude v0.5.1 Shielded Address (ML-KEM-768 + KoalaBear STARK)`
+                    ? `Fortitude v0.5.2 Shielded Address (Checksummed forts2: + KoalaBear STARK)`
                     : "Anonymous tFRC20 Holder Tag (64-char hex tag32)"}
               </span>
             </div>
@@ -167,7 +167,7 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({ network, account, on
             {copied
               ? "Copied to Clipboard!"
               : addrTab === "shielded"
-                ? "Copy forts1:... Shielded Address"
+                ? "Copy forts2:... Shielded Address"
                 : addrTab === "frc20tag"
                   ? "Copy Anonymous tFRC20 Tag"
                   : "Copy Address"}

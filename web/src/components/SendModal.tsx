@@ -25,11 +25,11 @@ import {
   getFortitudeFinalityLatest,
   getFortitudeStatus,
   getFortitudeUnspentNotes,
-  resolveLiveFortFrc20Contract,
+  resolvePinnedFortFrc20Contract,
   selectFortNotesForSpend,
   submitFortitudeTx,
 } from "../services/rpc";
-import { DEFAULT_FORT_TFRC20_ADDR, type TokenConfig } from "../services/tokens";
+import type { TokenConfig } from "../services/tokens";
 import { normalizeGenesisHash, resolveLiveFortitudeIdentity } from "../services/wcGuard";
 
 interface SendModalProps {
@@ -67,6 +67,42 @@ export const SendModal: React.FC<SendModalProps> = ({
   const token = tokens.find((t) => t.address === selectedAddr) ?? tokens[0];
   const rawBal = balances[token.address] ?? 0n;
 
+  const handleMaxClick = async () => {
+    setError(null);
+    if (token.kind !== "native") {
+      setAmount(formatTokenBalance(rawBal, token.decimals, 8));
+      return;
+    }
+    // Subtract protocol fee / estimated native gas on Max send ([HP-12]).
+    if (network.kind === "fortitude") {
+      const maxSendable =
+        rawBal > FORT_SHIELDED_TRANSFER_FEE ? rawBal - FORT_SHIELDED_TRANSFER_FEE : 0n;
+      setAmount(formatTokenBalance(maxSendable, token.decimals, 8));
+      return;
+    }
+    if (account.evmAddress) {
+      try {
+        const params = await getEvmTxParams(network, account.evmAddress, {
+          to: isValidEvmAddress(recipient.trim())
+            ? (recipient.trim() as `0x${string}`)
+            : account.evmAddress,
+          value: 1n,
+        });
+        const gasReserve = params.gas * params.maxFeePerGas;
+        const maxSendable = rawBal > gasReserve ? rawBal - gasReserve : 0n;
+        setAmount(formatTokenBalance(maxSendable, token.decimals, 8));
+        return;
+      } catch {
+        // Fallback conservative gas reserve (21,000 * 30 gwei)
+        const fallbackReserve = 21_000n * 30_000_000_000n;
+        const maxSendable = rawBal > fallbackReserve ? rawBal - fallbackReserve : 0n;
+        setAmount(formatTokenBalance(maxSendable, token.decimals, 8));
+        return;
+      }
+    }
+    setAmount(formatTokenBalance(rawBal, token.decimals, 8));
+  };
+
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -75,7 +111,7 @@ export const SendModal: React.FC<SendModalProps> = ({
     const isFortNative = network.kind === "fortitude" && token.kind === "native";
     if (network.kind === "fortitude") {
       if (isFortNative && !isValidFortShieldedAddress(to)) {
-        setError("Protocol V5 is shielded-only: enter a valid forts1:... shielded payment address.");
+        setError("Protocol V8 is shielded-only: enter a valid forts2:... or forts1:... shielded payment address.");
         return;
       }
       if (!isFortNative && !isValidFortTagHex(to)) {
@@ -104,13 +140,11 @@ export const SendModal: React.FC<SendModalProps> = ({
           throw new Error("This account does not have a Fortitude key. Switch to a dual-chain or Fortitude account.");
         }
         await ensureFortZkReady();
-        const [{ notes }, status] = await Promise.all([
+        const [{ notes }, status, finality] = await Promise.all([
           getFortitudeUnspentNotes(network, account.fortitude),
           getFortitudeStatus(network),
+          getFortitudeFinalityLatest(network),
         ]);
-        const finality = status?.genesis_hash
-          ? undefined
-          : await getFortitudeFinalityLatest(network).catch(() => undefined);
         const identity = resolveLiveFortitudeIdentity(status, finality);
         if (!identity.ok) {
           throw new Error(identity.error);
@@ -133,7 +167,11 @@ export const SendModal: React.FC<SendModalProps> = ({
 
         if (isNative) {
           const chosen = selectFortNotesForSpend(notes, amountRaw + FORT_SHIELDED_TRANSFER_FEE);
-          const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(network, chosen);
+          const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+            network,
+            chosen,
+            finality
+          );
           const env = buildFortShieldedTransfer({
             account: account.fortitude,
             spends,
@@ -141,26 +179,29 @@ export const SendModal: React.FC<SendModalProps> = ({
             amount: amountRaw,
             anchorRoot,
             chainId: liveChainId,
+            genesisHash: identity.genesisHash,
           });
           const res = await submitFortitudeTx(network, env);
           onSuccess({ txHash: res.tx_hash, to, amount, symbol: token.symbol });
           onClose();
           return;
         } else {
-          const liveContract =
-            token.address.toLowerCase() === DEFAULT_FORT_TFRC20_ADDR.toLowerCase()
-              ? await resolveLiveFortFrc20Contract(network, token.address)
-              : token.address;
+          const pinnedContract = resolvePinnedFortFrc20Contract(network, token.address);
           const chosen = selectFortNotesForSpend(notes, FORT_SHIELDED_CALL_FEE);
-          const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(network, chosen);
+          const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+            network,
+            chosen,
+            finality
+          );
           const env = buildFortShieldedFrc20Transfer({
             account: account.fortitude,
             spends,
-            contractAddress: liveContract,
+            contractAddress: pinnedContract,
             recipientTagHex: to,
             amount: amountRaw,
             anchorRoot,
             chainId: liveChainId,
+            genesisHash: identity.genesisHash,
           });
           const res = await submitFortitudeTx(network, env);
           onSuccess({ txHash: res.tx_hash, to, amount, symbol: token.symbol });
@@ -243,7 +284,7 @@ export const SendModal: React.FC<SendModalProps> = ({
               Recipient (
               {network.kind === "fortitude"
                 ? token.kind === "native"
-                  ? "forts1:... shielded address"
+                  ? "forts2:... or forts1:... shielded address"
                   : "64-char hex anonymous holder tag32"
                 : "0x... address"}
               )
@@ -253,7 +294,7 @@ export const SendModal: React.FC<SendModalProps> = ({
               placeholder={
                 network.kind === "fortitude"
                   ? token.kind === "native"
-                    ? "forts1:..."
+                    ? "forts2:..."
                     : "64-char hex tag32..."
                   : "0x..."
               }
@@ -278,7 +319,7 @@ export const SendModal: React.FC<SendModalProps> = ({
                   cursor: "pointer",
                   fontWeight: 600,
                 }}
-                onClick={() => setAmount(formatTokenBalance(rawBal, token.decimals, 8))}
+                onClick={() => void handleMaxClick()}
               >
                 Max: {formatTokenBalance(rawBal, token.decimals)}
               </button>
@@ -297,7 +338,7 @@ export const SendModal: React.FC<SendModalProps> = ({
               <span className="hp-muted">Proof / Signing</span>
               <span className="hp-mono">
                 {network.kind === "fortitude"
-                  ? "Plonky3 KoalaBear + Poseidon2 ZK-STARK (v0.5.1)"
+                  ? "Plonky3 KoalaBear + Poseidon2 ZK-STARK (v0.5.2)"
                   : "secp256k1 EIP-1559"}
               </span>
             </div>

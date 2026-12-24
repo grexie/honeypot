@@ -41,7 +41,7 @@ export async function pushEncryptedVaultToCloud(params: {
   credentialId?: string;
   seedFingerprint?: string;
   authHash: string;
-  authToken?: string;
+  authToken: string;
   previousAuthToken?: string;
   envelope: EncryptedVaultEnvelope;
   updatedAt: number;

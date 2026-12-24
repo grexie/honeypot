@@ -10,11 +10,14 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use wasi::clocks::wall_clock;
+use wasi::filesystem::preopens;
+use wasi::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
 use wasi::http::outgoing_handler;
 use wasi::http::types::{
     Fields, IncomingRequest, Method, OutgoingBody, OutgoingRequest, OutgoingResponse,
     ResponseOutparam, Scheme,
 };
+use wasi::io::streams::StreamError;
 
 wit_bindgen::generate!({
     path: "wit/db.wit",
@@ -98,6 +101,7 @@ pub unsafe extern "C" fn memcmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
 }
 
 const INDEX_HTML: &[u8] = include_bytes!("../web/dist/index.html");
+const FORT_ZK_WASM: &[u8] = include_bytes!("../web/dist/fort_zk.wasm");
 const ASSETS_S3_HOST: &str = "grexie-honeypot-public-013969385921-eu-west-1.s3.eu-west-1.amazonaws.com";
 const FORTITUDE_DEFAULT_RPC: &str = "https://rpc.testnet.fortitude.grexie.com";
 const TABLE_VAULTS: &str = "honeypot_vaults";
@@ -106,6 +110,9 @@ const MAX_REQ_BODY: usize = 512 * 1024;
 const MAX_VAULT_BODY: usize = 128 * 1024;
 const MAX_WC_BODY: usize = 32 * 1024;
 const MAX_WC_CIPHERTEXT: usize = 28 * 1024;
+const MAX_STATIC_RESP: usize = 3_000_000;
+const MAX_RPC_RESP: usize = 512 * 1024;
+const MAX_ICON_RESP: usize = 262_144;
 
 struct HoneypotServer;
 
@@ -125,7 +132,7 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 200,
                 "application/json; charset=utf-8",
                 "no-store",
-                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"1.2.1","fortitude_protocol":"v0.5.1-koalabear","closed_source":true,"runtime":"solid-hosted-wasip2"}"#,
+                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"1.2.2","fortitude_protocol":"v0.5.2-koalabear","closed_source":true,"runtime":"solid-hosted-wasip2"}"#,
                 false,
             );
             return;
@@ -201,8 +208,76 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
     }
 }
 
+fn is_allowed_static_extension(path: &str) -> bool {
+    // Strictly allow non-HTML/non-SVG static assets only ([HP-03]); index.html is served from embedded INDEX_HTML.
+    path.ends_with(".js")
+        || path.ends_with(".mjs")
+        || path.ends_with(".css")
+        || path.ends_with(".png")
+        || path.ends_with(".ico")
+        || path.ends_with(".webp")
+        || path.ends_with(".wasm")
+        || path.ends_with(".json")
+        || path.ends_with(".webmanifest")
+        || path.ends_with(".woff2")
+        || path.ends_with(".ttf")
+}
+
+fn read_embedded_public_file(rel_path: &str) -> Option<Vec<u8>> {
+    let dirs = preopens::get_directories();
+    for (dir, mount_path) in dirs {
+        let m = mount_path.trim_matches('/');
+        if m != "public" {
+            continue;
+        }
+        let Ok(file) = dir.open_at(
+            PathFlags::empty(),
+            rel_path,
+            OpenFlags::empty(),
+            DescriptorFlags::READ,
+        ) else {
+            return None;
+        };
+        let cap = match file.stat() {
+            Ok(st) => {
+                if st.size > MAX_STATIC_RESP as u64 {
+                    return None;
+                }
+                st.size as usize
+            }
+            Err(_) => 8192,
+        };
+        let mut out = Vec::with_capacity(cap);
+        let mut offset: u64 = 0;
+        loop {
+            match file.read(65_536, offset) {
+                Ok((chunk, eof)) => {
+                    if !chunk.is_empty() {
+                        if out.len().saturating_add(chunk.len()) > MAX_STATIC_RESP {
+                            return None;
+                        }
+                        offset = offset.saturating_add(chunk.len() as u64);
+                        out.extend_from_slice(&chunk);
+                    }
+                    if eof || chunk.is_empty() {
+                        break;
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
 fn serve_static(path: &str, is_head: bool, out: ResponseOutparam) {
-    if path.contains("..") || path.contains('\0') || path.contains('\\') {
+    if path.contains("..")
+        || path.contains('\0')
+        || path.contains('\\')
+        || path.starts_with("//")
+        || path.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+    {
         send_bytes(out, 400, "text/plain; charset=utf-8", "no-store", b"Bad Request", is_head);
         return;
     }
@@ -211,17 +286,41 @@ fn serve_static(path: &str, is_head: bool, out: ResponseOutparam) {
         send_bytes(out, 200, "text/html; charset=utf-8", "no-cache", INDEX_HTML, is_head);
         return;
     }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_'))
+        || !is_allowed_static_extension(trimmed)
+    {
+        send_bytes(out, 404, "text/plain; charset=utf-8", "no-store", b"Not Found", is_head);
+        return;
+    }
+    let cc = if trimmed.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=86400"
+    };
+
+    // Serve `fort_zk.wasm` directly from the immutable `.solid` component (`include_bytes!`,
+    // verified by SHA-256 at build time in `build.sh` and again in the browser by `LIB-01`),
+    // never from mutable S3 origin and without heap allocation or per-request hashing overhead.
+    if trimmed == "fort_zk.wasm" {
+        send_bytes(out, 200, "application/wasm", cc, FORT_ZK_WASM, is_head);
+        return;
+    }
+
+    // 1. Prefer the embedded readonly `/public` VFS bundled inside `honeypot.solid` ([HP-03]).
+    if let Some(bytes) = read_embedded_public_file(trimmed) {
+        send_bytes(out, 200, content_type_for(trimmed), cc, &bytes, is_head);
+        return;
+    }
+
+    // 2. Fallback to S3 origin ONLY for allowlisted non-HTML/non-SVG static extensions.
     let mut url = String::from("https://");
     url.push_str(ASSETS_S3_HOST);
     url.push('/');
     url.push_str(trimmed);
-    match forward_http("GET", &url, None, &[]) {
+    match forward_http("GET", &url, None, &[], MAX_STATIC_RESP) {
         Ok((200, bytes)) => {
-            let cc = if trimmed.starts_with("assets/") {
-                "public, max-age=31536000, immutable"
-            } else {
-                "public, max-age=86400"
-            };
             send_bytes(out, 200, content_type_for(trimmed), cc, &bytes, is_head);
         }
         Ok((status, _)) => send_bytes(out, status, "text/plain; charset=utf-8", "no-store", b"Not Found", is_head),
@@ -363,25 +462,50 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
 
     let cred_id = json_get_str(body, "credentialId");
     let seed_fp = json_get_str(body, "seedFingerprint");
-    let auth_token = json_get_str(body, "authToken");
+    let Some(auth_token) = json_get_str(body, "authToken").filter(|t| !t.is_empty()) else {
+        send_err(out, 401, "missing authToken");
+        return;
+    };
+    // Always bind authToken to authHash on BOTH initial creation and updates ([HP-02]).
+    if !ct_eq_ascii_hex(&sha256_hex(auth_token.as_bytes()), &auth_hash) {
+        send_err(out, 403, "authToken does not match authHash");
+        return;
+    }
     let prev_auth_token = json_get_str(body, "previousAuthToken");
     let updated_at = json_get_u64(body, "updatedAt").unwrap_or(0);
 
     let pk = prefixed("VAULT#", &vault_id);
     let key = db::KeyValue { pk: pk.clone(), sk: Some("LATEST".to_string()) };
 
+    let mut old_cred_id: Option<String> = None;
+    let mut old_seed_fp: Option<String> = None;
     match db::get_item(TABLE_VAULTS, &key, true) {
-        Ok(Some(existing)) => match verify_vault_auth(&existing.attributes_json, auth_token.as_deref()) {
-            Ok(true) => {}
-            Ok(false) => {
+        Ok(Some(existing)) => {
+            let ok_cur = match verify_vault_auth(&existing.attributes_json, Some(&auth_token)) {
+                Ok(v) => v,
+                Err(msg) => {
+                    send_err(out, 403, msg);
+                    return;
+                }
+            };
+            let ok_prev = if !ok_cur && prev_auth_token.is_some() {
+                match verify_vault_auth(&existing.attributes_json, prev_auth_token.as_deref()) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        send_err(out, 403, msg);
+                        return;
+                    }
+                }
+            } else {
+                false
+            };
+            if !ok_cur && !ok_prev {
                 send_err(out, 403, "vault auth verification failed");
                 return;
             }
-            Err(msg) => {
-                send_err(out, 403, msg);
-                return;
-            }
-        },
+            old_cred_id = json_get_str(&existing.attributes_json, "credentialId");
+            old_seed_fp = json_get_str(&existing.attributes_json, "seedFingerprint");
+        }
         Ok(None) => {}
         Err(_) => {
             send_err(out, 500, "vault storage error");
@@ -397,7 +521,7 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
         if let Err((st, msg)) = verify_index_overwrite_auth(
             prefixed("CRED#", cid),
             &vault_id,
-            auth_token.as_deref(),
+            Some(&auth_token),
             prev_auth_token.as_deref(),
         ) {
             send_err(out, st, msg);
@@ -413,7 +537,7 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
         if let Err((st, msg)) = verify_index_overwrite_auth(
             prefixed("SEEDFP#", fp),
             &vault_id,
-            auth_token.as_deref(),
+            Some(&auth_token),
             prev_auth_token.as_deref(),
         ) {
             send_err(out, st, msg);
@@ -435,42 +559,80 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
     push_u64(&mut doc, updated_at);
     doc.push('}');
 
-    if db::put_item(
-        TABLE_VAULTS,
-        &db::Item { pk, sk: Some("LATEST".to_string()), attributes_json: doc },
-    )
-    .is_err()
-    {
-        send_err(out, 500, "vault storage error");
-        return;
-    }
-
     let mut idx_doc = String::from(r#"{"vaultId":""#);
     push_json_escaped(&mut idx_doc, &vault_id);
     idx_doc.push_str(r#"","updatedAt":"#);
     push_u64(&mut idx_doc, updated_at);
     idx_doc.push('}');
 
+    // Atomically write VAULT#, CRED#, SEEDFP#, and delete any stale rotated index entries ([HP-02]).
+    let mut ops: Vec<db::TransactItem> = Vec::with_capacity(5);
+    ops.push(db::TransactItem {
+        table: TABLE_VAULTS.to_string(),
+        op: db::WriteOp::Put(db::Item {
+            pk,
+            sk: Some("LATEST".to_string()),
+            attributes_json: doc,
+        }),
+    });
+
     if let Some(cid) = cred_id.as_deref() {
-        let _ = db::put_item(
-            TABLE_VAULTS,
-            &db::Item {
+        ops.push(db::TransactItem {
+            table: TABLE_VAULTS.to_string(),
+            op: db::WriteOp::Put(db::Item {
                 pk: prefixed("CRED#", cid),
                 sk: Some("VAULT".to_string()),
                 attributes_json: idx_doc.clone(),
-            },
-        );
+            }),
+        });
+    }
+    if let Some(prev_cid) = old_cred_id.as_deref() {
+        if cred_id.as_deref() != Some(prev_cid) && validate_id(prev_cid, 256) {
+            let old_idx_key = db::KeyValue {
+                pk: prefixed("CRED#", prev_cid),
+                sk: Some("VAULT".to_string()),
+            };
+            if let Ok(Some(item)) = db::get_item(TABLE_VAULTS, &old_idx_key, true) {
+                if json_get_str(&item.attributes_json, "vaultId").as_deref() == Some(vault_id.as_str()) {
+                    ops.push(db::TransactItem {
+                        table: TABLE_VAULTS.to_string(),
+                        op: db::WriteOp::Delete(old_idx_key),
+                    });
+                }
+            }
+        }
     }
 
     if let Some(fp) = seed_fp.as_deref() {
-        let _ = db::put_item(
-            TABLE_VAULTS,
-            &db::Item {
+        ops.push(db::TransactItem {
+            table: TABLE_VAULTS.to_string(),
+            op: db::WriteOp::Put(db::Item {
                 pk: prefixed("SEEDFP#", fp),
                 sk: Some("VAULT".to_string()),
                 attributes_json: idx_doc,
-            },
-        );
+            }),
+        });
+    }
+    if let Some(prev_fp) = old_seed_fp.as_deref() {
+        if seed_fp.as_deref() != Some(prev_fp) && validate_id(prev_fp, 128) {
+            let old_idx_key = db::KeyValue {
+                pk: prefixed("SEEDFP#", prev_fp),
+                sk: Some("VAULT".to_string()),
+            };
+            if let Ok(Some(item)) = db::get_item(TABLE_VAULTS, &old_idx_key, true) {
+                if json_get_str(&item.attributes_json, "vaultId").as_deref() == Some(vault_id.as_str()) {
+                    ops.push(db::TransactItem {
+                        table: TABLE_VAULTS.to_string(),
+                        op: db::WriteOp::Delete(old_idx_key),
+                    });
+                }
+            }
+        }
+    }
+
+    if db::transact_write(&ops).is_err() {
+        send_err(out, 500, "vault storage error");
+        return;
     }
 
     let mut resp = String::from(r#"{"ok":true,"vaultId":""#);
@@ -483,7 +645,7 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
 
 fn handle_vault_get(body: &str, out: ResponseOutparam) {
     let Some(auth_token) = json_get_str(body, "authToken").filter(|t| !t.is_empty()) else {
-        send_err(out, 401, "missing authToken");
+        send_err(out, 403, "vault not found or unauthorized");
         return;
     };
 
@@ -517,8 +679,9 @@ fn handle_vault_get(body: &str, out: ResponseOutparam) {
         }
     }
 
+    // Uniform 403 response for absent vault/index vs unauthorized authToken to eliminate existence oracle ([HP-02]).
     let Some(resolved) = vid else {
-        send_bytes(out, 200, "application/json; charset=utf-8", "no-store", br#"{"found":false}"#, false);
+        send_err(out, 403, "vault not found or unauthorized");
         return;
     };
 
@@ -527,12 +690,8 @@ fn handle_vault_get(body: &str, out: ResponseOutparam) {
         Ok(Some(item)) => {
             match verify_vault_auth(&item.attributes_json, Some(&auth_token)) {
                 Ok(true) => {}
-                Ok(false) => {
-                    send_err(out, 403, "vault auth verification failed");
-                    return;
-                }
-                Err(msg) => {
-                    send_err(out, 403, msg);
+                Ok(false) | Err(_) => {
+                    send_err(out, 403, "vault not found or unauthorized");
                     return;
                 }
             }
@@ -554,17 +713,8 @@ fn handle_vault_get(body: &str, out: ResponseOutparam) {
             resp.push_str("}}");
             send_bytes(out, 200, "application/json; charset=utf-8", "no-store", resp.as_bytes(), false);
         }
-        Ok(None) => send_bytes(out, 200, "application/json; charset=utf-8", "no-store", br#"{"found":false}"#, false),
+        Ok(None) => send_err(out, 403, "vault not found or unauthorized"),
         Err(_) => send_err(out, 500, "vault storage error"),
-    }
-}
-
-fn delete_index_if_owned(idx_pk: String, owner_vid: &str) {
-    let key = db::KeyValue { pk: idx_pk, sk: Some("VAULT".to_string()) };
-    if let Ok(Some(item)) = db::get_item(TABLE_VAULTS, &key, true) {
-        if json_get_str(&item.attributes_json, "vaultId").as_deref() == Some(owner_vid) {
-            let _ = db::delete_item(TABLE_VAULTS, &key);
-        }
     }
 }
 
@@ -574,14 +724,14 @@ fn handle_vault_delete(body: &str, out: ResponseOutparam) {
         return;
     };
     let Some(tok) = json_get_str(body, "authToken").filter(|t| !t.is_empty()) else {
-        send_err(out, 400, "missing authToken");
+        send_err(out, 403, "vault not found or unauthorized");
         return;
     };
     let key = db::KeyValue { pk: prefixed("VAULT#", &vid), sk: Some("LATEST".to_string()) };
     let existing = match db::get_item(TABLE_VAULTS, &key, true) {
         Ok(Some(item)) => item,
         Ok(None) => {
-            send_bytes(out, 200, "application/json; charset=utf-8", "no-store", br#"{"ok":true,"deleted":false}"#, false);
+            send_err(out, 403, "vault not found or unauthorized");
             return;
         }
         Err(_) => {
@@ -591,28 +741,45 @@ fn handle_vault_delete(body: &str, out: ResponseOutparam) {
     };
     match verify_vault_auth(&existing.attributes_json, Some(&tok)) {
         Ok(true) => {}
-        Ok(false) => {
-            send_err(out, 403, "vault auth verification failed");
-            return;
-        }
-        Err(msg) => {
-            send_err(out, 403, msg);
+        Ok(false) | Err(_) => {
+            send_err(out, 403, "vault not found or unauthorized");
             return;
         }
     }
-    if db::delete_item(TABLE_VAULTS, &key).is_err() {
-        send_err(out, 500, "vault storage error");
-        return;
-    }
+    let mut ops: Vec<db::TransactItem> = Vec::with_capacity(3);
+    ops.push(db::TransactItem {
+        table: TABLE_VAULTS.to_string(),
+        op: db::WriteOp::Delete(key),
+    });
     if let Some(cid) = json_get_str(&existing.attributes_json, "credentialId") {
         if validate_id(&cid, 256) {
-            delete_index_if_owned(prefixed("CRED#", &cid), &vid);
+            let idx_key = db::KeyValue { pk: prefixed("CRED#", &cid), sk: Some("VAULT".to_string()) };
+            if let Ok(Some(item)) = db::get_item(TABLE_VAULTS, &idx_key, true) {
+                if json_get_str(&item.attributes_json, "vaultId").as_deref() == Some(vid.as_str()) {
+                    ops.push(db::TransactItem {
+                        table: TABLE_VAULTS.to_string(),
+                        op: db::WriteOp::Delete(idx_key),
+                    });
+                }
+            }
         }
     }
     if let Some(fp) = json_get_str(&existing.attributes_json, "seedFingerprint") {
         if validate_id(&fp, 128) {
-            delete_index_if_owned(prefixed("SEEDFP#", &fp), &vid);
+            let idx_key = db::KeyValue { pk: prefixed("SEEDFP#", &fp), sk: Some("VAULT".to_string()) };
+            if let Ok(Some(item)) = db::get_item(TABLE_VAULTS, &idx_key, true) {
+                if json_get_str(&item.attributes_json, "vaultId").as_deref() == Some(vid.as_str()) {
+                    ops.push(db::TransactItem {
+                        table: TABLE_VAULTS.to_string(),
+                        op: db::WriteOp::Delete(idx_key),
+                    });
+                }
+            }
         }
+    }
+    if db::transact_write(&ops).is_err() {
+        send_err(out, 500, "vault storage error");
+        return;
     }
     send_bytes(out, 200, "application/json; charset=utf-8", "no-store", br#"{"ok":true,"deleted":true}"#, false);
 }
@@ -874,26 +1041,38 @@ fn default_evm_rpcs(chain_id: u64) -> &'static [&'static str] {
     }
 }
 
-fn is_safe_https(url: &str) -> bool {
-    if !url.starts_with("https://") || url.len() > 512 {
-        return false;
+struct ParsedHttpsUrl<'a> {
+    authority: &'a str,
+    host_lower: String,
+    path_with_query: String,
+    has_tail: bool,
+}
+
+/// Unified strict HTTPS URL parser shared between `is_safe_https`, `/api/fortitude`, `/api/icon`,
+/// and `forward_http` so authority splitting and validation can never diverge (`[HP-01]`).
+fn parse_safe_https_url(url: &str, max_len: usize) -> Option<ParsedHttpsUrl<'_>> {
+    if !url.starts_with("https://") || url.len() > max_len {
+        return None;
     }
     if url.bytes().any(|b| b <= 0x20 || b >= 0x7f || b == b'\\') {
-        return false;
+        return None;
     }
     let rest = &url["https://".len()..];
-    let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    let (authority, tail) = match rest.find(&['/', '?', '#'][..]) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
     if authority.is_empty()
         || authority.contains('@')
         || authority.contains('[')
         || authority.contains(']')
     {
-        return false;
+        return None;
     }
     let host = match authority.split_once(':') {
         Some((h, port)) => {
             if port != "443" {
-                return false;
+                return None;
             }
             h
         }
@@ -907,7 +1086,7 @@ fn is_safe_https(url: &str) -> bool {
         || lower.contains("..")
         || !lower.contains('.')
     {
-        return false;
+        return None;
     }
     if lower == "localhost"
         || lower.ends_with(".localhost")
@@ -916,7 +1095,7 @@ fn is_safe_https(url: &str) -> bool {
         || lower.ends_with(".internal")
         || lower.ends_with(".home.arpa")
     {
-        return false;
+        return None;
     }
     let mut last_label = "";
     for label in lower.split('.') {
@@ -924,16 +1103,62 @@ fn is_safe_https(url: &str) -> bool {
             || label.len() > 63
             || label.starts_with('-')
             || label.ends_with('-')
-            || !label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         {
-            return false;
+            return None;
         }
         last_label = label;
     }
     // Reject all IPv4, octal, hex, and integer IP literals by requiring an alphabetic/punycode TLD.
     let valid_tld = (last_label.len() >= 2 && last_label.bytes().all(|b| b.is_ascii_lowercase()))
         || (last_label.starts_with("xn--") && last_label.len() > 4);
-    valid_tld
+    if !valid_tld {
+        return None;
+    }
+    let pq_no_frag = tail.split('#').next().unwrap_or("");
+    let path_with_query = if pq_no_frag.is_empty() {
+        String::from("/")
+    } else if pq_no_frag.starts_with('/') {
+        pq_no_frag.to_string()
+    } else {
+        let mut s = String::with_capacity(pq_no_frag.len() + 1);
+        s.push('/');
+        s.push_str(pq_no_frag);
+        s
+    };
+    let has_tail = !tail.is_empty() && tail != "/";
+    Some(ParsedHttpsUrl {
+        authority,
+        host_lower: lower,
+        path_with_query,
+        has_tail,
+    })
+}
+
+fn is_safe_https(url: &str) -> bool {
+    parse_safe_https_url(url, 512).is_some()
+}
+
+fn is_allowed_icon_host(host_lower: &str) -> bool {
+    matches!(
+        host_lower,
+        "raw.githubusercontent.com"
+            | "assets.coingecko.com"
+            | "fortitude.grexie.com"
+            | "grexie.com"
+            | "cdn.jsdelivr.net"
+            | "tokens.1inch.io"
+    )
+}
+
+fn is_valid_price_coin_key(coin: &str) -> bool {
+    coin.len() >= 2
+        && coin.len() <= 80
+        && coin
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
 }
 
 fn is_allowed_fortitude_path(path: &str) -> bool {
@@ -1030,9 +1255,13 @@ fn handle_evm_rpc(body: &str, out: ResponseOutparam) {
         return;
     }
     for u in urls.iter().take(2) {
-        if let Ok((st, resp)) =
-            forward_http("POST", u, Some(payload_raw.as_bytes()), &[("content-type", "application/json")])
-        {
+        if let Ok((st, resp)) = forward_http(
+            "POST",
+            u,
+            Some(payload_raw.as_bytes()),
+            &[("content-type", "application/json")],
+            MAX_RPC_RESP,
+        ) {
             if (200..300).contains(&st) && !resp.is_empty() {
                 send_bytes(out, 200, "application/json; charset=utf-8", "no-store", &resp, false);
                 return;
@@ -1056,10 +1285,22 @@ fn handle_fortitude_rpc(body: &str, out: ResponseOutparam) {
         send_err(out, 405, "disallowed rpc method");
         return;
     }
-    let base = json_get_str(body, "rpcUrl")
-        .filter(|u| is_safe_https(u))
-        .unwrap_or_else(|| FORTITUDE_DEFAULT_RPC.to_string());
-    let mut full = String::from(base.trim_end_matches('/'));
+    // Reject any rpcUrl base carrying a path, query, or fragment ([HP-01]).
+    let base = match json_get_str(body, "rpcUrl") {
+        Some(raw) => {
+            let trimmed = raw.trim().trim_end_matches('/');
+            match parse_safe_https_url(trimmed, 512) {
+                Some(p) if !p.has_tail => trimmed.to_string(),
+                _ => {
+                    send_err(out, 400, "invalid fortitude rpcUrl base");
+                    return;
+                }
+            }
+        }
+        None => FORTITUDE_DEFAULT_RPC.to_string(),
+    };
+    let mut full = String::with_capacity(base.len() + path.len());
+    full.push_str(&base);
     full.push_str(&path);
     let json_body_raw = json_get_raw(body, "body");
     let raw_body_str = if json_body_raw.is_none() {
@@ -1081,7 +1322,7 @@ fn handle_fortitude_rpc(body: &str, out: ResponseOutparam) {
     } else {
         &[]
     };
-    match forward_http(&method, &full, send_payload, hdrs) {
+    match forward_http(&method, &full, send_payload, hdrs, MAX_RPC_RESP) {
         Ok((st, bytes)) => send_bytes(out, st, "application/json; charset=utf-8", "no-store", &bytes, false),
         Err(e) => send_err(out, 502, e),
     }
@@ -1119,7 +1360,7 @@ fn handle_swap_quote(body: &str, out: ResponseOutparam) {
     url.push_str("&slippage=");
     url.push_str(slip);
     url.push_str("&integrator=honeypot");
-    match forward_http("GET", &url, None, &[("accept", "application/json")]) {
+    match forward_http("GET", &url, None, &[("accept", "application/json")], MAX_RPC_RESP) {
         Ok((st, bytes)) => send_bytes(out, st, "application/json; charset=utf-8", "no-store", &bytes, false),
         Err(e) => send_err(out, 502, e),
     }
@@ -1142,7 +1383,7 @@ fn handle_bridge_status(body: &str, out: ResponseOutparam) {
         url.push_str("&bridge=");
         push_url_encoded(&mut url, &b);
     }
-    match forward_http("GET", &url, None, &[("accept", "application/json")]) {
+    match forward_http("GET", &url, None, &[("accept", "application/json")], MAX_RPC_RESP) {
         Ok((st, bytes)) => send_bytes(out, st, "application/json; charset=utf-8", "no-store", &bytes, false),
         Err(e) => send_err(out, 502, e),
     }
@@ -1209,12 +1450,22 @@ fn handle_icon_proxy(raw_path: &str, out: ResponseOutparam) {
         send_err(out, 400, "missing url");
         return;
     };
-    if url.len() > 512 || !is_safe_https(&url) {
+    let Some(parsed_icon) = parse_safe_https_url(&url, 512) else {
         send_err(out, 400, "invalid icon url");
         return;
+    };
+    if !is_allowed_icon_host(&parsed_icon.host_lower) {
+        send_err(out, 403, "disallowed icon host");
+        return;
     }
-    match forward_http("GET", &url, None, &[("accept", "image/png,image/jpeg,image/webp,image/gif,image/x-icon")]) {
-        Ok((st, bytes)) if (200..300).contains(&st) && !bytes.is_empty() && bytes.len() <= 262_144 => {
+    match forward_http(
+        "GET",
+        &url,
+        None,
+        &[("accept", "image/png,image/jpeg,image/webp,image/gif,image/x-icon")],
+        MAX_ICON_RESP,
+    ) {
+        Ok((st, bytes)) if (200..300).contains(&st) && !bytes.is_empty() && bytes.len() <= MAX_ICON_RESP => {
             if let Some(mime) = sniff_image_mime(&bytes) {
                 let headers = Fields::new();
                 let _ = headers.set(&"content-type".to_string(), &[mime.as_bytes().to_vec()]);
@@ -1241,7 +1492,7 @@ fn handle_prices(body: &str, out: ResponseOutparam) {
         return;
     };
     let coins = parse_json_string_array(arr);
-    if coins.is_empty() || coins.len() > 60 {
+    if coins.is_empty() || coins.len() > 60 || !coins.iter().all(|c| is_valid_price_coin_key(c)) {
         send_err(out, 400, "invalid coins");
         return;
     }
@@ -1252,7 +1503,7 @@ fn handle_prices(body: &str, out: ResponseOutparam) {
         }
         push_url_encoded(&mut url, c);
     }
-    match forward_http("GET", &url, None, &[("accept", "application/json")]) {
+    match forward_http("GET", &url, None, &[("accept", "application/json")], MAX_RPC_RESP) {
         Ok((st, bytes)) => send_bytes(out, st, "application/json; charset=utf-8", "public, max-age=30", &bytes, false),
         Err(e) => send_err(out, 502, e),
     }
@@ -1263,18 +1514,9 @@ fn forward_http(
     url: &str,
     body: Option<&[u8]>,
     extra_headers: &[(&str, &str)],
+    max_resp_bytes: usize,
 ) -> Result<(u16, Vec<u8>), &'static str> {
-    let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (Scheme::Https, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (Scheme::Http, r)
-    } else {
-        return Err("unsupported scheme");
-    };
-    let (authority, pq) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
+    let parsed = parse_safe_https_url(url, 4096).ok_or("invalid https url")?;
 
     let headers = Fields::new();
     let _ = headers.set(&"user-agent".to_string(), &[b"HoneypotWallet/1.0".to_vec()]);
@@ -1293,10 +1535,11 @@ fn forward_http(
         "HEAD" => Method::Head,
         _ => Method::Get,
     };
-    let _ = req.set_method(&m);
-    let _ = req.set_scheme(Some(&scheme));
-    let _ = req.set_authority(Some(authority));
-    let _ = req.set_path_with_query(Some(pq));
+    req.set_method(&m).map_err(|_| "invalid method")?;
+    req.set_scheme(Some(&Scheme::Https)).map_err(|_| "invalid scheme")?;
+    req.set_authority(Some(parsed.authority)).map_err(|_| "invalid authority")?;
+    req.set_path_with_query(Some(&parsed.path_with_query))
+        .map_err(|_| "invalid path")?;
 
     let ob = if body.is_some() {
         Some(req.body().map_err(|_| "outgoing body err")?)
@@ -1324,20 +1567,26 @@ fn forward_http(
         .map_err(|_| "egress failed")?;
 
     let status = incoming.status();
-    let mut out_bytes = Vec::with_capacity(if pq.ends_with(".wasm") { 1_600_000 } else { 8192 });
-    if let Ok(in_body) = incoming.consume() {
-        if let Ok(stream) = in_body.stream() {
-            loop {
-                match stream.blocking_read(16384) {
-                    Ok(chunk) if !chunk.is_empty() => {
-                        if out_bytes.len() + chunk.len() > 3_000_000 {
-                            break;
-                        }
-                        out_bytes.extend_from_slice(&chunk);
+    let mut out_bytes = Vec::with_capacity(if parsed.path_with_query.ends_with(".wasm") {
+        1_600_000
+    } else {
+        8192
+    });
+    let in_body = incoming.consume().map_err(|_| "upstream body consume failed")?;
+    let stream = in_body.stream().map_err(|_| "upstream stream open failed")?;
+    loop {
+        match stream.blocking_read(16384) {
+            Ok(chunk) => {
+                if !chunk.is_empty() {
+                    if out_bytes.len().saturating_add(chunk.len()) > max_resp_bytes {
+                        // Fail closed with 502 instead of silently serving truncated 200 OK ([HP-03], [HP-12]).
+                        return Err("upstream response too large");
                     }
-                    _ => break,
+                    out_bytes.extend_from_slice(&chunk);
                 }
             }
+            Err(StreamError::Closed) => break,
+            Err(StreamError::LastOperationFailed(_)) => return Err("upstream stream read failed"),
         }
     }
     Ok((status, out_bytes))
@@ -1455,73 +1704,225 @@ fn json_get_raw<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     Some(&json[start..i])
 }
 
-fn is_valid_json_object(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    if bytes.len() < 2 || bytes[0] != b'{' || bytes[bytes.len() - 1] != b'}' {
-        return false;
+struct JsonValidator<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> JsonValidator<'a> {
+    fn skip_ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\r' | b'\n') {
+            self.i += 1;
+        }
     }
-    let mut stack: Vec<u8> = Vec::new();
-    let mut in_str = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if in_str {
+
+    fn parse_string(&mut self) -> bool {
+        if self.i >= self.b.len() || self.b[self.i] != b'"' {
+            return false;
+        }
+        self.i += 1;
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
             if c < 0x20 {
                 return false;
             }
             if c == b'\\' {
-                if i + 1 >= bytes.len() {
+                if self.i + 1 >= self.b.len() {
                     return false;
                 }
-                let next = bytes[i + 1];
+                let next = self.b[self.i + 1];
                 if next == b'u' {
-                    if i + 5 >= bytes.len()
-                        || !bytes[i + 2..i + 6].iter().all(|b| b.is_ascii_hexdigit())
+                    if self.i + 5 >= self.b.len()
+                        || !self.b[self.i + 2..self.i + 6]
+                            .iter()
+                            .all(|x| x.is_ascii_hexdigit())
                     {
                         return false;
                     }
-                    i += 6;
+                    self.i += 6;
                     continue;
                 }
                 if !matches!(next, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
                     return false;
                 }
-                i += 2;
+                self.i += 2;
                 continue;
             }
             if c == b'"' {
-                in_str = false;
+                self.i += 1;
+                return true;
             }
-            i += 1;
-            continue;
+            self.i += 1;
         }
-        match c {
-            b'"' => in_str = true,
-            b'{' => {
-                if stack.len() >= 32 {
-                    return false;
-                }
-                stack.push(b'}');
-            }
-            b'[' => {
-                if stack.len() >= 32 {
-                    return false;
-                }
-                stack.push(b']');
-            }
-            b'}' | b']' => {
-                if stack.pop() != Some(c) {
-                    return false;
-                }
-                if stack.is_empty() && i + 1 != bytes.len() {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
+        false
     }
-    !in_str && stack.is_empty()
+
+    fn parse_number(&mut self) -> bool {
+        if self.i < self.b.len() && self.b[self.i] == b'-' {
+            self.i += 1;
+        }
+        if self.i >= self.b.len() {
+            return false;
+        }
+        if self.b[self.i] == b'0' {
+            self.i += 1;
+        } else if self.b[self.i].is_ascii_digit() {
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+        } else {
+            return false;
+        }
+        if self.i < self.b.len() && self.b[self.i] == b'.' {
+            self.i += 1;
+            if self.i >= self.b.len() || !self.b[self.i].is_ascii_digit() {
+                return false;
+            }
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+        }
+        if self.i < self.b.len() && matches!(self.b[self.i], b'e' | b'E') {
+            self.i += 1;
+            if self.i < self.b.len() && matches!(self.b[self.i], b'+' | b'-') {
+                self.i += 1;
+            }
+            if self.i >= self.b.len() || !self.b[self.i].is_ascii_digit() {
+                return false;
+            }
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+        }
+        true
+    }
+
+    fn parse_value(&mut self, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        self.skip_ws();
+        if self.i >= self.b.len() {
+            return false;
+        }
+        match self.b[self.i] {
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b'"' => self.parse_string(),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            b't' => {
+                if self.b[self.i..].starts_with(b"true") {
+                    self.i += 4;
+                    true
+                } else {
+                    false
+                }
+            }
+            b'f' => {
+                if self.b[self.i..].starts_with(b"false") {
+                    self.i += 5;
+                    true
+                } else {
+                    false
+                }
+            }
+            b'n' => {
+                if self.b[self.i..].starts_with(b"null") {
+                    self.i += 4;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> bool {
+        if depth > 32 || self.i >= self.b.len() || self.b[self.i] != b'[' {
+            return false;
+        }
+        self.i += 1;
+        self.skip_ws();
+        if self.i < self.b.len() && self.b[self.i] == b']' {
+            self.i += 1;
+            return true;
+        }
+        loop {
+            if !self.parse_value(depth) {
+                return false;
+            }
+            self.skip_ws();
+            if self.i >= self.b.len() {
+                return false;
+            }
+            match self.b[self.i] {
+                b',' => {
+                    self.i += 1;
+                }
+                b']' => {
+                    self.i += 1;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> bool {
+        if depth > 32 || self.i >= self.b.len() || self.b[self.i] != b'{' {
+            return false;
+        }
+        self.i += 1;
+        self.skip_ws();
+        if self.i < self.b.len() && self.b[self.i] == b'}' {
+            self.i += 1;
+            return true;
+        }
+        loop {
+            self.skip_ws();
+            if !self.parse_string() {
+                return false;
+            }
+            self.skip_ws();
+            if self.i >= self.b.len() || self.b[self.i] != b':' {
+                return false;
+            }
+            self.i += 1;
+            if !self.parse_value(depth) {
+                return false;
+            }
+            self.skip_ws();
+            if self.i >= self.b.len() {
+                return false;
+            }
+            match self.b[self.i] {
+                b',' => {
+                    self.i += 1;
+                }
+                b'}' => {
+                    self.i += 1;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+    }
+}
+
+/// Strict RFC 8259 JSON object syntax validator (`[HP-02]`), rejecting unquoted keys,
+/// trailing commas, malformed escapes, leading-zero numbers, and trailing garbage.
+fn is_valid_json_object(raw: &str) -> bool {
+    let mut v = JsonValidator {
+        b: raw.as_bytes(),
+        i: 0,
+    };
+    v.skip_ws();
+    if !v.parse_object(0) {
+        return false;
+    }
+    v.skip_ws();
+    v.i == v.b.len()
 }
 
 fn parse_hex4(chars: &mut core::str::Chars<'_>) -> Option<u16> {
@@ -1752,7 +2153,7 @@ fn send_raw_with_headers(
     if !headers.has(&"content-security-policy".to_string()) {
         let _ = headers.set(
             &"content-security-policy".to_string(),
-            &[b"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss:; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".to_vec()],
+            &[b"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss://honeypot.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".to_vec()],
         );
     }
     if !headers.has(&"x-frame-options".to_string()) {
@@ -1826,6 +2227,8 @@ fn hex_nibble(n: u8) -> char {
     }
 }
 
+/// Zero-copy streaming SHA-256 over `&[u8]` (zero heap message copy so verifying 1.44 MiB
+/// `fort_zk.wasm` uses zero extra BumpAlloc heap beyond the 64-byte hex output — `[HP-03]`).
 fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -1839,32 +2242,31 @@ fn sha256_hex(data: &[u8]) -> String {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    #[inline]
+    fn compress(h: &mut [u32; 8], chunk: &[u8]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
-            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -1886,6 +2288,28 @@ fn sha256_hex(data: &[u8]) -> String {
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
     }
+
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let chunks = data.chunks_exact(64);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        compress(&mut h, chunk);
+    }
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut pad = [0u8; 128];
+    pad[..rem.len()].copy_from_slice(rem);
+    pad[rem.len()] = 0x80;
+    let total_pad_len = if rem.len() < 56 { 64 } else { 128 };
+    pad[total_pad_len - 8..total_pad_len].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&mut h, &pad[..64]);
+    if total_pad_len == 128 {
+        compress(&mut h, &pad[64..128]);
+    }
+
     let mut hex = String::with_capacity(64);
     for word in h {
         for byte in word.to_be_bytes() {

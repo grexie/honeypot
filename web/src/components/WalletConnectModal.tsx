@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { AlertTriangle, Check, ExternalLink, Link2, Lock, ShieldCheck, Trash2, X } from "lucide-react";
 import { bytesToHex, hexToBytes, type DerivedWalletAccount } from "../crypto/bip";
 import { formatTokenBalance } from "../crypto/evm";
+import { decodeU256Le, fip4Selector } from "../crypto/fortitude";
 import type { NetworkConfig } from "../services/networks";
 import {
   normalizeGenesisHash,
@@ -279,31 +280,181 @@ interface WcRequestModalProps {
   onReject: () => Promise<void>;
 }
 
-interface DecodedErc20Call {
-  action: "approve" | "transfer";
+interface DecodedEvmCall {
+  action: "approve" | "transfer" | "transferFrom" | "increaseAllowance" | "setApprovalForAll";
   target: string;
-  rawAmount: bigint;
-  isUnlimited: boolean;
+  fromAddr?: string;
+  rawAmount?: bigint;
+  approvedBool?: boolean;
+  isHighRisk: boolean;
+  riskMessage?: string;
 }
 
-function decodeErc20Calldata(dataHex: unknown): DecodedErc20Call | null {
+function decodeEvmCalldata(dataHex: unknown): DecodedEvmCall | null {
   if (typeof dataHex !== "string") return null;
   const clean = dataHex.trim().toLowerCase();
-  if (!clean.startsWith("0x") || clean.length !== 138) return null;
+  if (!clean.startsWith("0x") || clean.length < 10) return null;
   const selector = clean.slice(0, 10);
-  if (selector !== "0x095ea7b3" && selector !== "0xa9059cbb") return null;
-  const addrWord = clean.slice(10, 74);
-  const amtWord = clean.slice(74, 138);
-  if (!/^[0-9a-f]{64}$/.test(addrWord) || !/^[0-9a-f]{64}$/.test(amtWord)) return null;
-  const target = `0x${addrWord.slice(24)}`;
-  const rawAmount = BigInt(`0x${amtWord}`);
-  const isUnlimited = selector === "0x095ea7b3" && rawAmount >= 1n << 255n;
-  return {
-    action: selector === "0x095ea7b3" ? "approve" : "transfer",
-    target,
-    rawAmount,
-    isUnlimited,
-  };
+  const body = clean.slice(10);
+  if (!/^[0-9a-f]*$/.test(body)) return null;
+
+  // approve(address,uint256) | transfer(address,uint256) | increaseAllowance(address,uint256)
+  if (
+    (selector === "0x095ea7b3" || selector === "0xa9059cbb" || selector === "0x39509351") &&
+    body.length === 128
+  ) {
+    const addrWord = body.slice(0, 64);
+    const amtWord = body.slice(64, 128);
+    const target = `0x${addrWord.slice(24)}`;
+    const rawAmount = BigInt(`0x${amtWord}`);
+    const isUnlimited =
+      (selector === "0x095ea7b3" || selector === "0x39509351") && rawAmount >= 1n << 255n;
+    const action =
+      selector === "0x095ea7b3"
+        ? "approve"
+        : selector === "0x39509351"
+          ? "increaseAllowance"
+          : "transfer";
+    return {
+      action,
+      target,
+      rawAmount,
+      isHighRisk: isUnlimited,
+      riskMessage: isUnlimited
+        ? `Warning: This request grants unlimited ERC-20 spending allowance to ${target}.`
+        : undefined,
+    };
+  }
+
+  // transferFrom(address,address,uint256)
+  if (selector === "0x23b872dd" && body.length === 192) {
+    const fromAddr = `0x${body.slice(24, 64)}`;
+    const target = `0x${body.slice(88, 128)}`;
+    const rawAmount = BigInt(`0x${body.slice(128, 192)}`);
+    return {
+      action: "transferFrom",
+      fromAddr,
+      target,
+      rawAmount,
+      isHighRisk: false,
+    };
+  }
+
+  // setApprovalForAll(address,bool)
+  if (selector === "0xa22cb465" && body.length === 128) {
+    const target = `0x${body.slice(24, 64)}`;
+    const approvedBool = BigInt(`0x${body.slice(64, 128)}`) !== 0n;
+    return {
+      action: "setApprovalForAll",
+      target,
+      approvedBool,
+      isHighRisk: approvedBool,
+      riskMessage: approvedBool
+        ? `HIGH RISK: Grants operator ${target} full permission to transfer ALL NFTs/tokens in this collection!`
+        : undefined,
+    };
+  }
+
+  return null;
+}
+
+const FRC20_SEL_TRANSFER = bytesToHex(fip4Selector("transfer(tag32,uint256)"));
+const FRC20_SEL_APPROVE = bytesToHex(fip4Selector("approve(tag32,uint256)"));
+const FRC20_SEL_TRANSFER_FROM = bytesToHex(fip4Selector("transferFrom(tag32,tag32,uint256)"));
+const FRC20_SEL_MINT = bytesToHex(fip4Selector("mint(tag32,uint256)"));
+const FRC20_SEL_BURN = bytesToHex(fip4Selector("burn(uint256)"));
+
+interface DecodedFrc20Call {
+  action: string;
+  tagHex?: string;
+  fromTagHex?: string;
+  rawAmount?: bigint;
+  isUnlimited?: boolean;
+}
+
+function decodeFrc20Calldata(raw: unknown): DecodedFrc20Call | null {
+  let bytes: Uint8Array | null = null;
+  if (Array.isArray(raw)) {
+    if (!raw.every((b) => typeof b === "number" && Number.isInteger(b) && b >= 0 && b <= 255)) {
+      return null;
+    }
+    bytes = Uint8Array.from(raw);
+  } else if (typeof raw === "string") {
+    const clean = raw.trim().replace(/^0x/i, "");
+    if (!clean || clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) return null;
+    bytes = hexToBytes(clean);
+  }
+  if (!bytes || bytes.length < 4) return null;
+  const sel = bytesToHex(bytes.slice(0, 4));
+  if ((sel === FRC20_SEL_TRANSFER || sel === FRC20_SEL_APPROVE || sel === FRC20_SEL_MINT) && bytes.length === 68) {
+    const tagHex = bytesToHex(bytes.slice(4, 36));
+    const rawAmount = decodeU256Le(bytes.slice(36, 68));
+    const action =
+      sel === FRC20_SEL_TRANSFER ? "FRC-20 transfer()" : sel === FRC20_SEL_APPROVE ? "FRC-20 approve()" : "FRC-20 mint()";
+    return {
+      action,
+      tagHex,
+      rawAmount,
+      isUnlimited: sel === FRC20_SEL_APPROVE && rawAmount >= 1n << 255n,
+    };
+  }
+  if (sel === FRC20_SEL_TRANSFER_FROM && bytes.length === 100) {
+    return {
+      action: "FRC-20 transferFrom()",
+      fromTagHex: bytesToHex(bytes.slice(4, 36)),
+      tagHex: bytesToHex(bytes.slice(36, 68)),
+      rawAmount: decodeU256Le(bytes.slice(68, 100)),
+    };
+  }
+  if (sel === FRC20_SEL_BURN && bytes.length === 36) {
+    return {
+      action: "FRC-20 burn()",
+      rawAmount: decodeU256Le(bytes.slice(4, 36)),
+    };
+  }
+  return null;
+}
+
+interface DecodedTypedDataSummary {
+  primaryType: string;
+  domainName?: string;
+  verifyingContract?: string;
+  domainChainId?: string;
+  missingChainId: boolean;
+  isPermit: boolean;
+  spender?: string;
+  amount?: string;
+  deadline?: string;
+}
+
+function inspectTypedDataRequest(params: unknown[]): DecodedTypedDataSummary | null {
+  try {
+    const rawTyped = params[1] ?? params[0];
+    const parsed = typeof rawTyped === "string" ? JSON.parse(rawTyped) : rawTyped;
+    if (!parsed || typeof parsed !== "object") return null;
+    const domain = (parsed.domain ?? {}) as Record<string, unknown>;
+    const msg = (parsed.message ?? {}) as Record<string, unknown>;
+    const primaryType = String(parsed.primaryType ?? "Unknown");
+    const missingChainId = domain.chainId === undefined || domain.chainId === null || domain.chainId === "";
+    const permitType = /permit/i.test(primaryType) || (typeof msg.spender === "string" && (msg.value !== undefined || msg.amount !== undefined || msg.details !== undefined));
+    const details = (msg.details && typeof msg.details === "object" ? msg.details : null) as Record<string, unknown> | null;
+    const spender = typeof msg.spender === "string" ? msg.spender : typeof details?.spender === "string" ? details.spender : undefined;
+    const amtRaw = msg.value ?? msg.amount ?? details?.amount;
+    const deadlineRaw = msg.deadline ?? msg.sigDeadline ?? details?.expiration;
+    return {
+      primaryType,
+      domainName: typeof domain.name === "string" ? domain.name : undefined,
+      verifyingContract: typeof domain.verifyingContract === "string" ? domain.verifyingContract : undefined,
+      domainChainId: missingChainId ? undefined : String(domain.chainId),
+      missingChainId,
+      isPermit: permitType,
+      spender,
+      amount: amtRaw !== undefined ? String(amtRaw) : undefined,
+      deadline: deadlineRaw !== undefined ? String(deadlineRaw) : undefined,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function decodePersonalSignPreview(raw: unknown): string | null {
@@ -334,6 +485,8 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
   const isFortSignTx = request.method === "fort_signTransaction";
   const isEvmSendTx = request.method === "eth_sendTransaction";
   const isPersonalSign = request.method === "personal_sign";
+  const isTypedData =
+    request.method === "eth_signTypedData_v4" || request.method === "eth_signTypedData";
   const isFortSignMsg = request.method === "fort_signMessage";
   const evmTxObj =
     isEvmSendTx && request.params[0] && typeof request.params[0] === "object"
@@ -344,6 +497,7 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
       ? allNetworks.find((n) => n.kind === "evm" && n.caip2 === request.chainId)
       : undefined;
   let evmValueFormatted: string | null = null;
+  let evmGasDisplay: string | null = null;
   if (evmTxObj) {
     try {
       const wei = evmTxObj.value ? BigInt(String(evmTxObj.value)) : 0n;
@@ -351,13 +505,38 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
     } catch {
       evmValueFormatted = String(evmTxObj.value ?? "0");
     }
+    if (evmTxObj.gas !== undefined && evmTxObj.gas !== null) {
+      try {
+        evmGasDisplay = BigInt(String(evmTxObj.gas)).toLocaleString();
+      } catch {
+        evmGasDisplay = String(evmTxObj.gas);
+      }
+    }
   }
-  const decodedErc20 = evmTxObj ? decodeErc20Calldata(evmTxObj.data) : null;
+  const decodedEvmCall = evmTxObj ? decodeEvmCalldata(evmTxObj.data) : null;
+  const typedDataSummary = isTypedData ? inspectTypedDataRequest(request.params) : null;
   const personalSignText = isPersonalSign ? decodePersonalSignPreview(request.params[0]) : null;
   const txObj =
     isFortSignTx && request.params[0] && typeof request.params[0] === "object"
       ? (request.params[0] as Record<string, unknown>)
       : null;
+  const decodedFrc20 = txObj ? decodeFrc20Calldata(txObj.data) : null;
+  let fortValueDisplay: string | null = null;
+  let fortHasAttachedValue = false;
+  if (txObj) {
+    try {
+      const rawVal = txObj.value !== undefined && txObj.value !== null && txObj.value !== ""
+        ? BigInt(String(txObj.value))
+        : 0n;
+      fortValueDisplay = `${formatTokenBalance(rawVal, 18, 6)} FORT (${rawVal.toString()} base units)`;
+      const hasData =
+        (Array.isArray(txObj.data) && txObj.data.length > 0) ||
+        (typeof txObj.data === "string" && txObj.data.replace(/^0x/i, "").length > 0);
+      fortHasAttachedValue = hasData && rawVal > 0n;
+    } catch {
+      fortValueDisplay = String(txObj.value ?? 0);
+    }
+  }
   const reqFortChain = isFortSignTx ? parseFortitudeCaip2(request.chainId) : null;
   const matchedFortNet =
     isFortSignTx && reqFortChain !== null && allNetworks
@@ -417,34 +596,106 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                   {evmValueFormatted}
                 </span>
               </div>
-              {decodedErc20 && (
+              <div className="hp-row" style={{ marginBottom: 4 }}>
+                <span className="hp-muted">Gas Limit</span>
+                <span className="hp-mono">
+                  {evmGasDisplay ?? "Auto-estimated (bounded ≤ 30M)"}
+                </span>
+              </div>
+              {decodedEvmCall && (
                 <>
                   <div className="hp-row" style={{ marginBottom: 4 }}>
-                    <span className="hp-muted">ERC-20 Call</span>
-                    <span className="hp-badge" style={{ color: decodedErc20.isUnlimited ? "#f87171" : undefined }}>
-                      {decodedErc20.action === "approve" ? "ERC-20 approve()" : "ERC-20 transfer()"}
+                    <span className="hp-muted">Decoded Call</span>
+                    <span className="hp-badge" style={{ color: decodedEvmCall.isHighRisk ? "#f87171" : undefined }}>
+                      {decodedEvmCall.action}()
                     </span>
                   </div>
+                  {decodedEvmCall.fromAddr && (
+                    <div className="hp-row" style={{ marginBottom: 4 }}>
+                      <span className="hp-muted">From</span>
+                      <span className="hp-mono">{decodedEvmCall.fromAddr}</span>
+                    </div>
+                  )}
                   <div className="hp-row" style={{ marginBottom: 4 }}>
                     <span className="hp-muted">
-                      {decodedErc20.action === "approve" ? "Spender" : "Recipient"}
+                      {decodedEvmCall.action === "approve" ||
+                      decodedEvmCall.action === "increaseAllowance"
+                        ? "Spender"
+                        : decodedEvmCall.action === "setApprovalForAll"
+                          ? "Operator"
+                          : "Recipient"}
                     </span>
-                    <span className="hp-mono">{decodedErc20.target}</span>
+                    <span className="hp-mono">{decodedEvmCall.target}</span>
                   </div>
-                  <div className="hp-row">
-                    <span className="hp-muted">Raw Token Units</span>
-                    <span className="hp-mono">
-                      {decodedErc20.isUnlimited
-                        ? "UNLIMITED (MAX_UINT256)"
-                        : decodedErc20.rawAmount.toString()}
-                    </span>
-                  </div>
-                  {decodedErc20.isUnlimited && (
+                  {decodedEvmCall.rawAmount !== undefined && (
+                    <div className="hp-row">
+                      <span className="hp-muted">Raw Token Units</span>
+                      <span className="hp-mono">
+                        {decodedEvmCall.rawAmount >= 1n << 255n
+                          ? "UNLIMITED (MAX_UINT256)"
+                          : decodedEvmCall.rawAmount.toString()}
+                      </span>
+                    </div>
+                  )}
+                  {decodedEvmCall.approvedBool !== undefined && (
+                    <div className="hp-row">
+                      <span className="hp-muted">Approved</span>
+                      <span className="hp-mono" style={{ color: decodedEvmCall.approvedBool ? "#f87171" : undefined }}>
+                        {decodedEvmCall.approvedBool ? "TRUE (ALL ASSETS)" : "false (revoke)"}
+                      </span>
+                    </div>
+                  )}
+                  {decodedEvmCall.riskMessage && (
                     <div className="hp-alert error" style={{ marginTop: 8, marginBottom: 0, fontSize: "0.73rem" }}>
-                      Warning: This request grants unlimited ERC-20 spending allowance to {decodedErc20.target}.
+                      {decodedEvmCall.riskMessage}
                     </div>
                   )}
                 </>
+              )}
+            </div>
+          )}
+
+          {isTypedData && typedDataSummary && (
+            <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
+              <div className="hp-label">EIP-712 Typed Data Summary</div>
+              <div className="hp-row" style={{ marginBottom: 4 }}>
+                <span className="hp-muted">Primary Type</span>
+                <span className="hp-mono" style={{ fontWeight: 700 }}>
+                  {typedDataSummary.primaryType}
+                </span>
+              </div>
+              {typedDataSummary.domainName && (
+                <div className="hp-row" style={{ marginBottom: 4 }}>
+                  <span className="hp-muted">Domain</span>
+                  <span className="hp-mono">{typedDataSummary.domainName}</span>
+                </div>
+              )}
+              {typedDataSummary.verifyingContract && (
+                <div className="hp-row" style={{ marginBottom: 4 }}>
+                  <span className="hp-muted">Verifying Contract</span>
+                  <span className="hp-mono">{typedDataSummary.verifyingContract}</span>
+                </div>
+              )}
+              <div className="hp-row" style={{ marginBottom: 4 }}>
+                <span className="hp-muted">Domain Chain ID</span>
+                <span className="hp-mono" style={{ color: typedDataSummary.missingChainId ? "#f87171" : undefined }}>
+                  {typedDataSummary.domainChainId ?? "MISSING (cross-chain replay risk)"}
+                </span>
+              </div>
+              {typedDataSummary.isPermit && (
+                <div className="hp-alert error" style={{ marginTop: 8, marginBottom: 0, fontSize: "0.73rem" }}>
+                  <strong>Token Permit / Permit2 Signature Detected!</strong> This off-chain signature
+                  can authorize token spending without an on-chain approval tx.
+                  {typedDataSummary.spender && <div>Spender: {typedDataSummary.spender}</div>}
+                  {typedDataSummary.amount && <div>Amount: {typedDataSummary.amount}</div>}
+                  {typedDataSummary.deadline && <div>Deadline: {typedDataSummary.deadline}</div>}
+                </div>
+              )}
+              {typedDataSummary.missingChainId && (
+                <div className="hp-alert error" style={{ marginTop: 8, marginBottom: 0, fontSize: "0.73rem" }}>
+                  Warning: EIP-712 domain omits <code>chainId</code>. This signature could be replayed
+                  across other EVM chains!
+                </div>
               )}
             </div>
           )}
@@ -523,13 +774,53 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                     </span>
                   </div>
                   <div className="hp-row" style={{ marginBottom: 4 }}>
-                    <span className="hp-muted">Value</span>
-                    <span className="hp-mono">{String(txObj.value ?? 0)}</span>
+                    <span className="hp-muted">
+                      {fortHasAttachedValue ? "Attached Value" : "Value"}
+                    </span>
+                    <span className="hp-mono" style={{ fontWeight: 700 }}>
+                      {fortValueDisplay ?? String(txObj.value ?? 0)}
+                    </span>
                   </div>
                   <div className="hp-row" style={{ marginBottom: 6 }}>
                     <span className="hp-muted">Gas Limit</span>
                     <span className="hp-mono">{String(txObj.gas_limit ?? 800000)}</span>
                   </div>
+                  {decodedFrc20 && (
+                    <>
+                      <div className="hp-row" style={{ marginBottom: 4 }}>
+                        <span className="hp-muted">Decoded Call</span>
+                        <span className="hp-badge" style={{ color: decodedFrc20.isUnlimited ? "#f87171" : undefined }}>
+                          {decodedFrc20.action}
+                        </span>
+                      </div>
+                      {decodedFrc20.fromTagHex && (
+                        <div className="hp-row" style={{ marginBottom: 4 }}>
+                          <span className="hp-muted">From Tag</span>
+                          <span className="hp-mono">
+                            {decodedFrc20.fromTagHex.slice(0, 14)}…{decodedFrc20.fromTagHex.slice(-8)}
+                          </span>
+                        </div>
+                      )}
+                      {decodedFrc20.tagHex && (
+                        <div className="hp-row" style={{ marginBottom: 4 }}>
+                          <span className="hp-muted">Target Tag</span>
+                          <span className="hp-mono">
+                            {decodedFrc20.tagHex.slice(0, 14)}…{decodedFrc20.tagHex.slice(-8)}
+                          </span>
+                        </div>
+                      )}
+                      {decodedFrc20.rawAmount !== undefined && (
+                        <div className="hp-row" style={{ marginBottom: 4 }}>
+                          <span className="hp-muted">Token Amount</span>
+                          <span className="hp-mono">
+                            {decodedFrc20.isUnlimited
+                              ? "UNLIMITED (MAX_UINT256)"
+                              : `${formatTokenBalance(decodedFrc20.rawAmount, 18, 6)} (${decodedFrc20.rawAmount.toString()} raw)`}
+                          </span>
+                        </div>
+                      )}
+                    </>
+                  )}
                 </>
               )}
               <div className="hp-row">

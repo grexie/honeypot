@@ -1,6 +1,6 @@
 {
   "name": "honeypot-wallet",
-  "version": "1.0.0",
+  "version": "0.5.2",
   "private": true,
   "description": "Honeypot - A pot to store your honey. Proprietary closed-source Passkey & Post-Quantum multi-chain wallet by Grexie.",
   "type": "module",

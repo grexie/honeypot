@@ -82,6 +82,8 @@ export interface VaultPayload {
   activeAccountId: string;
   activeChainKey: string;
   showTestnets: boolean;
+  /** Optional inactivity auto-lock duration in minutes (default 15, min 1, max 120). */
+  autoLockMinutes?: number;
   customTokens: {
     chainKey: string;
     address: string;
@@ -222,7 +224,7 @@ export async function authenticateWithPasskey(credentialId?: string): Promise<Pa
   crypto.getRandomValues(challenge);
 
   const allowCredentials: PublicKeyCredentialDescriptor[] | undefined = credentialId
-    ? [{ type: "public-key", id: fromBase64Url(credentialId).buffer as ArrayBuffer }]
+    ? [{ type: "public-key", id: fromBase64Url(credentialId) as BufferSource }]
     : undefined;
 
   const assertion = (await navigator.credentials.get({
@@ -255,7 +257,7 @@ export async function authenticateWithPasskey(credentialId?: string): Promise<Pa
 async function deriveAesKeyFromPrf(prfSecret: Uint8Array, salt: Uint8Array): Promise<CryptoKey> {
   const baseKey = await crypto.subtle.importKey(
     "raw",
-    prfSecret.buffer as ArrayBuffer,
+    prfSecret as BufferSource,
     "HKDF",
     false,
     ["deriveKey"]
@@ -264,7 +266,7 @@ async function deriveAesKeyFromPrf(prfSecret: Uint8Array, salt: Uint8Array): Pro
     {
       name: "HKDF",
       hash: "SHA-256",
-      salt: salt.buffer as ArrayBuffer,
+      salt: salt as BufferSource,
       info: HKDF_ENC_INFO,
     },
     baseKey,
@@ -275,25 +277,30 @@ async function deriveAesKeyFromPrf(prfSecret: Uint8Array, salt: Uint8Array): Pro
 }
 
 async function deriveLegacyAesKeyFromPassphrase(passphrase: string, salt: Uint8Array): Promise<CryptoKey> {
-  const baseKey = await crypto.subtle.importKey(
-    "raw",
-    te.encode(passphrase),
-    "PBKDF2",
-    false,
-    ["deriveKey"]
-  );
-  return crypto.subtle.deriveKey(
-    {
-      name: "PBKDF2",
-      hash: "SHA-256",
-      salt: salt.buffer as ArrayBuffer,
-      iterations: PBKDF2_ITERATIONS,
-    },
-    baseKey,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt", "decrypt"]
-  );
+  const passBytes = te.encode(passphrase);
+  try {
+    const baseKey = await crypto.subtle.importKey(
+      "raw",
+      passBytes as BufferSource,
+      "PBKDF2",
+      false,
+      ["deriveKey"]
+    );
+    return await crypto.subtle.deriveKey(
+      {
+        name: "PBKDF2",
+        hash: "SHA-256",
+        salt: salt as BufferSource,
+        iterations: PBKDF2_ITERATIONS,
+      },
+      baseKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+  } finally {
+    passBytes.fill(0);
+  }
 }
 
 /**
@@ -304,29 +311,32 @@ export async function derivePassphraseVaultKeys(
   passphrase: string,
   salt: Uint8Array
 ): Promise<{ encKey: CryptoKey; authToken: string; authHash: string }> {
-  const pbkdf2Key = await crypto.subtle.importKey(
-    "raw",
-    te.encode(passphrase),
-    "PBKDF2",
-    false,
-    ["deriveBits"]
-  );
-  const masterBits = new Uint8Array(
-    await crypto.subtle.deriveBits(
-      {
-        name: "PBKDF2",
-        hash: "SHA-256",
-        salt: salt.buffer as ArrayBuffer,
-        iterations: PBKDF2_ITERATIONS,
-      },
-      pbkdf2Key,
-      256
-    )
-  );
+  const passBytes = te.encode(passphrase);
+  let masterBits: Uint8Array | null = null;
+  let authArr: Uint8Array | null = null;
   try {
+    const pbkdf2Key = await crypto.subtle.importKey(
+      "raw",
+      passBytes as BufferSource,
+      "PBKDF2",
+      false,
+      ["deriveBits"]
+    );
+    masterBits = new Uint8Array(
+      await crypto.subtle.deriveBits(
+        {
+          name: "PBKDF2",
+          hash: "SHA-256",
+          salt: salt as BufferSource,
+          iterations: PBKDF2_ITERATIONS,
+        },
+        pbkdf2Key,
+        256
+      )
+    );
     const hkdfKey = await crypto.subtle.importKey(
       "raw",
-      masterBits.buffer as ArrayBuffer,
+      masterBits as BufferSource,
       "HKDF",
       false,
       ["deriveKey", "deriveBits"]
@@ -336,7 +346,7 @@ export async function derivePassphraseVaultKeys(
         {
           name: "HKDF",
           hash: "SHA-256",
-          salt: salt.buffer as ArrayBuffer,
+          salt: salt as BufferSource,
           info: PASSPHRASE_ENC_INFO,
         },
         hkdfKey,
@@ -348,18 +358,21 @@ export async function derivePassphraseVaultKeys(
         {
           name: "HKDF",
           hash: "SHA-256",
-          salt: salt.buffer as ArrayBuffer,
+          salt: salt as BufferSource,
           info: PASSPHRASE_AUTH_INFO,
         },
         hkdfKey,
         256
       ),
     ]);
-    const authToken = bytesToHex(new Uint8Array(authBits));
+    authArr = new Uint8Array(authBits);
+    const authToken = bytesToHex(authArr);
     const authHash = bytesToHex(sha256(te.encode(authToken)));
     return { encKey, authToken, authHash };
   } finally {
-    masterBits.fill(0);
+    passBytes.fill(0);
+    if (masterBits) masterBits.fill(0);
+    if (authArr) authArr.fill(0);
   }
 }
 
@@ -383,7 +396,7 @@ export async function deriveCloudAuth(
 ): Promise<{ authToken: string; authHash: string }> {
   const baseKey = await crypto.subtle.importKey(
     "raw",
-    secretBytes.buffer as ArrayBuffer,
+    secretBytes as BufferSource,
     "HKDF",
     false,
     ["deriveBits"]
@@ -398,9 +411,14 @@ export async function deriveCloudAuth(
     baseKey,
     256
   );
-  const authToken = bytesToHex(new Uint8Array(bits));
-  const authHash = bytesToHex(sha256(te.encode(authToken)));
-  return { authToken, authHash };
+  const authArr = new Uint8Array(bits);
+  try {
+    const authToken = bytesToHex(authArr);
+    const authHash = bytesToHex(sha256(te.encode(authToken)));
+    return { authToken, authHash };
+  } finally {
+    authArr.fill(0);
+  }
 }
 
 export async function encryptVaultWithPrf(
@@ -413,14 +431,18 @@ export async function encryptVaultWithPrf(
   crypto.getRandomValues(iv);
   const key = await deriveAesKeyFromPrf(prfSecret, salt);
   const pt = te.encode(JSON.stringify(payload));
-  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, pt);
-  return {
-    version: 1,
-    scheme: "webauthn-prf-aes256gcm",
-    saltB64: toBase64Url(salt),
-    ivB64: toBase64Url(iv),
-    ciphertextB64: toBase64Url(new Uint8Array(ct)),
-  };
+  try {
+    const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv as BufferSource }, key, pt as BufferSource);
+    return {
+      version: 1,
+      scheme: "webauthn-prf-aes256gcm",
+      saltB64: toBase64Url(salt),
+      ivB64: toBase64Url(iv),
+      ciphertextB64: toBase64Url(new Uint8Array(ct)),
+    };
+  } finally {
+    pt.fill(0);
+  }
 }
 
 export async function decryptVaultWithPrf(
@@ -431,12 +453,17 @@ export async function decryptVaultWithPrf(
   const iv = fromBase64Url(envelope.ivB64);
   const ct = fromBase64Url(envelope.ciphertextB64);
   const key = await deriveAesKeyFromPrf(prfSecret, salt);
-  const pt = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: iv.buffer as ArrayBuffer },
+  const ptBuf = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: iv as BufferSource },
     key,
-    ct.buffer as ArrayBuffer
+    ct as BufferSource
   );
-  return JSON.parse(td.decode(pt)) as VaultPayload;
+  const ptBytes = new Uint8Array(ptBuf);
+  try {
+    return JSON.parse(td.decode(ptBytes)) as VaultPayload;
+  } finally {
+    ptBytes.fill(0);
+  }
 }
 
 export async function encryptVaultWithPassphrase(
@@ -452,14 +479,18 @@ export async function encryptVaultWithPassphrase(
   crypto.getRandomValues(iv);
   const { encKey } = await derivePassphraseVaultKeys(passphrase, salt);
   const pt = te.encode(JSON.stringify(payload));
-  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, encKey, pt);
-  return {
-    version: 1,
-    scheme: "passphrase-pbkdf2-hkdf-aes256gcm",
-    saltB64: toBase64Url(salt),
-    ivB64: toBase64Url(iv),
-    ciphertextB64: toBase64Url(new Uint8Array(ct)),
-  };
+  try {
+    const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv as BufferSource }, encKey, pt as BufferSource);
+    return {
+      version: 1,
+      scheme: "passphrase-pbkdf2-hkdf-aes256gcm",
+      saltB64: toBase64Url(salt),
+      ivB64: toBase64Url(iv),
+      ciphertextB64: toBase64Url(new Uint8Array(ct)),
+    };
+  } finally {
+    pt.fill(0);
+  }
 }
 
 export async function createRevealPassphraseVerifier(
@@ -471,30 +502,35 @@ export async function createRevealPassphraseVerifier(
   const iterations = 210_000;
   const salt = new Uint8Array(16);
   crypto.getRandomValues(salt);
-  const baseKey = await crypto.subtle.importKey(
-    "raw",
-    te.encode(passphrase),
-    "PBKDF2",
-    false,
-    ["deriveBits"]
-  );
-  const bits = await crypto.subtle.deriveBits(
-    {
-      name: "PBKDF2",
-      hash: "SHA-256",
-      salt: salt.buffer as ArrayBuffer,
+  const passBytes = te.encode(passphrase);
+  try {
+    const baseKey = await crypto.subtle.importKey(
+      "raw",
+      passBytes as BufferSource,
+      "PBKDF2",
+      false,
+      ["deriveBits"]
+    );
+    const bits = await crypto.subtle.deriveBits(
+      {
+        name: "PBKDF2",
+        hash: "SHA-256",
+        salt: salt as BufferSource,
+        iterations,
+      },
+      baseKey,
+      256
+    );
+    return {
+      scheme: "pbkdf2-sha256-v1",
+      saltB64: toBase64Url(salt),
+      hashB64: toBase64Url(new Uint8Array(bits)),
       iterations,
-    },
-    baseKey,
-    256
-  );
-  return {
-    scheme: "pbkdf2-sha256-v1",
-    saltB64: toBase64Url(salt),
-    hashB64: toBase64Url(new Uint8Array(bits)),
-    iterations,
-    updatedAt: Date.now(),
-  };
+      updatedAt: Date.now(),
+    };
+  } finally {
+    passBytes.fill(0);
+  }
 }
 
 export async function verifyRevealPassphrase(
@@ -504,30 +540,37 @@ export async function verifyRevealPassphrase(
   if (!passphrase || verifier.scheme !== "pbkdf2-sha256-v1") return false;
   const salt = fromBase64Url(verifier.saltB64);
   const expected = fromBase64Url(verifier.hashB64);
-  const baseKey = await crypto.subtle.importKey(
-    "raw",
-    te.encode(passphrase),
-    "PBKDF2",
-    false,
-    ["deriveBits"]
-  );
-  const bits = await crypto.subtle.deriveBits(
-    {
-      name: "PBKDF2",
-      hash: "SHA-256",
-      salt: salt.buffer as ArrayBuffer,
-      iterations: verifier.iterations,
-    },
-    baseKey,
-    256
-  );
-  const actual = new Uint8Array(bits);
-  if (actual.length !== expected.length) return false;
-  let diff = 0;
-  for (let i = 0; i < actual.length; i++) {
-    diff |= actual[i] ^ expected[i];
+  const passBytes = te.encode(passphrase);
+  let actual: Uint8Array | null = null;
+  try {
+    const baseKey = await crypto.subtle.importKey(
+      "raw",
+      passBytes as BufferSource,
+      "PBKDF2",
+      false,
+      ["deriveBits"]
+    );
+    const bits = await crypto.subtle.deriveBits(
+      {
+        name: "PBKDF2",
+        hash: "SHA-256",
+        salt: salt as BufferSource,
+        iterations: verifier.iterations,
+      },
+      baseKey,
+      256
+    );
+    actual = new Uint8Array(bits);
+    if (actual.length !== expected.length) return false;
+    let diff = 0;
+    for (let i = 0; i < actual.length; i++) {
+      diff |= actual[i] ^ expected[i];
+    }
+    return diff === 0;
+  } finally {
+    passBytes.fill(0);
+    if (actual) actual.fill(0);
   }
-  return diff === 0;
 }
 
 export async function decryptVaultWithPassphrase(
@@ -541,10 +584,15 @@ export async function decryptVaultWithPassphrase(
     envelope.scheme === "passphrase-pbkdf2-hkdf-aes256gcm"
       ? (await derivePassphraseVaultKeys(passphrase, salt)).encKey
       : await deriveLegacyAesKeyFromPassphrase(passphrase, salt);
-  const pt = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: iv.buffer as ArrayBuffer },
+  const ptBuf = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: iv as BufferSource },
     key,
-    ct.buffer as ArrayBuffer
+    ct as BufferSource
   );
-  return JSON.parse(td.decode(pt)) as VaultPayload;
+  const ptBytes = new Uint8Array(ptBuf);
+  try {
+    return JSON.parse(td.decode(ptBytes)) as VaultPayload;
+  } finally {
+    ptBytes.fill(0);
+  }
 }

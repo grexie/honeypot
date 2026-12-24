@@ -12,6 +12,29 @@ import { NATIVE_ZERO, type TokenConfig } from "./tokens";
 import type { NetworkConfig } from "./networks";
 
 const MAX_BRIDGE_NATIVE_FEE_WEI = 100_000_000_000_000_000n; // 0.1 native token ceiling for ERC-20 bridge messaging fees
+export const MAX_SWAP_GAS_LIMIT = 30_000_000n;
+
+/**
+ * Per-chain allowlist of audited LI.FI Diamond router contracts (`[HP-06]`).
+ * Both `transactionRequest.to` and `estimate.approvalAddress` MUST match a pinned router
+ * for the source chain before Honeypot accepts or signs any swap/bridge transaction.
+ */
+export const LIFI_DIAMOND_ALLOWLIST: Readonly<Record<number, readonly string[]>> = {
+  1: ["0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae"],
+  56: ["0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae"],
+  8453: ["0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae"],
+  137: ["0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae"],
+  42161: ["0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae"],
+  10: ["0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae"],
+  43114: ["0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae"],
+};
+
+export function isAllowedLifiRouter(chainId: number, addr: string): boolean {
+  const list = LIFI_DIAMOND_ALLOWLIST[chainId];
+  if (!list || !isAddress(addr)) return false;
+  const lower = addr.trim().toLowerCase();
+  return list.includes(lower);
+}
 
 export interface SwapBridgeQuote {
   id: string;
@@ -20,8 +43,11 @@ export interface SwapBridgeQuote {
   toolName: string;
   toolLogo?: string;
   type: "swap" | "bridge";
+  fromAddress: `0x${string}`;
   fromChainId: number;
   toChainId: number;
+  fromTokenAddress: string;
+  toTokenAddress: string;
   fromTokenSymbol: string;
   fromTokenDecimals: number;
   toTokenSymbol: string;
@@ -99,11 +125,35 @@ export async function fetchSwapOrBridgeQuote(params: {
   if (!isAddress(routerTo) || routerTo.toLowerCase() === NATIVE_ZERO) {
     throw new Error("Aggregator returned an invalid or zero router address.");
   }
+  if (!isAllowedLifiRouter(params.fromNetwork.chainId, routerTo)) {
+    throw new Error(
+      `Blocked unverified aggregator router ${routerTo} on chain ${params.fromNetwork.chainId}.`
+    );
+  }
+  if (
+    params.fromToken.kind === "erc20" &&
+    routerTo.toLowerCase() === params.fromToken.address.trim().toLowerCase()
+  ) {
+    throw new Error("Aggregator router address cannot equal the source ERC-20 token contract.");
+  }
   const rawApproval = typeof est.approvalAddress === "string" ? est.approvalAddress.trim() : undefined;
   if (rawApproval !== undefined) {
     if (!isAddress(rawApproval) || rawApproval.toLowerCase() === NATIVE_ZERO) {
       throw new Error("Aggregator returned an invalid or zero ERC-20 approval spender address.");
     }
+    if (!isAllowedLifiRouter(params.fromNetwork.chainId, rawApproval)) {
+      throw new Error(
+        `Blocked unverified ERC-20 approval spender ${rawApproval} on chain ${params.fromNetwork.chainId}.`
+      );
+    }
+  }
+  const toAmountMinStr = String(est.toAmountMin ?? est.toAmount ?? "0");
+  if (!/^\d+$/.test(toAmountMinStr) || BigInt(toAmountMinStr) <= 0n) {
+    throw new Error("Aggregator quote returned zero or invalid minimum output (toAmountMin).");
+  }
+  const toAmountStr = String(est.toAmount ?? "0");
+  if (!/^\d+$/.test(toAmountStr) || BigInt(toAmountStr) <= 0n) {
+    throw new Error("Aggregator quote returned zero or invalid output amount (toAmount).");
   }
   const txValue = BigInt(txReq.value ?? "0x0");
   const isSwap = params.fromNetwork.chainId === params.toNetwork.chainId;
@@ -130,6 +180,26 @@ export async function fetchSwapOrBridgeQuote(params: {
     .reduce((acc: number, f: any) => acc + Number(f.amountUSD || 0), 0)
     .toFixed(2);
 
+  const txData = typeof txReq.data === "string" ? txReq.data.trim() : "";
+  if (!/^0x(?:[0-9a-fA-F]{2})+$/.test(txData)) {
+    throw new Error("Aggregator quote returned invalid or empty transaction calldata.");
+  }
+  let validatedGasLimit: string | undefined;
+  if (txReq.gasLimit !== undefined && txReq.gasLimit !== null && txReq.gasLimit !== "") {
+    let gl: bigint;
+    try {
+      gl = BigInt(txReq.gasLimit);
+    } catch {
+      throw new Error("Aggregator quote returned an invalid gasLimit.");
+    }
+    if (gl <= 0n || gl > MAX_SWAP_GAS_LIMIT) {
+      throw new Error(
+        `Aggregator quote gasLimit (${gl.toString()}) exceeds safe ceiling (${MAX_SWAP_GAS_LIMIT.toString()}).`
+      );
+    }
+    validatedGasLimit = gl.toString();
+  }
+
   return {
     id: data.id ?? `${Date.now()}`,
     fetchedAt: Date.now(),
@@ -137,15 +207,18 @@ export async function fetchSwapOrBridgeQuote(params: {
     toolName: data.toolDetails?.name ?? data.tool ?? "DEX Aggregator",
     toolLogo: data.toolDetails?.logoURI,
     type: isSwap ? "swap" : "bridge",
+    fromAddress: params.fromAddress,
     fromChainId: params.fromNetwork.chainId,
     toChainId: params.toNetwork.chainId,
+    fromTokenAddress: fromTokenAddr.toLowerCase(),
+    toTokenAddress: toTokenAddr.toLowerCase(),
     fromTokenSymbol: params.fromToken.symbol,
     fromTokenDecimals: params.fromToken.decimals,
     toTokenSymbol: params.toToken.symbol,
     toTokenDecimals: params.toToken.decimals,
     fromAmount: returnedFromAmount,
-    toAmount: est.toAmount ?? "0",
-    toAmountMin: est.toAmountMin ?? est.toAmount ?? "0",
+    toAmount: toAmountStr,
+    toAmountMin: toAmountMinStr,
     estimatedDurationSec: Number(est.executionDuration ?? 30),
     approvalAddress: rawApproval as `0x${string}` | undefined,
     gasUsd,
@@ -160,9 +233,9 @@ export async function fetchSwapOrBridgeQuote(params: {
         : undefined,
     transactionRequest: {
       to: routerTo as `0x${string}`,
-      data: txReq.data,
+      data: txData as `0x${string}`,
       value: txReq.value ?? "0x0",
-      gasLimit: txReq.gasLimit,
+      gasLimit: validatedGasLimit,
       chainId: txChainId,
     },
   };

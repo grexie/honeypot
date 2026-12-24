@@ -14,8 +14,13 @@ import {
   getEvmTxParams,
   waitForEvmTransactionReceipt,
 } from "../services/rpc";
-import { fetchSwapOrBridgeQuote, type SwapBridgeQuote } from "../services/swapBridge";
-import { getTokensForChain, type TokenConfig } from "../services/tokens";
+import {
+  fetchSwapOrBridgeQuote,
+  isAllowedLifiRouter,
+  MAX_SWAP_GAS_LIMIT,
+  type SwapBridgeQuote,
+} from "../services/swapBridge";
+import { getTokensForChain, NATIVE_ZERO, type TokenConfig } from "../services/tokens";
 
 interface SwapBridgePanelProps {
   mode: "swap" | "bridge";
@@ -151,9 +156,15 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
       setError("Quote expired (>60s old). Refresh the quote before signing.");
       return;
     }
-    const impactNum = quote.priceImpactPct !== undefined ? Number(quote.priceImpactPct) : 0;
-    if (Number.isFinite(impactNum) && impactNum > 5 && !highImpactConfirmed) {
-      setError("High price impact (>5%). Check the confirmation box before proceeding.");
+    const impactUnavailable = quote.priceImpactPct === undefined;
+    const impactNum = !impactUnavailable ? Number(quote.priceImpactPct) : 0;
+    const requiresRiskAck = impactUnavailable || (Number.isFinite(impactNum) && impactNum > 5);
+    if (requiresRiskAck && !highImpactConfirmed) {
+      setError(
+        impactUnavailable
+          ? "USD price impact is unavailable for this route. Check the confirmation box before proceeding."
+          : "High price impact (>5%). Check the confirmation box before proceeding."
+      );
       return;
     }
     let userAmountRaw: bigint;
@@ -163,12 +174,49 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
       setError("Invalid input amount.");
       return;
     }
+    const expectedFromTokenAddr = (
+      fromToken.kind === "native" ? NATIVE_ZERO : fromToken.address
+    ).toLowerCase();
+    const expectedToTokenAddr = (
+      toToken.kind === "native" ? NATIVE_ZERO : toToken.address
+    ).toLowerCase();
+    // Re-verify all bound quote parameters & allowlisted router before signing ([HP-06]).
+    if (quote.fromAddress.toLowerCase() !== evmAddress.toLowerCase()) {
+      setError("Active account changed since quote was fetched. Please refresh quote.");
+      return;
+    }
+    if (quote.fromChainId !== fromNetwork.chainId || quote.toChainId !== toNetwork.chainId) {
+      setError("Selected source/destination network changed since quote was fetched. Please refresh quote.");
+      return;
+    }
+    if (
+      quote.fromTokenAddress !== expectedFromTokenAddr ||
+      quote.toTokenAddress !== expectedToTokenAddr
+    ) {
+      setError("Selected token pair changed since quote was fetched. Please refresh quote.");
+      return;
+    }
     if (BigInt(quote.fromAmount) !== userAmountRaw) {
       setError("Quote input amount no longer matches form amount. Please refresh quote.");
       return;
     }
+    if (BigInt(quote.toAmountMin) <= 0n) {
+      setError("Quote minimum received amount is zero. Refusing to sign.");
+      return;
+    }
     if (quote.transactionRequest.chainId !== fromNetwork.chainId) {
       setError("Quote chainId does not match the selected source network.");
+      return;
+    }
+    if (!isAllowedLifiRouter(fromNetwork.chainId, quote.transactionRequest.to)) {
+      setError("Quote router address is not in Honeypot's audited LI.FI router allowlist.");
+      return;
+    }
+    if (
+      quote.approvalAddress &&
+      !isAllowedLifiRouter(fromNetwork.chainId, quote.approvalAddress)
+    ) {
+      setError("Quote approval spender is not in Honeypot's audited LI.FI router allowlist.");
       return;
     }
     setExecuting(true);
@@ -226,6 +274,11 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
       const gas = quote.transactionRequest.gasLimit
         ? BigInt(quote.transactionRequest.gasLimit)
         : txParams.gas;
+      if (gas <= 0n || gas > MAX_SWAP_GAS_LIMIT) {
+        throw new Error(
+          `Swap/bridge gas limit (${gas.toString()}) exceeds safe ceiling (${MAX_SWAP_GAS_LIMIT.toString()}).`
+        );
+      }
 
       const signed = await signEvmTransaction(evmPrivateKeyHex, {
         chainId: fromNetwork.chainId,
@@ -443,7 +496,21 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
                 ${quote.gasUsd} gas • ${quote.feeUsd} fee
               </span>
             </div>
-            {quote.priceImpactPct !== undefined && (
+            <div className="hp-row">
+              <span>Router Contract (to)</span>
+              <span className="hp-mono" title={quote.transactionRequest.to}>
+                {quote.transactionRequest.to.slice(0, 10)}…{quote.transactionRequest.to.slice(-6)}
+              </span>
+            </div>
+            {fromToken.kind === "erc20" && quote.approvalAddress && (
+              <div className="hp-row">
+                <span>ERC-20 Approval Spender</span>
+                <span className="hp-mono" title={quote.approvalAddress}>
+                  {quote.approvalAddress.slice(0, 10)}…{quote.approvalAddress.slice(-6)}
+                </span>
+              </div>
+            )}
+            {quote.priceImpactPct !== undefined ? (
               <div className="hp-row">
                 <span>Price Impact</span>
                 <span
@@ -456,12 +523,27 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
                   {quote.priceImpactPct}%
                 </span>
               </div>
+            ) : (
+              <div className="hp-row">
+                <span>Price Impact</span>
+                <span className="hp-mono" style={{ color: "#f59e0b", fontWeight: 700 }}>
+                  Unavailable
+                </span>
+              </div>
             )}
           </div>
-          {quote.priceImpactPct !== undefined && Number(quote.priceImpactPct) > 5 && (
+          {(quote.priceImpactPct === undefined || Number(quote.priceImpactPct) > 5) && (
             <div className="hp-alert error" style={{ marginTop: 10, marginBottom: 0, fontSize: "0.75rem" }}>
               <div>
-                <strong>High price impact ({quote.priceImpactPct}%).</strong> Verify the route before signing.
+                {quote.priceImpactPct === undefined ? (
+                  <>
+                    <strong>USD price impact unavailable.</strong> Verify minimum received and router address carefully before signing.
+                  </>
+                ) : (
+                  <>
+                    <strong>High price impact ({quote.priceImpactPct}%).</strong> Verify the route before signing.
+                  </>
+                )}
               </div>
               <label style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6, cursor: "pointer" }}>
                 <input
@@ -488,8 +570,7 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
             onClick={handleExecute}
             disabled={
               executing ||
-              (quote.priceImpactPct !== undefined &&
-                Number(quote.priceImpactPct) > 5 &&
+              ((quote.priceImpactPct === undefined || Number(quote.priceImpactPct) > 5) &&
                 !highImpactConfirmed)
             }
           >

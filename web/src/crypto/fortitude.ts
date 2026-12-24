@@ -17,13 +17,16 @@ import { bech32m } from "@scure/base";
 import {
   buildShieldedContractCallTx,
   buildShieldedTransferTx,
+  decodeFortAddress as libDecodeFortAddress,
   decodeShieldedAddress,
   encodeFrc20Transfer,
-  encodeShieldedAddress,
+  encodeShieldedAddressV2,
   getWalletShieldedAddress,
   getWalletShieldedContractTag,
+  hexToBytes as libHexToBytes,
   initFortZk,
   scanOwnedNotes,
+  stringifyJsonWithBigInt,
   type NoteMerklePath,
   type OwnedShieldedNote,
   type ShieldedNoteRecord,
@@ -82,7 +85,7 @@ export async function getFortShieldedAddress(
 
 export async function getFortShieldedAddressString(account: FortitudeAccount): Promise<string> {
   const addr = await getFortShieldedAddress(account);
-  return encodeShieldedAddress(addr);
+  return encodeShieldedAddressV2(addr);
 }
 
 export async function getFortShieldedContractTag(
@@ -131,6 +134,15 @@ function requireExplicitFortChainId(chainId: number): number {
   return chainId;
 }
 
+function toOptionalGenesisBytes(genesisHash?: Uint8Array | string): Uint8Array | undefined {
+  if (!genesisHash) return undefined;
+  const bytes = typeof genesisHash === "string" ? libHexToBytes(genesisHash) : genesisHash;
+  if (bytes.length !== 32) {
+    throw new Error("Fortitude genesisHash must be exactly 32 bytes.");
+  }
+  return bytes;
+}
+
 export function buildFortShieldedTransfer(args: {
   account: FortitudeAccount;
   spends: Array<{ note: OwnedShieldedNote; merklePath: NoteMerklePath }>;
@@ -138,6 +150,7 @@ export function buildFortShieldedTransfer(args: {
   amount: bigint;
   anchorRoot: Uint8Array;
   chainId: number;
+  genesisHash?: Uint8Array | string;
 }): ShieldedTxEnvelope {
   const chainId = requireExplicitFortChainId(args.chainId);
   const recipient = decodeShieldedAddress(args.recipientStr);
@@ -149,6 +162,7 @@ export function buildFortShieldedTransfer(args: {
     fee: FORT_SHIELDED_TRANSFER_FEE,
     anchorRoot: args.anchorRoot,
     chainId,
+    genesisHash: toOptionalGenesisBytes(args.genesisHash),
   });
 }
 
@@ -160,6 +174,7 @@ export function buildFortShieldedFrc20Transfer(args: {
   amount: bigint;
   anchorRoot: Uint8Array;
   chainId: number;
+  genesisHash?: Uint8Array | string;
 }): ShieldedTxEnvelope {
   const chainId = requireExplicitFortChainId(args.chainId);
   const recipientTag = parseFortTagHex(args.recipientTagHex);
@@ -174,6 +189,7 @@ export function buildFortShieldedFrc20Transfer(args: {
     scoped: true,
     anchorRoot: args.anchorRoot,
     chainId,
+    genesisHash: toOptionalGenesisBytes(args.genesisHash),
   });
 }
 
@@ -182,10 +198,13 @@ export function buildFortShieldedContractCall(args: {
   spends: Array<{ note: OwnedShieldedNote; merklePath: NoteMerklePath }>;
   contractAddress: string;
   payload: Uint8Array;
+  attachedValue?: bigint;
+  disclosedValue?: bigint | null;
   gasLimit?: number;
   scoped?: boolean;
   anchorRoot: Uint8Array;
   chainId: number;
+  genesisHash?: Uint8Array | string;
 }): ShieldedTxEnvelope {
   const chainId = requireExplicitFortChainId(args.chainId);
   return buildShieldedContractCallTx({
@@ -194,10 +213,13 @@ export function buildFortShieldedContractCall(args: {
     contractAddress: args.contractAddress,
     payload: args.payload,
     fee: FORT_SHIELDED_CALL_FEE,
+    attachedValue: args.attachedValue ?? 0n,
+    disclosedValue: args.disclosedValue ?? null,
     gasLimit: args.gasLimit ?? 800_000,
     scoped: args.scoped ?? true,
     anchorRoot: args.anchorRoot,
     chainId,
+    genesisHash: toOptionalGenesisBytes(args.genesisHash),
   });
 }
 
@@ -207,7 +229,6 @@ const td = new TextDecoder();
 const ADDR_DOMAIN_SEP = te.encode("fort:addr:v1:");
 const FORT_SIG_CONTEXT = te.encode("fort:sig:v1");
 const FORT_MSG_DOMAIN_SEP = te.encode("fort:msg:v1:");
-const SPEND_PK_DOMAIN = te.encode("fort:spend-pk:v1:");
 const PUB_CALLTAG_DOMAIN = te.encode("fort:pub-calltag:v1:");
 const TX_BODY_V3_DOMAIN = te.encode("fort:tx:body:v3:");
 const DERIV_IDENTITY_DOMAIN = te.encode("fort:wallet:mldsa65:v1:");
@@ -229,7 +250,6 @@ export interface FortitudeAccount {
   viewingEk: Uint8Array;
   viewingDk: Uint8Array;
   spendKey: Uint8Array;
-  spendPk: Uint8Array;
 }
 
 export interface FortStateKey {
@@ -322,25 +342,13 @@ export function encodeFortAddress(addrBytes: Uint8Array): string {
 }
 
 export function decodeFortAddress(address: string): Uint8Array {
-  const clean = address.trim();
-  if (clean.startsWith("fort1")) {
-    const dec = bech32m.decode(clean as `${string}1${string}`);
-    if (dec.prefix !== FORT_ADDRESS_HRP) throw new Error(`Invalid Fortitude HRP: ${dec.prefix}`);
-    const bytes = new Uint8Array(bech32m.fromWords(dec.words));
-    if (bytes.length !== 32) throw new Error("Invalid Fortitude address length");
-    return bytes;
-  }
-  const hex = clean.startsWith("0x") ? clean.slice(2) : clean;
-  if (hex.length !== 64) throw new Error("Invalid Fortitude hex address");
-  const out = new Uint8Array(32);
-  for (let i = 0; i < 32; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  return out;
+  return libDecodeFortAddress(address);
 }
 
 export function isValidFortAddress(address: string): boolean {
   try {
-    decodeFortAddress(address);
-    return address.trim().startsWith("fort1");
+    libDecodeFortAddress(address);
+    return address.trim().toLowerCase().startsWith("fort1");
   } catch {
     return false;
   }
@@ -355,27 +363,38 @@ export function deriveFortitudeFromMaster32(
   accountIndex = 0
 ): FortitudeAccount {
   const idx = u32le(accountIndex);
-  const idSeed = shake256(concatBytes(DERIV_IDENTITY_DOMAIN, masterSecret32, idx), { dkLen: 32 });
-  const viewSeed = shake256(concatBytes(DERIV_VIEWING_DOMAIN, masterSecret32, idx), { dkLen: 64 });
-  const spendKey = shake256(concatBytes(DERIV_SPEND_DOMAIN, masterSecret32, idx), { dkLen: 32 });
+  const idInput = concatBytes(DERIV_IDENTITY_DOMAIN, masterSecret32, idx);
+  const viewInput = concatBytes(DERIV_VIEWING_DOMAIN, masterSecret32, idx);
+  const spendInput = concatBytes(DERIV_SPEND_DOMAIN, masterSecret32, idx);
+  let idSeed: Uint8Array | null = null;
+  let viewSeed: Uint8Array | null = null;
+  try {
+    idSeed = shake256(idInput, { dkLen: 32 });
+    viewSeed = shake256(viewInput, { dkLen: 64 });
+    const spendKey = shake256(spendInput, { dkLen: 32 });
 
-  const dsa = ml_dsa65.keygen(idSeed);
-  const kem = ml_kem768.keygen(viewSeed);
-  const addressBytes = deriveFortAddressBytes(dsa.publicKey);
-  const address = encodeFortAddress(addressBytes);
-  const spendPk = sha3_256(concatBytes(SPEND_PK_DOMAIN, spendKey));
+    const dsa = ml_dsa65.keygen(idSeed);
+    const kem = ml_kem768.keygen(viewSeed);
+    const addressBytes = deriveFortAddressBytes(dsa.publicKey);
+    const address = encodeFortAddress(addressBytes);
 
-  return {
-    accountIndex,
-    address,
-    addressBytes,
-    publicKey: dsa.publicKey,
-    secretKey: dsa.secretKey,
-    viewingEk: kem.publicKey,
-    viewingDk: kem.secretKey,
-    spendKey,
-    spendPk,
-  };
+    return {
+      accountIndex,
+      address,
+      addressBytes,
+      publicKey: dsa.publicKey,
+      secretKey: dsa.secretKey,
+      viewingEk: kem.publicKey,
+      viewingDk: kem.secretKey,
+      spendKey,
+    };
+  } finally {
+    idInput.fill(0);
+    viewInput.fill(0);
+    spendInput.fill(0);
+    if (idSeed) idSeed.fill(0);
+    if (viewSeed) viewSeed.fill(0);
+  }
 }
 
 export function signMlDsa65(secretKey: Uint8Array, msg: Uint8Array): Uint8Array {
@@ -449,11 +468,7 @@ export function signFortPublicTx(body: FortTxBody, account: FortitudeAccount): F
 }
 
 export function stringifyFortJson(value: unknown): string {
-  const SENTINEL = "__FORT_BIGINT__";
-  const raw = JSON.stringify(value, (_k, v) =>
-    typeof v === "bigint" ? `${SENTINEL}${v.toString()}${SENTINEL}` : v
-  );
-  return raw.replace(new RegExp(`"${SENTINEL}(-?\\d+)${SENTINEL}"`, "g"), "$1");
+  return stringifyJsonWithBigInt(value);
 }
 
 // --- FRC-20 helpers (FIP-4 4-byte SHA3-256 selectors) ---
@@ -552,42 +567,56 @@ export function importFortitudeFromKeyInput(rawInput: string): {
   }
 
   if (bytes.length === 32) {
-    const account = deriveFortitudeFromMaster32(bytes, 0);
-    return { account, normalizedKeyHex: clean.toLowerCase() };
+    try {
+      const account = deriveFortitudeFromMaster32(bytes, 0);
+      return { account, normalizedKeyHex: clean.toLowerCase() };
+    } finally {
+      bytes.fill(0);
+    }
   }
 
   // Raw ML-DSA-65 keypair JSON ({ secretKeyHex, publicKeyHex })
   if (bytes.length === 4032 && explicitPubHex) {
-    const pubClean = explicitPubHex.startsWith("0x") ? explicitPubHex.slice(2) : explicitPubHex;
-    const pubBytes = new Uint8Array(pubClean.length / 2);
-    for (let i = 0; i < pubBytes.length; i++) {
-      pubBytes[i] = parseInt(pubClean.slice(i * 2, i * 2 + 2), 16);
-    }
+    const pubClean = explicitPubHex.startsWith("0x") || explicitPubHex.startsWith("0X")
+      ? explicitPubHex.slice(2)
+      : explicitPubHex;
+    const pubBytes = libHexToBytes(pubClean);
     if (pubBytes.length !== 1952) {
+      bytes.fill(0);
       throw new Error("Invalid ML-DSA-65 publicKeyHex length (expected 1952 bytes).");
     }
     const addressBytes = deriveFortAddressBytes(pubBytes);
     const address = encodeFortAddress(addressBytes);
-    const sidecarSeed = sha3_256(concatBytes(te.encode("fort:imported-sk:v1:"), bytes));
-    const viewSeed = shake256(concatBytes(DERIV_VIEWING_DOMAIN, sidecarSeed, u32le(0)), { dkLen: 64 });
-    const spendKey = shake256(concatBytes(DERIV_SPEND_DOMAIN, sidecarSeed, u32le(0)), { dkLen: 32 });
-    const kem = ml_kem768.keygen(viewSeed);
-    const spendPk = sha3_256(concatBytes(SPEND_PK_DOMAIN, spendKey));
-    const account: FortitudeAccount = {
-      accountIndex: 0,
-      address,
-      addressBytes,
-      publicKey: pubBytes,
-      secretKey: bytes,
-      viewingEk: kem.publicKey,
-      viewingDk: kem.secretKey,
-      spendKey,
-      spendPk,
-    };
-    return {
-      account,
-      normalizedKeyHex: JSON.stringify({ secretKeyHex: clean.toLowerCase(), publicKeyHex: pubClean.toLowerCase() }),
-    };
+    const sidecarInput = concatBytes(te.encode("fort:imported-sk:v1:"), bytes);
+    const sidecarSeed = sha3_256(sidecarInput);
+    const viewInput = concatBytes(DERIV_VIEWING_DOMAIN, sidecarSeed, u32le(0));
+    const spendInput = concatBytes(DERIV_SPEND_DOMAIN, sidecarSeed, u32le(0));
+    let viewSeed: Uint8Array | null = null;
+    try {
+      viewSeed = shake256(viewInput, { dkLen: 64 });
+      const spendKey = shake256(spendInput, { dkLen: 32 });
+      const kem = ml_kem768.keygen(viewSeed);
+      const account: FortitudeAccount = {
+        accountIndex: 0,
+        address,
+        addressBytes,
+        publicKey: pubBytes,
+        secretKey: bytes,
+        viewingEk: kem.publicKey,
+        viewingDk: kem.secretKey,
+        spendKey,
+      };
+      return {
+        account,
+        normalizedKeyHex: JSON.stringify({ secretKeyHex: clean.toLowerCase(), publicKeyHex: pubClean.toLowerCase() }),
+      };
+    } finally {
+      sidecarInput.fill(0);
+      sidecarSeed.fill(0);
+      viewInput.fill(0);
+      spendInput.fill(0);
+      if (viewSeed) viewSeed.fill(0);
+    }
   }
 
   throw new Error(

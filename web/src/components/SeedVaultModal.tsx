@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
   ArrowRight,
   Check,
@@ -92,10 +92,34 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
     "fresh-entropy"
   );
   const [preview24, setPreview24] = useState<string | null>(null);
+  const [upgradePassInput, setUpgradePassInput] = useState("");
+  const [upgradeConfirmChecked, setUpgradeConfirmChecked] = useState(false);
   const [newPasskeyName, setNewPasskeyName] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Derive public addresses for archived legacy 12w seeds once in memo and immediately zeroize secret buffers ([HP-09]).
+  const legacyDisplayAddrs = useMemo(() => {
+    const map = new Map<string, { evmAddress?: string; fortAddress?: string }>();
+    for (const leg of payload.legacyMnemonics) {
+      try {
+        const derived = deriveAccountAt(leg.mnemonic, 0, { source: "legacy12" });
+        map.set(leg.id, {
+          evmAddress: derived.evmAddress,
+          fortAddress: derived.fortitude?.address,
+        });
+        if (derived.fortitude) {
+          derived.fortitude.secretKey.fill(0);
+          derived.fortitude.viewingDk.fill(0);
+          derived.fortitude.spendKey.fill(0);
+        }
+      } catch {
+        map.set(leg.id, {});
+      }
+    }
+    return map;
+  }, [payload.legacyMnemonics]);
 
   const words = payload.mnemonic.split(" ");
   const check12 = import12.trim() ? isValidMnemonic(import12) : null;
@@ -233,10 +257,32 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
     setError(null);
     setMessage(null);
     try {
+      // Require explicit user confirmation + Passkey or passphrase re-authentication before replacing primary seed ([HP-07]).
+      if (payload.wordCount === 24 && !upgradeConfirmChecked) {
+        throw new Error(
+          "Confirm that you understand your existing 24-word primary seed will be archived under Imported Wallets before proceeding."
+        );
+      }
+      if (credentialId) {
+        await authenticateWithPasskey(credentialId);
+      } else if (hasExistingPassphrase) {
+        const ok = payload.revealPassphrase
+          ? await verifyRevealPassphrase(upgradePassInput, payload.revealPassphrase)
+          : sessionPassphrase
+            ? constantTimeStringEqual(upgradePassInput, sessionPassphrase)
+            : false;
+        if (!ok) {
+          throw new Error("Enter your vault passphrase to confirm replacing the primary seed.");
+        }
+      }
+
       const norm12 = normalizeMnemonic(import12);
+      const existingPrimaryNorm = normalizeMnemonic(payload.mnemonic);
       const now = Date.now();
       const legacyId = `leg_${now}`;
-      const alreadyHasLegacy = payload.legacyMnemonics.some((l) => l.mnemonic === norm12);
+      const alreadyHasLegacy = payload.legacyMnemonics.some(
+        (l) => normalizeMnemonic(l.mnemonic) === norm12
+      );
       const nextLegacy = alreadyHasLegacy
         ? payload.legacyMnemonics
         : [
@@ -248,6 +294,33 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
               importedAt: now,
               upgradedTo24At: now,
               accountIndices: [0],
+            },
+          ];
+
+      // ALWAYS archive existing primary seed into importedWallets before overwriting payload.mnemonic ([HP-07]).
+      const prevImported = payload.importedWallets ?? [];
+      const alreadyArchivedPrimary =
+        existingPrimaryNorm === norm12 ||
+        prevImported.some((w) => normalizeMnemonic(w.mnemonic) === existingPrimaryNorm) ||
+        nextLegacy.some((l) => normalizeMnemonic(l.mnemonic) === existingPrimaryNorm);
+      const prevPrimaryIndices = Array.from(
+        new Set(
+          payload.accounts
+            .filter((a) => a.source === (payload.wordCount === 24 ? "primary24" : "legacy12") && !a.legacyId)
+            .map((a) => a.index)
+        )
+      );
+      const nextImportedWallets = alreadyArchivedPrimary
+        ? prevImported
+        : [
+            ...prevImported,
+            {
+              id: `arch_primary_${now}`,
+              label: `Previous Primary ${payload.wordCount}w Seed (${new Date(now).toLocaleDateString()})`,
+              mnemonic: payload.mnemonic,
+              wordCount: payload.wordCount,
+              importedAt: now,
+              accountIndices: prevPrimaryIndices.length > 0 ? prevPrimaryIndices : [0],
             },
           ];
 
@@ -271,6 +344,7 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
         mnemonic: preview24,
         wordCount: 24,
         legacyMnemonics: nextLegacy,
+        importedWallets: nextImportedWallets,
         accounts: nextAccounts,
         activeAccountId: "primary24:0",
         updatedAt: now,
@@ -278,10 +352,12 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
 
       setPreview24(null);
       setImport12("");
+      setUpgradePassInput("");
+      setUpgradeConfirmChecked(false);
       setTab("seed");
       setRevealed(false);
       setMessage(
-        "Upgraded to a 256-bit 24-word master seed and re-encrypted your cloud backup! Use Reveal Words (passphrase-protected) to view your new phrase; your imported 12-word account remains accessible under Accounts for balance sweeping."
+        "Upgraded to a 256-bit 24-word master seed and re-encrypted your cloud backup! Your previous primary seed was safely archived under Imported Wallets (Accounts), and your 12-word account remains sweepable."
       );
     } catch (e: any) {
       setError(e?.message || "Failed to upgrade seed phrase.");
@@ -295,20 +371,19 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
     setBusy(true);
     setError(null);
     setMessage(null);
+    let legacyAcct: DerivedWalletAccount | null = null;
     try {
-      const legacyAcct = deriveAccountAt(legacyMnemonic, 0, { source: "legacy12" });
+      legacyAcct = deriveAccountAt(legacyMnemonic, 0, { source: "legacy12" });
       if (activeNetwork.kind === "fortitude") {
         if (!legacyAcct.fortitude || !primaryAccount.fortitude) {
           throw new Error("Primary account has no Fortitude account to sweep into.");
         }
         await ensureFortZkReady();
-        const [{ notes }, status] = await Promise.all([
+        const [{ notes }, status, finality] = await Promise.all([
           getFortitudeUnspentNotes(activeNetwork, legacyAcct.fortitude),
           getFortitudeStatus(activeNetwork),
+          getFortitudeFinalityLatest(activeNetwork),
         ]);
-        const finality = status?.genesis_hash
-          ? undefined
-          : await getFortitudeFinalityLatest(activeNetwork).catch(() => undefined);
         const identity = resolveLiveFortitudeIdentity(status, finality);
         if (!identity.ok) {
           throw new Error(identity.error);
@@ -336,7 +411,8 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
         }
         const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
           activeNetwork,
-          spendable
+          spendable,
+          finality
         );
         const recipientStr = await getFortShieldedAddressString(primaryAccount.fortitude);
         const sendVal = totalIn - fee;
@@ -347,6 +423,7 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
           amount: sendVal,
           anchorRoot,
           chainId: identity.chainId,
+          genesisHash: identity.genesisHash,
         });
         const res = await submitFortitudeTx(activeNetwork, env);
         setMessage(
@@ -385,6 +462,11 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
     } catch (e: any) {
       setError(e?.message || "Sweep failed.");
     } finally {
+      if (legacyAcct?.fortitude) {
+        legacyAcct.fortitude.secretKey.fill(0);
+        legacyAcct.fortitude.viewingDk.fill(0);
+        legacyAcct.fortitude.spendKey.fill(0);
+      }
       setBusy(false);
     }
   };
@@ -527,6 +609,15 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
 
           {tab === "upgrade12" && (
             <>
+              {payload.wordCount === 24 && (
+                <div className="hp-alert error" style={{ fontSize: "0.78rem" }}>
+                  <strong>Replacing Existing 24-Word Primary Seed:</strong> Your vault already uses a
+                  24-word primary seed. Activating a new primary seed will automatically archive your
+                  existing 24-word seed under <strong>Accounts → Imported Wallets</strong> so no funds
+                  are lost, and will require Passkey/passphrase confirmation.
+                </div>
+              )}
+
               <div className="hp-alert">
                 <strong>Import &amp; Convert 12-Word Seed → 24-Word Seed.</strong> Paste any legacy
                 12-word MetaMask / BIP-39 phrase to upgrade to full 256-bit 24-word security while
@@ -600,14 +691,51 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                       </div>
                     ))}
                   </div>
+                  {payload.wordCount === 24 && (
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "flex-start",
+                        gap: 8,
+                        marginTop: 10,
+                        fontSize: "0.75rem",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={upgradeConfirmChecked}
+                        onChange={(e) => setUpgradeConfirmChecked(e.target.checked)}
+                      />
+                      <span>
+                        I understand my current 24-word primary seed will be archived under Imported
+                        Wallets and replaced as primary.
+                      </span>
+                    </label>
+                  )}
+                  {!credentialId && hasExistingPassphrase && (
+                    <input
+                      className="hp-input"
+                      type="password"
+                      placeholder="Confirm vault passphrase to activate new primary seed"
+                      value={upgradePassInput}
+                      onChange={(e) => setUpgradePassInput(e.target.value)}
+                      autoComplete="current-password"
+                      style={{ marginTop: 8 }}
+                    />
+                  )}
                   <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
                     <button
                       className="hp-btn-primary"
-                      disabled={busy}
+                      disabled={busy || (payload.wordCount === 24 && !upgradeConfirmChecked)}
                       onClick={handleApplyUpgradeTo24}
                     >
                       <ArrowRight size={16} />
-                      {busy ? "Upgrading Vault..." : "Activate 24-Word Seed & Sync"}
+                      {busy
+                        ? "Upgrading Vault..."
+                        : credentialId
+                          ? "Confirm with Passkey & Activate 24-Word Seed"
+                          : "Activate 24-Word Seed & Sync"}
                     </button>
                   </div>
                 </div>
@@ -617,7 +745,7 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                 <div style={{ marginTop: 16 }}>
                   <div className="hp-label">Linked Legacy 12-Word Seeds (Sweep to 24w)</div>
                   {payload.legacyMnemonics.map((leg) => {
-                    const derived = deriveAccountAt(leg.mnemonic, 0, { source: "legacy12" });
+                    const display = legacyDisplayAddrs.get(leg.id);
                     return (
                       <div key={leg.id} className="hp-card-box">
                         <div className="hp-row" style={{ marginBottom: 6 }}>
@@ -625,9 +753,9 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                           <span className="hp-badge">12w Archived</span>
                         </div>
                         <div className="hp-mono hp-muted" style={{ fontSize: "0.73rem", marginBottom: 8 }}>
-                          EVM: {derived.evmAddress ? `${derived.evmAddress.slice(0, 12)}…${derived.evmAddress.slice(-6)}` : "—"}
+                          EVM: {display?.evmAddress ? `${display.evmAddress.slice(0, 12)}…${display.evmAddress.slice(-6)}` : "—"}
                           <br />
-                          FORT: {derived.fortitude ? `${derived.fortitude.address.slice(0, 14)}…${derived.fortitude.address.slice(-6)}` : "—"}
+                          FORT: {display?.fortAddress ? `${display.fortAddress.slice(0, 14)}…${display.fortAddress.slice(-6)}` : "—"}
                         </div>
                         <button
                           className="hp-btn-secondary"
@@ -663,6 +791,31 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                   before upload. Grexie servers never receive your seed phrase, passkey name, or
                   decryption key.
                 </p>
+              </div>
+
+              <div className="hp-field">
+                <label className="hp-label">Inactivity Auto-Lock Timeout</label>
+                <select
+                  className="hp-select"
+                  value={payload.autoLockMinutes ?? 15}
+                  disabled={busy}
+                  onChange={async (e) => {
+                    const mins = Number(e.target.value);
+                    if (!Number.isInteger(mins) || mins < 1 || mins > 120) return;
+                    setBusy(true);
+                    try {
+                      await onUpdatePayload({ ...payload, autoLockMinutes: mins });
+                      setMessage(`Inactivity auto-lock set to ${mins} minutes.`);
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  <option value={5}>5 minutes</option>
+                  <option value={15}>15 minutes (recommended)</option>
+                  <option value={30}>30 minutes</option>
+                  <option value={60}>60 minutes</option>
+                </select>
               </div>
 
               <div className="hp-field">

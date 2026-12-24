@@ -11,6 +11,9 @@ if (!compiledDir) {
 const wcGuard = await import(pathToFileURL(path.join(compiledDir, "services/wcGuard.js")).href);
 const networks = await import(pathToFileURL(path.join(compiledDir, "services/networks.js")).href);
 const wcCrypto = await import(pathToFileURL(path.join(compiledDir, "crypto/wcCrypto.js")).href);
+const tokens = await import(pathToFileURL(path.join(compiledDir, "services/tokens.js")).href);
+const swapBridge = await import(pathToFileURL(path.join(compiledDir, "services/swapBridge.js")).href);
+const bip = await import(pathToFileURL(path.join(compiledDir, "crypto/bip.js")).href);
 
 const {
   extractWcUriFromLocation,
@@ -20,7 +23,10 @@ const {
   normalizeGenesisHash,
 } = wcGuard;
 const { DEFAULT_NETWORKS } = networks;
-const { parseWcUri } = wcCrypto;
+const { deriveTopicFromKeyHex, parseWcUri } = wcCrypto;
+const { toProxiedIconSrc } = tokens;
+const { isAllowedLifiRouter } = swapBridge;
+const { hexToBytes } = bip;
 
 const GENESIS_4314 = "79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd";
 const GENESIS_4314_BYTES = Array.from(Buffer.from(GENESIS_4314, "hex"));
@@ -44,7 +50,9 @@ test("DEFAULT_NETWORKS exposes v0.5.0 testnet 4314 and excludes unlaunched mainn
 });
 
 test("extractWcUriFromLocation handles encoded/raw #wc=, #uri=, legacy ?wc=, ?uri=, precedence, cleanUrl", () => {
-  const sample = "wc:0123456789abcdef@2?relay-protocol=irn&symKey=" + "aa".repeat(32);
+  const symA = "aa".repeat(32);
+  const topicA = deriveTopicFromKeyHex(symA);
+  const sample = `wc:${topicA}@2?relay-protocol=irn&symKey=${symA}`;
   const enc = encodeURIComponent(sample);
 
   const r1 = extractWcUriFromLocation({ pathname: "/", search: "", hash: `#wc=${enc}` });
@@ -70,7 +78,9 @@ test("extractWcUriFromLocation handles encoded/raw #wc=, #uri=, legacy ?wc=, ?ur
   assert.equal(legacyUri.uri, sample);
   assert.equal(legacyUri.cleanUrl, "/");
 
-  const other = "wc:fedcba9876543210@2?relay-protocol=irn&symKey=" + "bb".repeat(32);
+  const symB = "bb".repeat(32);
+  const topicB = deriveTopicFromKeyHex(symB);
+  const other = `wc:${topicB}@2?relay-protocol=irn&symKey=${symB}`;
   const prec = extractWcUriFromLocation({
     pathname: "/",
     search: `?wc=${encodeURIComponent(sample)}`,
@@ -81,13 +91,19 @@ test("extractWcUriFromLocation handles encoded/raw #wc=, #uri=, legacy ?wc=, ?ur
 
   const parsed = parseWcUri(sample);
   assert.ok(parsed);
-  assert.equal(parsed.topic, "0123456789abcdef");
-  assert.equal(parsed.symKey, "aa".repeat(32));
+  assert.equal(parsed.topic, topicA);
+  assert.equal(parsed.symKey, symA);
 
   const parsedFrag = parseWcUri(`https://honeypot.grexie.com/#wc=${enc}`);
   assert.ok(parsedFrag);
-  assert.equal(parsedFrag.topic, "0123456789abcdef");
-  assert.equal(parsedFrag.symKey, "aa".repeat(32));
+  assert.equal(parsedFrag.topic, topicA);
+  assert.equal(parsedFrag.symKey, symA);
+
+  // [HP-04] parseWcUri rejects topic != SHA-256(symKey), non-hex symKey, and non-@2 version
+  assert.throws(() => parseWcUri(`wc:${"00".repeat(32)}@2?relay-protocol=irn&symKey=${symA}`), /topic does not match/);
+  assert.throws(() => parseWcUri(`wc:${topicA}@2?relay-protocol=irn&symKey=${"zz".repeat(32)}`), /64-hex/);
+  assert.throws(() => parseWcUri(`wc:${topicA}@1?relay-protocol=irn&symKey=${symA}`), /@2/);
+  assert.throws(() => parseWcUri(`wc:${topicA}?relay-protocol=irn&symKey=${symA}`), /@2/);
 });
 
 test("parseFortitudeCaip2 and normalizeGenesisHash are strict", () => {
@@ -276,4 +292,28 @@ test("shouldRedirectFaucetToGistUi matches github-gist-v1 and 403/gist errors on
   assert.equal(shouldRedirectFaucetToGistUi({ verification: "none" }), false);
   assert.equal(shouldRedirectFaucetToGistUi(null, "Cooldown active (HTTP 429)"), false);
   assert.equal(shouldRedirectFaucetToGistUi(undefined), false);
+});
+
+test("[v0.5.2 HP-06 + HP-10 + HP-11] LI.FI router allowlist, strict hexToBytes, and toProxiedIconSrc sanitization", () => {
+  // HP-06: LI.FI audited router allowlist
+  assert.equal(isAllowedLifiRouter(1, "0x1231DEB6f5749EF6cE6943a275A1D3E7486F4EaE"), true);
+  assert.equal(isAllowedLifiRouter(8453, "0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae"), true);
+  assert.equal(isAllowedLifiRouter(1, "0x000000000000000000000000000000000000dEaD"), false);
+  assert.equal(isAllowedLifiRouter(999999, "0x1231DEB6f5749EF6cE6943a275A1D3E7486F4EaE"), false);
+
+  // HP-10: strict hexToBytes rejects non-hex characters
+  assert.throws(() => hexToBytes("zzzz"), /Invalid hex/);
+  assert.throws(() => hexToBytes("0x12gg"), /Invalid hex/);
+  assert.deepEqual(hexToBytes("0x0aFF"), new Uint8Array([0x0a, 0xff]));
+
+  // HP-11: toProxiedIconSrc blocks SVG data URIs, //, and /api/
+  assert.equal(toProxiedIconSrc("data:image/svg+xml;base64,PHN2Zz4="), "");
+  assert.equal(toProxiedIconSrc("//evil.example/a.png"), "");
+  assert.equal(toProxiedIconSrc("/api/vault/get"), "");
+  assert.equal(toProxiedIconSrc("/logo.png"), "/logo.png");
+  assert.equal(toProxiedIconSrc("data:image/png;base64,iVBORw0KGgo="), "data:image/png;base64,iVBORw0KGgo=");
+  assert.equal(
+    toProxiedIconSrc("https://grexie.com/brands/fortitude.png"),
+    "/api/icon?url=https%3A%2F%2Fgrexie.com%2Fbrands%2Ffortitude.png"
+  );
 });

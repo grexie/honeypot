@@ -76,7 +76,9 @@ interface RelayEnvelope {
 }
 
 const SESSIONS_STORAGE_KEY = "honeypot:wc_sessions:v1";
+const SEEN_IDS_STORAGE_KEY = "honeypot:wc_seen_ids:v1";
 const WC_MAX_SKEW_MS = 5 * 60 * 1000;
+const WC_REPLAY_TTL_MS = WC_MAX_SKEW_MS * 2;
 
 export const DEFAULT_WC_METHODS = [
   "eth_sendTransaction",
@@ -126,9 +128,40 @@ export function saveWcSessions(sessions: WcActiveSession[]): void {
 export function clearWcSessions(): void {
   try {
     sessionStorage.removeItem(SESSIONS_STORAGE_KEY);
+    sessionStorage.removeItem(SEEN_IDS_STORAGE_KEY);
   } catch {}
   try {
     localStorage.removeItem(SESSIONS_STORAGE_KEY);
+  } catch {}
+}
+
+function loadSeenReplayIds(): Map<string, number> {
+  const out = new Map<string, number>();
+  const now = Date.now();
+  try {
+    const raw = sessionStorage.getItem(SEEN_IDS_STORAGE_KEY);
+    if (!raw) return out;
+    const entries = JSON.parse(raw) as Array<[string, number]>;
+    if (!Array.isArray(entries)) return out;
+    for (const [k, exp] of entries) {
+      if (typeof k === "string" && typeof exp === "number" && exp > now) {
+        out.set(k, exp);
+      }
+    }
+  } catch {}
+  return out;
+}
+
+function saveSeenReplayIds(map: Map<string, number>): void {
+  const now = Date.now();
+  const pruned: Array<[string, number]> = [];
+  for (const [k, exp] of map.entries()) {
+    if (exp > now) pruned.push([k, exp]);
+    else map.delete(k);
+  }
+  const bounded = pruned.slice(-512);
+  try {
+    sessionStorage.setItem(SEEN_IDS_STORAGE_KEY, JSON.stringify(bounded));
   } catch {}
 }
 
@@ -143,7 +176,11 @@ async function publishEncrypted(
 ): Promise<void> {
   const id = generateCsprngId("msg", 12);
   const ts = Date.now();
-  const ciphertext = await e2eEncrypt(keyHex, payload, wcAad(topic, senderId));
+  const boundPayload =
+    payload && typeof payload === "object" && !Array.isArray(payload)
+      ? { ...(payload as Record<string, unknown>), envId: id }
+      : payload;
+  const ciphertext = await e2eEncrypt(keyHex, boundPayload, wcAad(topic, senderId));
   const auth = await deriveRelayAuthHex(keyHex);
   const env: RelayEnvelope = { id, topic, sender: senderId, ciphertext, ts };
 
@@ -219,13 +256,15 @@ async function ackTopic(
   } catch {}
 }
 
+const MAX_SEEN_REPLAY_IDS = 2048;
+
 /**
  * Wallet-side E2E WalletConnect Engine (runs inside the Honeypot Wallet tab).
  */
 export class HoneypotWcWalletEngine {
   private readonly selfId = generateCsprngId("wallet", 12);
   private sessions = new Map<string, WcActiveSession>();
-  private seenIds = new Set<string>();
+  private seenReplayIds = loadSeenReplayIds();
   private cursors = new Map<string, string>();
   private ws: WebSocket | null = null;
   private bc: BroadcastChannel | null = null;
@@ -234,6 +273,27 @@ export class HoneypotWcWalletEngine {
   public onProposal?: (proposal: WcSessionProposal) => void;
   public onRequest?: (req: WcPendingRequest) => void;
   public onSessionsChanged?: (sessions: WcActiveSession[]) => void;
+
+  private isReplayOrRemember(key: string): boolean {
+    const now = Date.now();
+    const exp = this.seenReplayIds.get(key);
+    if (exp !== undefined && exp > now) {
+      return true;
+    }
+    if (this.seenReplayIds.size >= MAX_SEEN_REPLAY_IDS) {
+      for (const [k, e] of this.seenReplayIds.entries()) {
+        if (e <= now) this.seenReplayIds.delete(k);
+      }
+      while (this.seenReplayIds.size >= MAX_SEEN_REPLAY_IDS) {
+        const oldest = this.seenReplayIds.keys().next().value;
+        if (oldest === undefined) break;
+        this.seenReplayIds.delete(oldest);
+      }
+    }
+    this.seenReplayIds.set(key, now + WC_REPLAY_TTL_MS);
+    saveSeenReplayIds(this.seenReplayIds);
+    return false;
+  }
 
   constructor() {
     for (const s of loadSavedWcSessions()) {
@@ -314,22 +374,36 @@ export class HoneypotWcWalletEngine {
         try {
           const dec = await e2eDecrypt<any>(parsed.symKey, m.ciphertext, wcAad(parsed.topic, m.sender));
           if (!isFreshTimestamp(dec?.ts)) continue;
+          if (dec?.envId !== undefined && dec.envId !== m.id) continue;
           if (dec?.type === "wc_session_propose" && dec?.proposerPublicKey) {
+            const hasAuthPropId = typeof dec.id === "string" && dec.id.trim().length > 0;
+            const propId = hasAuthPropId ? dec.id.trim() : m.id;
+            const replayKey = hasAuthPropId
+              ? `prop:${parsed.topic}:${propId}`
+              : `ct:${parsed.topic}:${m.ciphertext}`;
+            if (this.isReplayOrRemember(replayKey)) continue;
             if (m.sk) void ackTopic(parsed.topic, parsed.symKey, [m.sk]);
+            const rawProp = dec.proposer && typeof dec.proposer === "object" ? dec.proposer : null;
+            const proposer: WcPeerMeta = {
+              name:
+                typeof rawProp?.name === "string" && rawProp.name.trim()
+                  ? rawProp.name.trim()
+                  : "Unverified dApp",
+              description:
+                typeof rawProp?.description === "string" ? rawProp.description : "",
+              url: typeof rawProp?.url === "string" ? rawProp.url.trim() : "",
+              icon: typeof rawProp?.icon === "string" ? rawProp.icon : undefined,
+            };
             const proposal: WcSessionProposal = {
-              id: dec.id ?? m.id,
+              id: propId,
               pairingTopic: parsed.topic,
               pairingSymKey: parsed.symKey,
               proposerPublicKey: dec.proposerPublicKey,
-              proposer: dec.proposer ?? {
-                name: "Connected dApp",
-                description: "WalletConnect E2E dApp",
-                url: "https://honeypot.grexie.com/dapp",
-              },
+              proposer,
               requiredChains: Array.isArray(dec.requiredChains)
                 ? dec.requiredChains
-                : ["eip155:1", "eip155:8453", "fortitude:4314"],
-              methods: Array.isArray(dec.methods) ? dec.methods : [...DEFAULT_WC_METHODS],
+                : [],
+              methods: Array.isArray(dec.methods) ? dec.methods : [],
               ts: dec.ts ?? m.ts,
             };
             this.onProposal?.(proposal);
@@ -504,25 +578,46 @@ export class HoneypotWcWalletEngine {
         env.ciphertext,
         wcAad(env.topic, env.sender)
       );
+      // Verify bound envelope ID when present (Honeypot-to-Honeypot) ([HP-04]).
+      if (dec?.envId !== undefined && dec.envId !== env.id) {
+        return false;
+      }
       // AEAD authentication succeeded — return true so relay cursor advances & acks
       // even for duplicate (already seen via BroadcastChannel) or stale messages.
-      if (this.seenIds.has(env.id)) return true;
       if (!isFreshTimestamp(dec?.ts)) return true;
-      this.seenIds.add(env.id);
+      // Deduplicate on authenticated inner `dec.id` (cryptographically protected by AES-GCM)
+      // persisted in sessionStorage with TTL so a malicious relay cannot replay by mutating `env.id` ([HP-04]).
+      const authReplayKey =
+        typeof dec?.id === "string" && dec.id.trim().length > 0
+          ? `req:${env.topic}:${String(dec.type ?? "")}:${dec.id.trim()}`
+          : `ct:${env.topic}:${env.ciphertext}`;
+      if (this.isReplayOrRemember(authReplayKey)) return true;
+      if (this.isReplayOrRemember(`env:${env.topic}:${env.id}`)) return true;
       if (dec?.type === "wc_session_request") {
+        // Fail closed on missing authenticated id, method, or chainId ([HP-04]).
+        if (
+          typeof dec.id !== "string" ||
+          !dec.id.trim() ||
+          typeof dec.method !== "string" ||
+          !dec.method.trim() ||
+          typeof dec.chainId !== "string" ||
+          !dec.chainId.trim()
+        ) {
+          return true;
+        }
         // Focus attention inside the Wallet tab
         try {
           window.focus();
         } catch {}
         this.onRequest?.({
-          id: dec.id ?? env.id,
+          id: dec.id.trim(),
           sessionTopic: session.sessionTopic,
           peer: session.peer,
           safetyCode: session.safetyCode,
-          chainId: dec.chainId ?? session.chains[0] ?? "eip155:1",
-          method: dec.method,
+          chainId: dec.chainId.trim(),
+          method: dec.method.trim(),
           params: Array.isArray(dec.params) ? dec.params : [],
-          ts: dec.ts ?? env.ts,
+          ts: dec.ts,
         });
       } else if (dec?.type === "wc_session_delete") {
         this.sessions.delete(session.sessionTopic);

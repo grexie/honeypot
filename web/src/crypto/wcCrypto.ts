@@ -41,66 +41,92 @@ export function deriveTopicFromKeyHex(symKeyHex: string): string {
 
 export async function deriveRelayAuthHex(keyHex: string): Promise<string> {
   const keyBytes = hexToBytes(keyHex);
-  const hkdfKey = await crypto.subtle.importKey(
-    "raw",
-    keyBytes.buffer as ArrayBuffer,
-    "HKDF",
-    false,
-    ["deriveBits"]
-  );
-  const bits = await crypto.subtle.deriveBits(
-    {
-      name: "HKDF",
-      hash: "SHA-256",
-      salt: new Uint8Array(32),
-      info: te.encode("honeypot:wc:relay-auth:v1"),
-    },
-    hkdfKey,
-    256
-  );
-  return bytesToHex(new Uint8Array(bits));
+  let outBytes: Uint8Array | null = null;
+  try {
+    const hkdfKey = await crypto.subtle.importKey(
+      "raw",
+      keyBytes as BufferSource,
+      "HKDF",
+      false,
+      ["deriveBits"]
+    );
+    const bits = await crypto.subtle.deriveBits(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: new Uint8Array(32),
+        info: te.encode("honeypot:wc:relay-auth:v1"),
+      },
+      hkdfKey,
+      256
+    );
+    outBytes = new Uint8Array(bits);
+    return bytesToHex(outBytes);
+  } finally {
+    keyBytes.fill(0);
+    if (outBytes) outBytes.fill(0);
+  }
 }
 
 export function generateX25519Keypair(): X25519Keypair {
   const priv = x25519.utils.randomPrivateKey();
   const pub = x25519.getPublicKey(priv);
-  return {
-    privateKeyHex: bytesToHex(priv),
-    publicKeyHex: bytesToHex(pub),
-  };
+  try {
+    return {
+      privateKeyHex: bytesToHex(priv),
+      publicKeyHex: bytesToHex(pub),
+    };
+  } finally {
+    priv.fill(0);
+  }
 }
 
 export async function deriveSessionKeyHex(
   myPrivateKeyHex: string,
   peerPublicKeyHex: string
 ): Promise<{ sessionKeyHex: string; sessionTopic: string; safetyCode: string }> {
-  const shared = x25519.getSharedSecret(
-    hexToBytes(myPrivateKeyHex),
-    hexToBytes(peerPublicKeyHex)
-  );
-  const hkdfKey = await crypto.subtle.importKey(
-    "raw",
-    shared.buffer as ArrayBuffer,
-    "HKDF",
-    false,
-    ["deriveBits"]
-  );
-  const bits = await crypto.subtle.deriveBits(
-    {
-      name: "HKDF",
-      hash: "SHA-256",
-      salt: new Uint8Array(32),
-      info: te.encode("honeypot:wc:e2e:v2"),
-    },
-    hkdfKey,
-    256
-  );
-  const sessionKey = new Uint8Array(bits);
-  const sessionKeyHex = bytesToHex(sessionKey);
-  const sessionTopic = bytesToHex(sha256(sessionKey));
-  const safetyDigest = bytesToHex(sha256(te.encode(`safety:${sessionTopic}`)));
-  const safetyCode = `${safetyDigest.slice(0, 4)}-${safetyDigest.slice(4, 8)}`.toUpperCase();
-  return { sessionKeyHex, sessionTopic, safetyCode };
+  if (!/^[0-9a-fA-F]{64}$/.test(peerPublicKeyHex)) {
+    throw new Error("Invalid peer X25519 public key (expected 64 hex characters)");
+  }
+  const privBytes = hexToBytes(myPrivateKeyHex);
+  const peerPubBytes = hexToBytes(peerPublicKeyHex);
+  let shared: Uint8Array | null = null;
+  let sessionKey: Uint8Array | null = null;
+  try {
+    shared = x25519.getSharedSecret(privBytes, peerPubBytes);
+    let nonzero = 0;
+    for (let i = 0; i < shared.length; i++) nonzero |= shared[i];
+    if (nonzero === 0) {
+      throw new Error("Rejected low-order X25519 peer public key");
+    }
+    const hkdfKey = await crypto.subtle.importKey(
+      "raw",
+      shared as BufferSource,
+      "HKDF",
+      false,
+      ["deriveBits"]
+    );
+    const bits = await crypto.subtle.deriveBits(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: new Uint8Array(32),
+        info: te.encode("honeypot:wc:e2e:v2"),
+      },
+      hkdfKey,
+      256
+    );
+    sessionKey = new Uint8Array(bits);
+    const sessionKeyHex = bytesToHex(sessionKey);
+    const sessionTopic = bytesToHex(sha256(sessionKey));
+    const safetyDigest = bytesToHex(sha256(te.encode(`safety:${sessionTopic}`)));
+    const safetyCode = `${safetyDigest.slice(0, 4)}-${safetyDigest.slice(4, 8)}`.toUpperCase();
+    return { sessionKeyHex, sessionTopic, safetyCode };
+  } finally {
+    privBytes.fill(0);
+    if (shared) shared.fill(0);
+    if (sessionKey) sessionKey.fill(0);
+  }
 }
 
 function toAadBytes(aad?: string | Uint8Array): Uint8Array | undefined {
@@ -116,24 +142,29 @@ export async function e2eEncrypt(
   const keyBytes = hexToBytes(keyHex);
   const iv = new Uint8Array(12);
   crypto.getRandomValues(iv);
-  const cryptoKey = await crypto.subtle.importKey(
-    "raw",
-    keyBytes.buffer as ArrayBuffer,
-    { name: "AES-GCM" },
-    false,
-    ["encrypt"]
-  );
   const plaintext = te.encode(JSON.stringify(payload));
-  const additionalData = toAadBytes(aad);
-  const algo: AesGcmParams = additionalData
-    ? { name: "AES-GCM", iv, additionalData: additionalData.buffer as ArrayBuffer }
-    : { name: "AES-GCM", iv };
-  const ct = await crypto.subtle.encrypt(algo, cryptoKey, plaintext);
-  const combined = new Uint8Array(1 + 12 + ct.byteLength);
-  combined[0] = 0x01; // Envelope version 1 (AES-256-GCM E2E)
-  combined.set(iv, 1);
-  combined.set(new Uint8Array(ct), 13);
-  return toBase64Url(combined);
+  try {
+    const cryptoKey = await crypto.subtle.importKey(
+      "raw",
+      keyBytes as BufferSource,
+      { name: "AES-GCM" },
+      false,
+      ["encrypt"]
+    );
+    const additionalData = toAadBytes(aad);
+    const algo: AesGcmParams = additionalData
+      ? { name: "AES-GCM", iv: iv as BufferSource, additionalData: additionalData as BufferSource }
+      : { name: "AES-GCM", iv: iv as BufferSource };
+    const ct = await crypto.subtle.encrypt(algo, cryptoKey, plaintext as BufferSource);
+    const combined = new Uint8Array(1 + 12 + ct.byteLength);
+    combined[0] = 0x01; // Envelope version 1 (AES-256-GCM E2E)
+    combined.set(iv, 1);
+    combined.set(new Uint8Array(ct), 13);
+    return toBase64Url(combined);
+  } finally {
+    keyBytes.fill(0);
+    plaintext.fill(0);
+  }
 }
 
 export async function e2eDecrypt<T = any>(
@@ -145,26 +176,33 @@ export async function e2eDecrypt<T = any>(
   if (raw.length < 14 || raw[0] !== 0x01) {
     throw new Error("Invalid E2E envelope");
   }
-  const iv = raw.slice(1, 13);
-  const ct = raw.slice(13);
+  const iv = raw.subarray(1, 13);
+  const ct = raw.subarray(13);
   const keyBytes = hexToBytes(keyHex);
-  const cryptoKey = await crypto.subtle.importKey(
-    "raw",
-    keyBytes.buffer as ArrayBuffer,
-    { name: "AES-GCM" },
-    false,
-    ["decrypt"]
-  );
-  const additionalData = toAadBytes(aad);
-  const algo: AesGcmParams = additionalData
-    ? {
-        name: "AES-GCM",
-        iv: iv.buffer as ArrayBuffer,
-        additionalData: additionalData.buffer as ArrayBuffer,
-      }
-    : { name: "AES-GCM", iv: iv.buffer as ArrayBuffer };
-  const pt = await crypto.subtle.decrypt(algo, cryptoKey, ct.buffer as ArrayBuffer);
-  return JSON.parse(td.decode(pt)) as T;
+  let ptBytes: Uint8Array | null = null;
+  try {
+    const cryptoKey = await crypto.subtle.importKey(
+      "raw",
+      keyBytes as BufferSource,
+      { name: "AES-GCM" },
+      false,
+      ["decrypt"]
+    );
+    const additionalData = toAadBytes(aad);
+    const algo: AesGcmParams = additionalData
+      ? {
+          name: "AES-GCM",
+          iv: iv as BufferSource,
+          additionalData: additionalData as BufferSource,
+        }
+      : { name: "AES-GCM", iv: iv as BufferSource };
+    const pt = await crypto.subtle.decrypt(algo, cryptoKey, ct as BufferSource);
+    ptBytes = new Uint8Array(pt);
+    return JSON.parse(td.decode(ptBytes)) as T;
+  } finally {
+    keyBytes.fill(0);
+    if (ptBytes) ptBytes.fill(0);
+  }
 }
 
 export interface ParsedWcUri {
@@ -214,14 +252,27 @@ export function parseWcUri(rawUri: string): ParsedWcUri {
   }
   const withoutScheme = uri.slice(3);
   const [topicAndVer, queryStr = ""] = withoutScheme.split("?");
-  const [topic, verStr = "2"] = topicAndVer.split("@");
+  const atParts = topicAndVer.split("@");
+  if (atParts.length !== 2 || atParts[1] !== "2") {
+    throw new Error("Invalid WalletConnect v2 URI (expected @2 protocol version)");
+  }
+  const [topic, verStr] = atParts;
   const params = new URLSearchParams(queryStr);
-  const symKey = params.get("symKey") ?? "";
-  if (!topic || symKey.length !== 64) {
-    throw new Error("Invalid WalletConnect v2 URI (expected 64-hex symKey)");
+  const symKeyRaw = params.get("symKey") ?? "";
+  if (!/^[0-9a-fA-F]{64}$/.test(symKeyRaw)) {
+    throw new Error("Invalid WalletConnect v2 URI (expected strict 64-hex symKey)");
+  }
+  const symKey = symKeyRaw.toLowerCase();
+  const topicNorm = topic.toLowerCase();
+  if (!/^[0-9a-fA-F]{64}$/.test(topicNorm)) {
+    throw new Error("Invalid WalletConnect v2 URI (expected strict 64-hex topic)");
+  }
+  const expectedTopic = deriveTopicFromKeyHex(symKey);
+  if (topicNorm !== expectedTopic) {
+    throw new Error("Invalid WalletConnect v2 URI (topic does not match SHA-256(symKey))");
   }
   return {
-    topic,
+    topic: topicNorm,
     version: Number(verStr) || 2,
     symKey,
     relayProtocol: params.get("relay-protocol") ?? "irn",

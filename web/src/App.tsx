@@ -32,6 +32,7 @@ import {
 } from "./crypto/bip";
 import {
   formatTokenBalance,
+  isValidEvmAddress,
   signEvmTransaction,
   signPersonalMessage,
   signTypedDataV4,
@@ -45,6 +46,7 @@ import {
   getFortShieldedAddress,
   getFortShieldedAddressString,
   getFortShieldedContractTag,
+  isValidFortAddress,
   signFortMessage,
 } from "./crypto/fortitude";
 import {
@@ -67,7 +69,7 @@ import {
   getFortitudeStatus,
   getFortitudeUnspentNotes,
   requestFortitudeFaucet,
-  resolveLiveFortFrc20Contract,
+  resolvePinnedFortFrc20Contract,
   selectFortNotesForSpend,
   submitFortitudeTx,
 } from "./services/rpc";
@@ -134,12 +136,14 @@ function zeroizeDerivedAccounts(accounts: DerivedWalletAccount[]): void {
       acct.fortitude.viewingDk.fill(0);
       acct.fortitude.spendKey.fill(0);
       acct.fortitude.viewingEk.fill(0);
-      acct.fortitude.spendPk.fill(0);
       acct.fortitude.publicKey.fill(0);
       acct.fortitude.addressBytes.fill(0);
     }
   }
 }
+
+const DEFAULT_AUTO_LOCK_MINUTES = 15;
+const MAX_WC_EVM_GAS_LIMIT = 30_000_000n;
 
 export const App: React.FC = () => {
   // Route `/dapp` serves the interactive cross-tab E2E WalletConnect dApp tester
@@ -298,6 +302,68 @@ export const App: React.FC = () => {
 
     return out;
   }, [session]);
+
+  // Zeroize superseded or unmounted derived account secret buffers ([HP-09]).
+  useEffect(() => {
+    return () => {
+      zeroizeDerivedAccounts(derivedAccounts);
+    };
+  }, [derivedAccounts]);
+
+  const lockWallet = useCallback(
+    (reason?: string) => {
+      session?.prfSecret?.fill(0);
+      zeroizeDerivedAccounts(derivedAccounts);
+      clearWcSessions();
+      setWcSessions([]);
+      setWcProposal(null);
+      setWcRequestQueue([]);
+      setSession(null);
+      if (reason) flash(reason);
+    },
+    [session, derivedAccounts, flash]
+  );
+
+  // Configurable inactivity auto-lock (default 15 minutes — [HP-09]).
+  // Tracks wall-clock `lastActivityAt` so OS sleep / background tab timer throttling cannot bypass lock.
+  useEffect(() => {
+    if (!session) return;
+    const rawMin = session.payload.autoLockMinutes ?? DEFAULT_AUTO_LOCK_MINUTES;
+    const lockMin = Math.min(120, Math.max(1, Math.floor(rawMin)));
+    const timeoutMs = lockMin * 60 * 1000;
+    let lastActivityAt = Date.now();
+    let timer = window.setTimeout(() => {
+      lockWallet(`Honeypot auto-locked after ${lockMin}m of inactivity.`);
+    }, timeoutMs);
+    const checkOrReset = () => {
+      const now = Date.now();
+      if (now - lastActivityAt >= timeoutMs) {
+        lockWallet(`Honeypot auto-locked after ${lockMin}m of inactivity.`);
+        return;
+      }
+      if (now - lastActivityAt < 1000) return;
+      lastActivityAt = now;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        lockWallet(`Honeypot auto-locked after ${lockMin}m of inactivity.`);
+      }, timeoutMs);
+    };
+    const onVisibilityOrFocus = () => {
+      if (Date.now() - lastActivityAt >= timeoutMs) {
+        lockWallet(`Honeypot auto-locked after ${lockMin}m of inactivity.`);
+      }
+    };
+    const events: Array<keyof WindowEventMap> = ["pointerdown", "keydown", "touchstart", "mousemove"];
+    for (const ev of events) window.addEventListener(ev, checkOrReset, { passive: true });
+    document.addEventListener("visibilitychange", onVisibilityOrFocus);
+    window.addEventListener("focus", onVisibilityOrFocus);
+    return () => {
+      window.clearTimeout(timer);
+      for (const ev of events) window.removeEventListener(ev, checkOrReset);
+      document.removeEventListener("visibilitychange", onVisibilityOrFocus);
+      window.removeEventListener("focus", onVisibilityOrFocus);
+    };
+  }, [session, lockWallet]);
 
   const activeAccount = useMemo(() => {
     if (!session || derivedAccounts.length === 0) return null;
@@ -501,8 +567,30 @@ export const App: React.FC = () => {
     let targetNet: NetworkConfig | undefined;
     let result: unknown;
 
+    const assertSessionAccountAuthorized = (caipChain: string, addr: string) => {
+      const expectedCaip10 = `${caipChain}:${addr}`.toLowerCase();
+      if (!wcSession.accounts.some((a) => a.toLowerCase() === expectedCaip10)) {
+        throw new Error(
+          `Active account (${addr}) is not authorized in this WalletConnect session for ${caipChain}. Switch back to the connected account.`
+        );
+      }
+    };
+
     if (req.method === "fort_signTransaction") {
       if (!activeAccount.fortitude) throw new Error("Active account has no Fortitude key.");
+      assertSessionAccountAuthorized(req.chainId, activeAccount.fortitude.address);
+      const rawTxObj = req.params[0] as any;
+      const explicitFortFrom = rawTxObj?.from ?? rawTxObj?.sender;
+      if (
+        explicitFortFrom !== undefined &&
+        explicitFortFrom !== null &&
+        String(explicitFortFrom).trim().toLowerCase() !==
+          activeAccount.fortitude.address.toLowerCase()
+      ) {
+        throw new Error(
+          `Transaction sender (${String(explicitFortFrom)}) does not match active Fortitude account (${activeAccount.fortitude.address}).`
+        );
+      }
       if (activeNetwork.kind !== "fortitude") {
         const msg = `Active Honeypot network (${activeNetwork.caip2}) is not a Fortitude network. Switch networks before signing.`;
         await wcRef.current.respondToRequest(req, { error: { code: 4902, message: msg } });
@@ -510,10 +598,10 @@ export const App: React.FC = () => {
         flash(msg);
         return;
       }
-      const status = await getFortitudeStatus(activeNetwork);
-      const finality = status?.genesis_hash
-        ? undefined
-        : await getFortitudeFinalityLatest(activeNetwork);
+      const [status, finality] = await Promise.all([
+        getFortitudeStatus(activeNetwork),
+        getFortitudeFinalityLatest(activeNetwork),
+      ]);
       const validation = validateFortSignTransactionRequest({
         reqChainId: req.chainId,
         sessionChains: wcRef.current.getSession(req.sessionTopic)?.chains,
@@ -549,22 +637,34 @@ export const App: React.FC = () => {
       await ensureFortZkReady();
       const { notes } = await getFortitudeUnspentNotes(validatedNet, activeAccount.fortitude);
       if (validation.dataBytes.length > 0) {
-        const chosen = selectFortNotesForSpend(notes, FORT_SHIELDED_CALL_FEE);
-        const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(validatedNet, chosen);
+        const attachedValue = validation.value;
+        const chosen = selectFortNotesForSpend(notes, FORT_SHIELDED_CALL_FEE + attachedValue);
+        const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+          validatedNet,
+          chosen,
+          finality
+        );
         const env = buildFortShieldedContractCall({
           account: activeAccount.fortitude,
           spends,
           contractAddress: validation.to,
           payload: validation.dataBytes,
+          attachedValue,
+          disclosedValue: attachedValue > 0n ? attachedValue : null,
           gasLimit: validation.gasLimit,
           anchorRoot,
           chainId: validation.chainId,
+          genesisHash: validation.genesisHash,
         });
         const submitted = await submitFortitudeTx(validatedNet, env);
         result = submitted.tx_hash;
       } else {
         const chosen = selectFortNotesForSpend(notes, validation.value + FORT_SHIELDED_TRANSFER_FEE);
-        const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(validatedNet, chosen);
+        const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+          validatedNet,
+          chosen,
+          finality
+        );
         const env = buildFortShieldedTransfer({
           account: activeAccount.fortitude,
           spends,
@@ -572,6 +672,7 @@ export const App: React.FC = () => {
           amount: validation.value,
           anchorRoot,
           chainId: validation.chainId,
+          genesisHash: validation.genesisHash,
         });
         const submitted = await submitFortitudeTx(validatedNet, env);
         result = submitted.tx_hash;
@@ -581,7 +682,19 @@ export const App: React.FC = () => {
       if (!targetNet || targetNet.kind !== "evm") {
         throw new Error(`Unsupported EVM chain for personal_sign: ${req.chainId}`);
       }
-      if (!activeAccount.evmPrivateKeyHex) throw new Error("Active account has no EVM key.");
+      if (!activeAccount.evmAddress || !activeAccount.evmPrivateKeyHex) {
+        throw new Error("Active account has no EVM key.");
+      }
+      assertSessionAccountAuthorized(req.chainId, activeAccount.evmAddress);
+      if (
+        typeof req.params[1] === "string" &&
+        req.params[1].trim() &&
+        req.params[1].trim().toLowerCase() !== activeAccount.evmAddress.toLowerCase()
+      ) {
+        throw new Error(
+          `personal_sign signer (${req.params[1]}) does not match active EVM account (${activeAccount.evmAddress}).`
+        );
+      }
       const rawMsg = String(req.params[0] ?? "");
       result = await signPersonalMessage(activeAccount.evmPrivateKeyHex, rawMsg);
     } else if (req.method === "eth_signTypedData_v4" || req.method === "eth_signTypedData") {
@@ -589,7 +702,20 @@ export const App: React.FC = () => {
       if (!targetNet || targetNet.kind !== "evm") {
         throw new Error(`Unsupported EVM chain for ${req.method}: ${req.chainId}`);
       }
-      if (!activeAccount.evmPrivateKeyHex) throw new Error("Active account has no EVM key.");
+      if (!activeAccount.evmAddress || !activeAccount.evmPrivateKeyHex) {
+        throw new Error("Active account has no EVM key.");
+      }
+      assertSessionAccountAuthorized(req.chainId, activeAccount.evmAddress);
+      if (
+        req.params.length >= 2 &&
+        typeof req.params[0] === "string" &&
+        req.params[0].trim().startsWith("0x") &&
+        req.params[0].trim().toLowerCase() !== activeAccount.evmAddress.toLowerCase()
+      ) {
+        throw new Error(
+          `${req.method} signer (${req.params[0]}) does not match active EVM account (${activeAccount.evmAddress}).`
+        );
+      }
       const rawTyped = (req.params[1] ?? req.params[0]) as any;
       const parsedTyped = typeof rawTyped === "string" ? JSON.parse(rawTyped) : rawTyped;
       if (parsedTyped?.domain?.chainId !== undefined && parsedTyped?.domain?.chainId !== null) {
@@ -620,6 +746,7 @@ export const App: React.FC = () => {
       if (!activeAccount.evmAddress || !activeAccount.evmPrivateKeyHex) {
         throw new Error("Active account has no EVM key.");
       }
+      assertSessionAccountAuthorized(req.chainId, activeAccount.evmAddress);
       const txObj = (req.params[0] ?? {}) as any;
       if (
         txObj.from !== undefined &&
@@ -632,19 +759,30 @@ export const App: React.FC = () => {
       }
       const to = txObj.to as `0x${string}` | undefined;
       const value = txObj.value ? BigInt(txObj.value) : 0n;
+      if (value < 0n) throw new Error("Transaction value must be non-negative.");
       const data = (txObj.data || "0x") as `0x${string}`;
       const params = await getEvmTxParams(targetNet, activeAccount.evmAddress, {
         to,
         value,
         data,
       });
+      let boundedGas = params.gas;
+      if (txObj.gas !== undefined && txObj.gas !== null && txObj.gas !== "") {
+        const reqGas = BigInt(txObj.gas);
+        if (reqGas <= 0n || reqGas > MAX_WC_EVM_GAS_LIMIT) {
+          throw new Error(
+            `Requested EVM gas limit (${reqGas.toString()}) is outside safe bounds (1..${MAX_WC_EVM_GAS_LIMIT.toString()}).`
+          );
+        }
+        boundedGas = reqGas;
+      }
       const signed = await signEvmTransaction(activeAccount.evmPrivateKeyHex, {
         chainId: targetNet.chainId,
         to,
         value,
         data,
         nonce: params.nonce,
-        gas: txObj.gas ? BigInt(txObj.gas) : params.gas,
+        gas: boundedGas,
         maxFeePerGas: params.maxFeePerGas,
         maxPriorityFeePerGas: params.maxPriorityFeePerGas,
       });
@@ -655,6 +793,16 @@ export const App: React.FC = () => {
         throw new Error(`Unsupported Fortitude chain for fort_signMessage: ${req.chainId}`);
       }
       if (!activeAccount.fortitude) throw new Error("Active account has no Fortitude key.");
+      assertSessionAccountAuthorized(req.chainId, activeAccount.fortitude.address);
+      if (
+        typeof req.params[1] === "string" &&
+        req.params[1].trim() &&
+        req.params[1].trim().toLowerCase() !== activeAccount.fortitude.address.toLowerCase()
+      ) {
+        throw new Error(
+          `fort_signMessage signer (${req.params[1]}) does not match active Fortitude account (${activeAccount.fortitude.address}).`
+        );
+      }
       const sig = signFortMessage(activeAccount.fortitude.secretKey, String(req.params[0] ?? ""));
       result = `0x${bytesToHex(sig)}`;
     } else {
@@ -717,7 +865,13 @@ export const App: React.FC = () => {
     if (activeNetwork.kind === "fortitude" && activeAccount.fortitude) {
       try {
         toCopy = await getFortShieldedAddressString(activeAccount.fortitude);
-      } catch {}
+      } catch (err: any) {
+        flash(
+          err?.message ||
+            "Fortitude shielded address (forts2:) is not ready yet — wait for fort_zk.wasm to initialize."
+        );
+        return;
+      }
     }
     await navigator.clipboard.writeText(toCopy);
     setCopiedAddr(true);
@@ -743,7 +897,7 @@ export const App: React.FC = () => {
       } catch {}
       flash(
         recipientToCopy
-          ? `Faucet now uses GitHub Gist verification. Copied your ${asset === "FORT" ? "forts1 address" : "tFRC20 owner tag"} and opened fortitude.grexie.com.`
+          ? `Faucet now uses GitHub Gist verification. Copied your ${asset === "FORT" ? "forts2 address" : "tFRC20 owner tag"} and opened fortitude.grexie.com.`
           : "Faucet now uses GitHub Gist verification. Opening fortitude.grexie.com/#faucet."
       );
     };
@@ -751,7 +905,7 @@ export const App: React.FC = () => {
       await ensureFortZkReady();
       const frc20Contract =
         asset === "FRC20"
-          ? await resolveLiveFortFrc20Contract(activeNetwork, DEFAULT_FORT_TFRC20_ADDR)
+          ? resolvePinnedFortFrc20Contract(activeNetwork, DEFAULT_FORT_TFRC20_ADDR)
           : "";
       recipientToCopy =
         asset === "FORT"
@@ -850,15 +1004,7 @@ export const App: React.FC = () => {
           <button
             className="hp-icon-btn"
             title="Lock Honeypot"
-            onClick={() => {
-              session.prfSecret?.fill(0);
-              zeroizeDerivedAccounts(derivedAccounts);
-              clearWcSessions();
-              setWcSessions([]);
-              setWcProposal(null);
-              setWcRequestQueue([]);
-              setSession(null);
-            }}
+            onClick={() => lockWallet()}
           >
             <Lock size={15} />
           </button>
@@ -939,7 +1085,7 @@ export const App: React.FC = () => {
                   {activeNetwork.kind === "fortitude"
                     ? fortShieldedAddress
                       ? `${fortShieldedAddress.slice(0, 13)}…${fortShieldedAddress.slice(-8)}`
-                      : "forts1:loading…"
+                      : "forts2:loading…"
                     : `${activeAddress.slice(0, 10)}…${activeAddress.slice(-8)}`}
                 </span>
                 {copiedAddr ? <Check size={13} color="var(--success)" /> : <Copy size={13} />}
@@ -1081,23 +1227,41 @@ export const App: React.FC = () => {
                   className="hp-card-box"
                   onSubmit={async (e) => {
                     e.preventDefault();
-                    if (!customTokAddr.trim() || !customTokSym.trim()) return;
+                    const addr = customTokAddr.trim();
+                    const sym = customTokSym.trim().toUpperCase();
+                    if (!addr || !sym) return;
+                    if (activeNetwork.kind === "fortitude") {
+                      if (!isValidFortAddress(addr)) {
+                        flash("Enter a valid Fortitude FRC-20 contract address (fort1...).");
+                        return;
+                      }
+                    } else if (!isValidEvmAddress(addr)) {
+                      flash("Enter a valid EVM ERC-20 contract address (0x...).");
+                      return;
+                    }
+                    const decTrimmed = customTokDec.trim();
+                    const parsedDec = decTrimmed === "" ? 18 : Number(decTrimmed);
+                    if (!Number.isInteger(parsedDec) || parsedDec < 0 || parsedDec > 36) {
+                      flash("Token decimals must be an integer between 0 and 36.");
+                      return;
+                    }
                     await persistPayload({
                       ...session.payload,
                       customTokens: [
                         ...session.payload.customTokens,
                         {
                           chainKey: activeNetwork.key,
-                          address: customTokAddr.trim(),
-                          symbol: customTokSym.trim().toUpperCase(),
-                          name: customTokSym.trim().toUpperCase(),
-                          decimals: Number(customTokDec) || 18,
+                          address: addr,
+                          symbol: sym,
+                          name: sym,
+                          decimals: parsedDec,
                           kind: activeNetwork.kind === "fortitude" ? "frc20" : "erc20",
                         },
                       ],
                     });
                     setCustomTokAddr("");
                     setCustomTokSym("");
+                    setCustomTokDec("18");
                     setShowAddToken(false);
                     flash("Custom token added to your encrypted vault.");
                   }}
@@ -1230,7 +1394,7 @@ export const App: React.FC = () => {
                         <span>{new Date(ev.ts).toLocaleString()}</span>
                         {ev.txHash && net && isSafeCustomHttpsUrl(net.explorerUrl) && (
                           <a
-                            href={`${net.explorerUrl}/tx/${ev.txHash}`}
+                            href={`${net.explorerUrl}/tx/${encodeURIComponent(ev.txHash)}`}
                             target="_blank"
                             rel="noopener noreferrer"
                             style={{ display: "inline-flex", alignItems: "center", gap: 3 }}

@@ -113,7 +113,7 @@ export const DEFAULT_TOKENS: TokenConfig[] = [
     decimals: 18,
     kind: "frc20",
     color: "#c084fc",
-    iconUrl: "https://fortitude.grexie.com/tokens/tfrc20.svg",
+    iconUrl: "https://grexie.com/brands/fortitude.png",
   },
 
   // EVM Testnets
@@ -126,7 +126,19 @@ export const DEFAULT_TOKENS: TokenConfig[] = [
 export function toProxiedIconSrc(rawUrl: string): string {
   const u = rawUrl.trim();
   if (!u) return "";
-  if (u.startsWith("data:image/") || u.startsWith("/")) return u;
+  // Strictly block SVG data URIs (XSS vector), protocol-relative URLs (`//`), and `/api/` paths ([HP-11]).
+  if (/^data:image\/(?:png|jpeg|jpg|webp|gif|x-icon);base64,[A-Za-z0-9+/=]+$/i.test(u)) {
+    return u;
+  }
+  if (u.startsWith("/")) {
+    if (u.startsWith("//") || u.startsWith("/api/") || u.includes("..")) {
+      return "";
+    }
+    if (/^\/[A-Za-z0-9._-]+\.(?:png|webp|ico|jpg|jpeg|gif)$/i.test(u)) {
+      return u;
+    }
+    return "";
+  }
   if (u.startsWith("https://")) {
     return `/api/icon?url=${encodeURIComponent(u)}`;
   }

@@ -5,6 +5,13 @@
  * so the browser adheres strictly to Solid Hosted's `default-src 'self'` CSP.
  */
 
+import {
+  FORTITUDE_TESTNET_ROSTER,
+  parseJsonSafeBigInt,
+  verifyFinalityCertificate,
+  verifyNoteMerklePath,
+  type FinalityCertificateJson,
+} from "libfortitude";
 import { bytesToHex, hexToBytes } from "../crypto/bip";
 import { encodeErc20Allowance, encodeErc20BalanceOf } from "../crypto/evm";
 import {
@@ -210,11 +217,9 @@ export async function fortitudeApi<T = any>(
     body: reqBody,
   });
   const text = await res.text();
-  // Preserve 18-decimal u128 Fortitude balances without IEEE-754 precision loss
-  const safeText = text.replace(/"balance"\s*:\s*(\d+)/g, '"balance":"$1"');
   let data: any;
   try {
-    data = JSON.parse(safeText);
+    data = parseJsonSafeBigInt(text);
   } catch {
     throw new Error(sanitizeHttpError("Fortitude RPC", res.status, text));
   }
@@ -249,8 +254,8 @@ export async function listFortitudeNotes(
 export async function getFortitudeNoteMerklePath(
   network: NetworkConfig,
   leafIndex: number
-): Promise<{ note_root: string; path: NoteMerklePath }> {
-  return fortitudeApi<{ note_root: string; path: NoteMerklePath }>(
+): Promise<{ height?: number; note_root: string; path: NoteMerklePath }> {
+  return fortitudeApi<{ height?: number; note_root: string; path: NoteMerklePath }>(
     network,
     `/note-path/${leafIndex}`
   );
@@ -267,6 +272,8 @@ export async function isFortitudeNullifierSpent(
   return Boolean(res?.spent);
 }
 
+const MAX_FORT_NOTE_SCAN_PAGES = 200; // Hard cap on paginated `/notes` scan ([HP-12]).
+
 export async function getFortitudeUnspentNotes(
   network: NetworkConfig,
   account: FortitudeAccount
@@ -274,7 +281,7 @@ export async function getFortitudeUnspentNotes(
   await ensureFortZkReady();
   const all: ShieldedNoteRecord[] = [];
   let from = 0;
-  for (;;) {
+  for (let page = 0; page < MAX_FORT_NOTE_SCAN_PAGES; page++) {
     const batch = await listFortitudeNotes(network, from, 200);
     if (!Array.isArray(batch) || batch.length === 0) break;
     all.push(...batch);
@@ -310,46 +317,151 @@ export function selectFortNotesForSpend(
   throw new Error("Insufficient shielded FORT note balance (max 2 notes per ZK-STARK spend).");
 }
 
+function bytesEqual32(a: Uint8Array, b: Uint8Array | number[]): boolean {
+  if (a.length !== 32 || b.length !== 32) return false;
+  let diff = 0;
+  for (let i = 0; i < 32; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+function assertVerifiedFinalityCert(network: NetworkConfig, cert: FinalityCertificateJson, label: string): void {
+  if (network.chainId === 4314) {
+    const expectedGenesis = network.genesisHash ? hexToBytes(network.genesisHash) : undefined;
+    const valid = verifyFinalityCertificate(
+      cert,
+      network.chainId,
+      Array.from(FORTITUDE_TESTNET_ROSTER),
+      2,
+      expectedGenesis
+    );
+    if (!valid) {
+      throw new Error(
+        `Fortitude ${label} failed quorum ML-DSA-65 verification against pinned testnet validator roster.`
+      );
+    }
+  }
+}
+
+export async function getFortitudeFinalityAtHeight(
+  network: NetworkConfig,
+  height: number
+): Promise<FinalityCertificateJson> {
+  if (!Number.isSafeInteger(height) || height < 0) {
+    throw new Error("Invalid Fortitude finality height.");
+  }
+  const cert = await fortitudeApi<FinalityCertificateJson>(network, `/finality/${height}`);
+  assertVerifiedFinalityCert(network, cert, `/finality/${height}`);
+  return cert;
+}
+
 export async function fetchFortConsistentMerklePaths(
   network: NetworkConfig,
-  chosenNotes: OwnedShieldedNote[]
+  chosenNotes: OwnedShieldedNote[],
+  verifiedFinality?: FinalityCertificateJson
 ): Promise<{
   anchorRoot: Uint8Array;
   spends: Array<{ note: OwnedShieldedNote; merklePath: NoteMerklePath }>;
 }> {
+  let latestCert = verifiedFinality ?? (await getFortitudeFinalityLatest(network));
+  assertVerifiedFinalityCert(network, latestCert, "/finality/latest");
+
   for (let attempt = 0; attempt < 3; attempt++) {
     const results = await Promise.all(
       chosenNotes.map((n) => getFortitudeNoteMerklePath(network, n.leaf_index))
     );
     const rootHex = results[0].note_root;
-    if (results.every((r) => r.note_root === rootHex)) {
-      return {
-        anchorRoot: hexToBytes(rootHex),
-        spends: chosenNotes.map((note, idx) => ({
-          note,
-          merklePath: results[idx].path,
-        })),
-      };
+    const pathHeight =
+      typeof results[0].height === "number" && Number.isSafeInteger(results[0].height)
+        ? results[0].height
+        : undefined;
+    if (!results.every((r) => r.note_root === rootHex && r.height === results[0].height)) {
+      continue;
     }
+    const anchorRoot = hexToBytes(rootHex);
+    if (anchorRoot.length !== 32) {
+      throw new Error("RPC returned an invalid 32-byte note_root.");
+    }
+
+    // Bind anchorRoot to a quorum-verified FinalityCertificate ([HP-05]) so a malicious RPC
+    // cannot supply a fabricated note_root & matching fake Merkle path.
+    let rootCertified = bytesEqual32(anchorRoot, latestCert.roots.note_root);
+    if (!rootCertified && pathHeight !== undefined) {
+      if (pathHeight === latestCert.height) {
+        throw new Error(
+          `RPC /note-path note_root at height #${pathHeight} does not match verified FinalityCertificate!`
+        );
+      }
+      try {
+        const certAtH = await getFortitudeFinalityAtHeight(network, pathHeight);
+        if (certAtH.height === pathHeight && bytesEqual32(anchorRoot, certAtH.roots.note_root)) {
+          rootCertified = true;
+        } else if (pathHeight < latestCert.height) {
+          throw new Error(
+            `RPC /note-path note_root at historical height #${pathHeight} does not match verified finality certificate.`
+          );
+        }
+      } catch (e) {
+        if (pathHeight < latestCert.height) {
+          throw e instanceof Error
+            ? e
+            : new Error(`Failed to verify finality certificate for /note-path height #${pathHeight}.`);
+        }
+      }
+    }
+    if (!rootCertified) {
+      // Refresh latest finality certificate in case the chain advanced between calls.
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 600));
+        latestCert = await getFortitudeFinalityLatest(network);
+        if (bytesEqual32(anchorRoot, latestCert.roots.note_root)) {
+          rootCertified = true;
+        } else {
+          continue;
+        }
+      }
+    }
+    if (!rootCertified) {
+      throw new Error(
+        "Refusing to sign: RPC /note-path note_root could not be authenticated against any verified FinalityCertificate."
+      );
+    }
+
+    // Cryptographically verify every RPC `/note-path` Merkle inclusion proof against the certified `anchorRoot` ([HP-05]).
+    for (let idx = 0; idx < chosenNotes.length; idx++) {
+      const note = chosenNotes[idx];
+      const path = results[idx].path;
+      if (
+        !path ||
+        path.leaf_index !== note.leaf_index ||
+        !verifyNoteMerklePath(note.commitment, path, anchorRoot)
+      ) {
+        throw new Error(
+          `RPC /note-path/${note.leaf_index} failed KoalaBear Poseidon2 Merkle path verification.`
+        );
+      }
+    }
+    return {
+      anchorRoot,
+      spends: chosenNotes.map((note, idx) => ({
+        note,
+        merklePath: results[idx].path,
+      })),
+    };
   }
   throw new Error("Note commitment root advanced while fetching Merkle paths; please retry.");
 }
 
-let cachedLiveFrc20Contract: { rpcUrl: string; addr: string } | null = null;
-export async function resolveLiveFortFrc20Contract(
+/**
+ * Returns the pinned per-network FRC-20 contract address.
+ * Never overrides contract addresses from untrusted RPC `/faucet/info` responses (`[HP-05]`).
+ */
+export function resolvePinnedFortFrc20Contract(
   network: NetworkConfig,
   fallbackAddr: string
-): Promise<string> {
-  if (cachedLiveFrc20Contract && cachedLiveFrc20Contract.rpcUrl === network.rpcUrl) {
-    return cachedLiveFrc20Contract.addr;
+): string {
+  if (network.key === "fortitude-testnet" && fallbackAddr.toLowerCase() === DEFAULT_FORT_TFRC20_ADDR.toLowerCase()) {
+    return DEFAULT_FORT_TFRC20_ADDR;
   }
-  try {
-    const info = await getFortitudeFaucetInfo(network);
-    if (info?.frc20_contract) {
-      cachedLiveFrc20Contract = { rpcUrl: network.rpcUrl, addr: info.frc20_contract };
-      return info.frc20_contract;
-    }
-  } catch {}
   return fallbackAddr;
 }
 
@@ -358,18 +470,14 @@ export async function getFortitudeFrc20Balance(
   contractAddress: string,
   account: FortitudeAccount
 ): Promise<bigint> {
-  // Only dynamically resolve the built-in default tFRC20 token; never override custom user-imported FRC-20 contracts.
-  const liveContract =
-    contractAddress.toLowerCase() === DEFAULT_FORT_TFRC20_ADDR.toLowerCase()
-      ? await resolveLiveFortFrc20Contract(network, contractAddress)
-      : contractAddress;
-  const callerTag = await getFortShieldedContractTag(account, liveContract);
+  const pinnedContract = resolvePinnedFortFrc20Contract(network, contractAddress);
+  const callerTag = await getFortShieldedContractTag(account, pinnedContract);
   const calldata = encodeFrc20BalanceOf(callerTag);
   try {
     const res = await fortitudeApi<{ output_hex: string }>(network, "/call", {
       method: "POST",
       body: {
-        to: liveContract,
+        to: pinnedContract,
         data_hex: bytesToHex(calldata),
       },
     });
@@ -402,7 +510,8 @@ export async function getFortitudeFrc20IconUrl(
     });
     if (res?.output_hex) {
       const decoded = decodeFip4String(hexToBytes(res.output_hex)).trim();
-      if (decoded.startsWith("https://") || decoded.startsWith("data:image/")) {
+      const isSafeDataRaster = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(decoded);
+      if (decoded.startsWith("https://") || isSafeDataRaster) {
         frc20IconCache.set(cacheKey, decoded);
         return decoded;
       }
@@ -432,8 +541,10 @@ export async function getFortitudeStatus(
 
 export async function getFortitudeFinalityLatest(
   network: NetworkConfig
-): Promise<{ chain_id: number; genesis_hash: number[] | string; height?: number }> {
-  return fortitudeApi(network, "/finality/latest");
+): Promise<FinalityCertificateJson> {
+  const cert = await fortitudeApi<FinalityCertificateJson>(network, "/finality/latest");
+  assertVerifiedFinalityCert(network, cert, "/finality/latest");
+  return cert;
 }
 
 export async function getFortitudeFaucetInfo(

@@ -86,27 +86,31 @@ export function upgrade12WordTo24Word(
     throw new Error("Please enter a valid 12-word BIP-39 seed phrase.");
   }
   const legacyEnt = mnemonicToEntropy(norm, wordlist); // 16 bytes (128 bits)
-  let newEnt: Uint8Array;
+  let newEnt: Uint8Array = new Uint8Array(32);
+  let extra: Uint8Array | null = null;
+  try {
+    if (mode === "entropy-extend") {
+      // Prefix 16B legacy entropy + 16B fresh CSPRNG entropy => 32B (256-bit) valid BIP-39 24-word mnemonic
+      extra = new Uint8Array(16);
+      crypto.getRandomValues(extra);
+      newEnt.set(legacyEnt, 0);
+      newEnt.set(extra, 16);
+    } else {
+      // Recommended: 256 bits of completely fresh independent CSPRNG entropy
+      crypto.getRandomValues(newEnt);
+    }
 
-  if (mode === "entropy-extend") {
-    // Prefix 16B legacy entropy + 16B fresh CSPRNG entropy => 32B (256-bit) valid BIP-39 24-word mnemonic
-    const extra = new Uint8Array(16);
-    crypto.getRandomValues(extra);
-    newEnt = new Uint8Array(32);
-    newEnt.set(legacyEnt, 0);
-    newEnt.set(extra, 16);
-  } else {
-    // Recommended: 256 bits of completely fresh independent CSPRNG entropy
-    newEnt = new Uint8Array(32);
-    crypto.getRandomValues(newEnt);
+    const mnemonic24 = entropyToMnemonic(newEnt, wordlist);
+    return {
+      mnemonic24,
+      entropyHex: bytesToHex(newEnt),
+      legacyEntropyHex: bytesToHex(legacyEnt),
+    };
+  } finally {
+    legacyEnt.fill(0);
+    newEnt.fill(0);
+    if (extra) extra.fill(0);
   }
-
-  const mnemonic24 = entropyToMnemonic(newEnt, wordlist);
-  return {
-    mnemonic24,
-    entropyHex: bytesToHex(newEnt),
-    legacyEntropyHex: bytesToHex(legacyEnt),
-  };
 }
 
 /**
@@ -115,13 +119,20 @@ export function upgrade12WordTo24Word(
  */
 export function computeSeedFingerprint(mnemonic: string, passphrase = ""): string {
   const seed = mnemonicToSeedSync(normalizeMnemonic(mnemonic), passphrase);
-  const root = HDKey.fromMasterSeed(seed);
-  const pub = root.publicKey ?? new Uint8Array(33);
-  const prefix = new TextEncoder().encode("honeypot:vault:fp:v1:");
-  const combined = new Uint8Array(prefix.length + pub.length);
-  combined.set(prefix, 0);
-  combined.set(pub, prefix.length);
-  return bytesToHex(sha256(combined));
+  let root: HDKey | null = null;
+  try {
+    root = HDKey.fromMasterSeed(seed);
+    const pub = root.publicKey ?? new Uint8Array(33);
+    const prefix = new TextEncoder().encode("honeypot:vault:fp:v1:");
+    const combined = new Uint8Array(prefix.length + pub.length);
+    combined.set(prefix, 0);
+    combined.set(pub, prefix.length);
+    return bytesToHex(sha256(combined));
+  } finally {
+    seed.fill(0);
+    root?.privateKey?.fill(0);
+    root?.chainCode?.fill(0);
+  }
 }
 
 /**
@@ -143,45 +154,58 @@ export function deriveAccountAt(
 ): DerivedWalletAccount {
   const norm = normalizeMnemonic(mnemonic);
   const seed = mnemonicToSeedSync(norm, options.passphrase ?? "");
-  const root = HDKey.fromMasterSeed(seed);
+  let root: HDKey | null = null;
+  let evmChild: HDKey | null = null;
+  let fortChild: HDKey | null = null;
+  try {
+    root = HDKey.fromMasterSeed(seed);
 
-  const evmPath = options.customEvmPath ?? `${EVM_BIP44_PREFIX}/${index}`;
-  const evmChild = root.derive(evmPath);
-  if (!evmChild.privateKey) {
-    throw new Error(`Failed to derive EVM private key at ${evmPath}`);
+    const evmPath = options.customEvmPath ?? `${EVM_BIP44_PREFIX}/${index}`;
+    evmChild = root.derive(evmPath);
+    if (!evmChild.privateKey) {
+      throw new Error(`Failed to derive EVM private key at ${evmPath}`);
+    }
+    const evmPrivateKeyHex = `0x${bytesToHex(evmChild.privateKey)}` as `0x${string}`;
+    const viemAcct = privateKeyToAccount(evmPrivateKeyHex);
+
+    const fortPath = `${FORTITUDE_BIP44_PREFIX}/${index}'/0'/0'`;
+    fortChild = root.derive(fortPath);
+    if (!fortChild.privateKey) {
+      throw new Error(`Failed to derive Fortitude seed at ${fortPath}`);
+    }
+    // Feed the hardened BIP-44 32-byte key into Fortitude's canonical SHAKE256 ML-DSA-65 / ML-KEM-768 KDF
+    const fortitude = deriveFortitudeFromMaster32(fortChild.privateKey, index);
+
+    const source = options.source ?? "primary24";
+    const defaultLabel =
+      source === "legacy12"
+        ? `Legacy 12w #${index + 1}`
+        : source === "imported-seed"
+          ? `Imported Seed #${index + 1}`
+          : `Account ${index + 1}`;
+
+    return {
+      id: options.id ?? `${source}:${index}`,
+      index,
+      label: options.label ?? defaultLabel,
+      source,
+      walletId: options.walletId,
+      wordCount: options.wordCount,
+      evmPath,
+      evmAddress: viemAcct.address,
+      evmPrivateKeyHex,
+      fortPath,
+      fortitude,
+    };
+  } finally {
+    seed.fill(0);
+    root?.privateKey?.fill(0);
+    root?.chainCode?.fill(0);
+    evmChild?.privateKey?.fill(0);
+    evmChild?.chainCode?.fill(0);
+    fortChild?.privateKey?.fill(0);
+    fortChild?.chainCode?.fill(0);
   }
-  const evmPrivateKeyHex = `0x${bytesToHex(evmChild.privateKey)}` as `0x${string}`;
-  const viemAcct = privateKeyToAccount(evmPrivateKeyHex);
-
-  const fortPath = `${FORTITUDE_BIP44_PREFIX}/${index}'/0'/0'`;
-  const fortChild = root.derive(fortPath);
-  if (!fortChild.privateKey) {
-    throw new Error(`Failed to derive Fortitude seed at ${fortPath}`);
-  }
-  // Feed the hardened BIP-44 32-byte key into Fortitude's canonical SHAKE256 ML-DSA-65 / ML-KEM-768 KDF
-  const fortitude = deriveFortitudeFromMaster32(fortChild.privateKey, index);
-
-  const source = options.source ?? "primary24";
-  const defaultLabel =
-    source === "legacy12"
-      ? `Legacy 12w #${index + 1}`
-      : source === "imported-seed"
-        ? `Imported Seed #${index + 1}`
-        : `Account ${index + 1}`;
-
-  return {
-    id: options.id ?? `${source}:${index}`,
-    index,
-    label: options.label ?? defaultLabel,
-    source,
-    walletId: options.walletId,
-    wordCount: options.wordCount,
-    evmPath,
-    evmAddress: viemAcct.address,
-    evmPrivateKeyHex,
-    fortPath,
-    fortitude,
-  };
 }
 
 export function normalizeEvmPrivateKey(rawInput: string): `0x${string}` {
@@ -245,8 +269,9 @@ export function bytesToHex(bytes: Uint8Array): string {
 }
 
 export function hexToBytes(hex: string): Uint8Array {
-  const clean = hex.startsWith("0x") ? hex.slice(2) : hex;
+  const clean = hex.startsWith("0x") || hex.startsWith("0X") ? hex.slice(2) : hex;
   if (clean.length % 2 !== 0) throw new Error("Invalid hex length");
+  if (!/^[0-9a-fA-F]*$/.test(clean)) throw new Error("Invalid hex characters");
   const out = new Uint8Array(clean.length / 2);
   for (let i = 0; i < out.length; i++) {
     out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
