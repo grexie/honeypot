@@ -80,6 +80,8 @@ import {
   shouldRedirectFaucetToGistUi,
   validateFortSignTransactionRequest,
 } from "./services/wcGuard";
+import { clearVolatileFrc34Cache, detectFortTokenMetadata } from "./services/frc34";
+import { clearVolatileNoteSyncCache } from "./services/noteSyncCache";
 import { DEFAULT_FORT_TFRC20_ADDR, getTokensForChain, type TokenConfig } from "./services/tokens";
 import { deleteEncryptedVaultFromCloud, pushEncryptedVaultToCloud } from "./services/vaultApi";
 import {
@@ -314,6 +316,8 @@ export const App: React.FC = () => {
     (reason?: string) => {
       session?.prfSecret?.fill(0);
       zeroizeDerivedAccounts(derivedAccounts);
+      clearVolatileNoteSyncCache();
+      clearVolatileFrc34Cache();
       clearWcSessions();
       setWcSessions([]);
       setWcProposal(null);
@@ -1248,6 +1252,24 @@ export const App: React.FC = () => {
                       flash("Token decimals must be an integer between 0 and 36.");
                       return;
                     }
+                    let detectedKind: "erc20" | "frc20" | "frc34" =
+                      activeNetwork.kind === "fortitude" ? "frc20" : "erc20";
+                    let finalName = sym;
+                    let finalDec = parsedDec;
+                    let finalIconUrl: string | undefined;
+                    if (activeNetwork.kind === "fortitude") {
+                      try {
+                        const meta = await detectFortTokenMetadata(activeNetwork, addr);
+                        detectedKind = meta.kind;
+                        if (meta.name) finalName = meta.name;
+                        if (typeof meta.decimals === "number" && decTrimmed === "") {
+                          finalDec = meta.decimals;
+                        }
+                        if (meta.iconUrl) finalIconUrl = meta.iconUrl;
+                      } catch {
+                        // Keep manual FRC-20 defaults if contract metadata probe fails
+                      }
+                    }
                     await persistPayload({
                       ...session.payload,
                       customTokens: [
@@ -1256,9 +1278,10 @@ export const App: React.FC = () => {
                           chainKey: activeNetwork.key,
                           address: addr,
                           symbol: sym,
-                          name: sym,
-                          decimals: parsedDec,
-                          kind: activeNetwork.kind === "fortitude" ? "frc20" : "erc20",
+                          name: finalName,
+                          decimals: finalDec,
+                          kind: detectedKind,
+                          ...(finalIconUrl ? { iconUrl: finalIconUrl } : {}),
                         },
                       ],
                     });
@@ -1266,12 +1289,16 @@ export const App: React.FC = () => {
                     setCustomTokSym("");
                     setCustomTokDec("18");
                     setShowAddToken(false);
-                    flash("Custom token added to your encrypted vault.");
+                    flash(
+                      detectedKind === "frc34"
+                        ? `Private FRC-34 token (${sym}) added to your encrypted vault.`
+                        : "Custom token added to your encrypted vault."
+                    );
                   }}
                 >
                   <div className="hp-field">
                     <label className="hp-label">
-                      Token Contract ({activeNetwork.kind === "fortitude" ? "FRC-20 fort1..." : "ERC-20 0x..."})
+                      Token Contract ({activeNetwork.kind === "fortitude" ? "FRC-34 / FRC-20 fort1..." : "ERC-20 0x..."})
                     </label>
                     <input
                       className="hp-input hp-mono"

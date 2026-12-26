@@ -9,6 +9,7 @@ import {
   computeLocalNoteMerklePath,
   FORTITUDE_TESTNET_ROSTER,
   parseJsonSafeBigInt,
+  strictBftQuorum,
   verifyFinalityCertificate,
   verifyNoteMerklePath,
   type FinalityCertificateJson,
@@ -33,6 +34,14 @@ import {
   type ShieldedTxEnvelope,
 } from "../crypto/fortitude";
 import type { NetworkConfig } from "./networks";
+import { syncFrc34AccountState } from "./frc34";
+import {
+  getVolatileAccountNoteState,
+  loadCachedCommitments,
+  MAX_EPOCH_LEAVES,
+  NOTE_SYNC_PAGE_LIMIT,
+  saveCachedCommitments,
+} from "./noteSyncCache";
 import { DEFAULT_FORT_TFRC20_ADDR, type TokenConfig } from "./tokens";
 
 let rpcIdCounter = 1;
@@ -273,11 +282,18 @@ export async function isFortitudeNullifierSpent(
   return Boolean(res?.spent);
 }
 
-const MAX_FORT_NOTE_SCAN_PAGES = 200; // Hard cap on paginated `/notes` scan ([HP-12]).
-
 interface CompactShieldedNoteRecord {
   leaf_index: number;
   commitment: string | number[];
+}
+
+interface NotesEnvelopeResponse<T> {
+  epoch: number;
+  from: number;
+  limit: number;
+  next_cursor: number;
+  has_more: boolean;
+  notes: T[];
 }
 
 function parseNoteCommitmentBytes(raw: string | number[] | Uint8Array): Uint8Array {
@@ -296,7 +312,7 @@ function parseNoteCommitmentBytes(raw: string | number[] | Uint8Array): Uint8Arr
 export async function listFortitudeCompactNotes(
   network: NetworkConfig,
   from = 0,
-  limit = 200
+  limit = NOTE_SYNC_PAGE_LIMIT
 ): Promise<CompactShieldedNoteRecord[]> {
   return fortitudeApi<CompactShieldedNoteRecord[]>(
     network,
@@ -304,66 +320,193 @@ export async function listFortitudeCompactNotes(
   );
 }
 
+/**
+ * Fetches a cursor-paginated page of `/notes` (works seamlessly against both `v0.6.0` array
+ * responses and `v0.7.0` `envelope=1` cursor responses).
+ */
+async function listFortitudeNotesCursorPage<T extends { leaf_index: number }>(
+  network: NetworkConfig,
+  cursor: number,
+  limit: number,
+  compact: boolean
+): Promise<{ notes: T[]; nextCursor: number; hasMore: boolean; epoch?: number }> {
+  const qs = `/notes?cursor=${cursor}&from=${cursor}&limit=${limit}${compact ? "&compact=1" : ""}&envelope=1`;
+  const resp = await fortitudeApi<T[] | NotesEnvelopeResponse<T>>(network, qs);
+  if (Array.isArray(resp)) {
+    const nextCursor = resp.length > 0 ? resp[resp.length - 1].leaf_index + 1 : cursor;
+    return {
+      notes: resp,
+      nextCursor,
+      hasMore: resp.length >= limit && nextCursor > cursor,
+    };
+  }
+  const notes = Array.isArray(resp?.notes) ? resp.notes : [];
+  const nextCursor =
+    typeof resp?.next_cursor === "number" && resp.next_cursor > cursor
+      ? resp.next_cursor
+      : notes.length > 0
+        ? notes[notes.length - 1].leaf_index + 1
+        : cursor;
+  return {
+    notes,
+    nextCursor,
+    hasMore: Boolean(resp?.has_more) && nextCursor > cursor,
+    epoch: typeof resp?.epoch === "number" ? resp.epoch : undefined,
+  };
+}
+
+/**
+ * Incrementally syncs all public note commitments past 40,000+ notes using persistent IndexedDB
+ * cursor checkpointing (`noteSyncCache.ts`) in 1,000-note pages up to full depth-20 epoch capacity.
+ */
 async function syncAllFortNoteCommitments(
   network: NetworkConfig,
-  existing: Uint8Array[] = []
+  existing?: Uint8Array[],
+  knownEpoch?: number
 ): Promise<Uint8Array[]> {
-  const commitments = existing.slice();
-  let from = commitments.length;
-  for (let page = 0; page < MAX_FORT_NOTE_SCAN_PAGES; page++) {
-    const batch = await listFortitudeCompactNotes(network, from, 200);
-    if (!Array.isArray(batch) || batch.length === 0) break;
-    for (const rec of batch) {
+  let epoch = knownEpoch ?? 0;
+  if (knownEpoch === undefined) {
+    try {
+      const st = await getFortitudeStatus(network);
+      if (typeof st?.note_tree_epoch === "number") epoch = st.note_tree_epoch;
+    } catch {
+      // Fallback to epoch 0 when status unavailable
+    }
+  }
+  const commitments =
+    existing && existing.length > 0
+      ? existing.slice()
+      : await loadCachedCommitments(network.chainId, network.genesisHash, epoch);
+
+  let cursor = commitments.length;
+  let appended = false;
+  while (cursor < MAX_EPOCH_LEAVES) {
+    const page = await listFortitudeNotesCursorPage<CompactShieldedNoteRecord>(
+      network,
+      cursor,
+      NOTE_SYNC_PAGE_LIMIT,
+      true
+    );
+    if (page.epoch !== undefined && page.epoch !== epoch) {
+      // Active note-tree epoch rolled over: reset active-epoch cursor cleanly.
+      epoch = page.epoch;
+      commitments.length = 0;
+      cursor = 0;
+      appended = true;
+      continue;
+    }
+    if (page.notes.length === 0) break;
+    for (const rec of page.notes) {
       if (rec.leaf_index !== commitments.length) {
         throw new Error(
           `Non-contiguous Fortitude note leaf_index ${rec.leaf_index} (expected ${commitments.length}).`
         );
       }
       commitments.push(parseNoteCommitmentBytes(rec.commitment));
+      appended = true;
     }
-    const nextFrom = commitments.length;
-    if (nextFrom <= from) break;
-    from = nextFrom;
-    if (batch.length < 200) break;
+    if (!page.hasMore || page.nextCursor <= cursor) break;
+    cursor = page.nextCursor;
+  }
+  if (appended) {
+    await saveCachedCommitments(network.chainId, network.genesisHash, epoch, commitments);
   }
   return commitments;
 }
 
+/**
+ * Incrementally scans shielded notes for `account` using a volatile RAM session cursor +
+ * persistent IndexedDB public commitment cache (supports >40,000 notes with zero 40k cap
+ * and zero private data persisted to disk).
+ */
 export async function getFortitudeUnspentNotes(
   network: NetworkConfig,
   account: FortitudeAccount
 ): Promise<{ notes: OwnedShieldedNote[]; totalBalance: bigint; commitments: Uint8Array[] }> {
   await ensureFortZkReady();
-  const all: ShieldedNoteRecord[] = [];
-  const commitments: Uint8Array[] = [];
-  let from = 0;
-  for (let page = 0; page < MAX_FORT_NOTE_SCAN_PAGES; page++) {
-    const batch = await listFortitudeNotes(network, from, 200);
-    if (!Array.isArray(batch) || batch.length === 0) break;
-    all.push(...batch);
-    for (const rec of batch) {
-      if (rec.leaf_index === commitments.length) {
-        commitments.push(parseNoteCommitmentBytes(rec.commitment as any));
+  let epoch = 0;
+  try {
+    const st = await getFortitudeStatus(network);
+    if (typeof st?.note_tree_epoch === "number") epoch = st.note_tree_epoch;
+  } catch {
+    // Fallback to epoch 0
+  }
+
+  const acctState = getVolatileAccountNoteState(
+    network.chainId,
+    network.genesisHash,
+    account.address,
+    epoch
+  );
+  const commitments = await loadCachedCommitments(network.chainId, network.genesisHash, epoch);
+
+  let cursor = acctState.lastScannedCursor;
+  let commitsChanged = false;
+  while (cursor < MAX_EPOCH_LEAVES) {
+    const page = await listFortitudeNotesCursorPage<ShieldedNoteRecord>(
+      network,
+      cursor,
+      NOTE_SYNC_PAGE_LIMIT,
+      false
+    );
+    if (page.epoch !== undefined && page.epoch !== epoch) {
+      epoch = page.epoch;
+      commitments.length = 0;
+      acctState.epoch = epoch;
+      acctState.lastScannedCursor = 0;
+      acctState.ownedNotes.clear();
+      cursor = 0;
+      commitsChanged = true;
+      continue;
+    }
+    if (page.notes.length === 0) break;
+
+    for (const rec of page.notes) {
+      const parsedCm = parseNoteCommitmentBytes(rec.commitment as any);
+      if (rec.leaf_index < commitments.length) {
+        if (!bytesEqual32(parsedCm, commitments[rec.leaf_index])) {
+          // Self-heal commitment cache on chain reset / divergence
+          commitments.length = rec.leaf_index;
+          commitments.push(parsedCm);
+          commitsChanged = true;
+        }
+      } else if (rec.leaf_index === commitments.length) {
+        commitments.push(parsedCm);
+        commitsChanged = true;
       }
     }
-    const nextFrom = batch[batch.length - 1].leaf_index + 1;
-    if (nextFrom <= from) break;
-    from = nextFrom;
-    if (batch.length < 200) break;
+    const newlyOwned = scanFortOwnedNotes(account, page.notes);
+    for (const owned of newlyOwned) {
+      acctState.ownedNotes.set(owned.leaf_index, owned);
+    }
+    acctState.lastScannedCursor = page.nextCursor;
+    if (!page.hasMore || page.nextCursor <= cursor) break;
+    cursor = page.nextCursor;
   }
-  const owned = scanFortOwnedNotes(account, all);
+
+  if (commitsChanged) {
+    await saveCachedCommitments(network.chainId, network.genesisHash, epoch, commitments);
+  }
+  // Ensure commitment array is complete if account scanned ahead of or behind public cache
+  const fullCommitments =
+    commitments.length < acctState.lastScannedCursor
+      ? await syncAllFortNoteCommitments(network, commitments, epoch)
+      : commitments;
+
   const unspent: OwnedShieldedNote[] = [];
   let totalBalance = 0n;
-  for (const n of owned) {
-    if (n.value <= 0n) continue;
+  for (const n of acctState.ownedNotes.values()) {
+    if (n.value <= 0n || acctState.spentNullifiers.has(n.nullifier_hex)) continue;
     const spent = await isFortitudeNullifierSpent(network, n.nullifier_hex);
-    if (!spent) {
+    if (spent) {
+      acctState.spentNullifiers.add(n.nullifier_hex);
+    } else {
       unspent.push(n);
       totalBalance += n.value;
     }
   }
   unspent.sort((a, b) => (b.value > a.value ? 1 : b.value < a.value ? -1 : 0));
-  return { notes: unspent, totalBalance, commitments };
+  return { notes: unspent, totalBalance, commitments: fullCommitments };
 }
 
 export function selectFortNotesForSpend(
@@ -388,16 +531,17 @@ function bytesEqual32(a: Uint8Array, b: Uint8Array | number[]): boolean {
 function assertVerifiedFinalityCert(network: NetworkConfig, cert: FinalityCertificateJson, label: string): void {
   if (network.chainId === 4314) {
     const expectedGenesis = network.genesisHash ? hexToBytes(network.genesisHash) : undefined;
+    const minQuorum = strictBftQuorum(FORTITUDE_TESTNET_ROSTER.length);
     const valid = verifyFinalityCertificate(
       cert,
       network.chainId,
       Array.from(FORTITUDE_TESTNET_ROSTER),
-      2,
+      minQuorum,
       expectedGenesis
     );
     if (!valid) {
       throw new Error(
-        `Fortitude ${label} failed quorum ML-DSA-65 verification against pinned testnet validator roster.`
+        `Fortitude ${label} failed strict ${minQuorum}-of-${FORTITUDE_TESTNET_ROSTER.length} ML-DSA-65 verification against pinned testnet validator roster.`
       );
     }
   }
@@ -605,7 +749,13 @@ export async function submitFortitudeTx(
 
 export async function getFortitudeStatus(
   network: NetworkConfig
-): Promise<{ chain_id: number; genesis_hash?: string; height?: number; version?: string }> {
+): Promise<{
+  chain_id: number;
+  genesis_hash?: string;
+  height?: number;
+  version?: string;
+  note_tree_epoch?: number;
+}> {
   return fortitudeApi(network, "/status");
 }
 
@@ -663,6 +813,9 @@ export async function fetchAllTokenBalances(
           }
           if (tok.kind === "native") {
             const { totalBalance } = await getFortitudeUnspentNotes(network, fortAccount);
+            out[tok.address] = totalBalance;
+          } else if (tok.kind === "frc34") {
+            const { totalBalance } = await syncFrc34AccountState(network, tok.address, fortAccount);
             out[tok.address] = totalBalance;
           } else {
             out[tok.address] = await getFortitudeFrc20Balance(network, tok.address, fortAccount);

@@ -90,7 +90,7 @@ export interface VaultPayload {
     symbol: string;
     name: string;
     decimals: number;
-    kind: "erc20" | "frc20";
+    kind: "erc20" | "frc20" | "frc34";
     iconUrl?: string;
   }[];
   customNetworks: {

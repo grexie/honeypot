@@ -7,11 +7,11 @@ import { getAddress } from "viem";
 
 export interface TokenConfig {
   chainKey: string;
-  address: string; // "native" for native coin, 0x... for ERC-20, fort1... for FRC-20
+  address: string; // "native" for native coin, 0x... for ERC-20, fort1... for FRC-20 / FRC-34
   symbol: string;
   name: string;
   decimals: number;
-  kind: "native" | "erc20" | "frc20";
+  kind: "native" | "erc20" | "frc20" | "frc34";
   llamaPriceKey?: string;
   color: string;
   iconUrl?: string;
@@ -199,7 +199,7 @@ export function getTokensForChain(
     symbol: string;
     name: string;
     decimals: number;
-    kind: "erc20" | "frc20";
+    kind: "erc20" | "frc20" | "frc34";
     iconUrl?: string;
   }[] = []
 ): TokenConfig[] {

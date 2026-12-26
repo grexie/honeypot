@@ -145,7 +145,7 @@ export const DEFAULT_NETWORKS: NetworkConfig[] = [
   // --- Testnets ---
   {
     key: "fortitude-testnet",
-    name: "Fortitude Testnet (v0.5.3 KoalaBear)",
+    name: "Fortitude Testnet (v0.6.0 BFT)",
     shortName: "Fortitude",
     chainId: 4314,
     caip2: "fortitude:4314",

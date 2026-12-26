@@ -17,6 +17,7 @@ import {
   isValidFortShieldedAddress,
   isValidFortTagHex,
 } from "../crypto/fortitude";
+import { buildFrc34ShieldedTransferEnvelope } from "../services/frc34";
 import type { NetworkConfig } from "../services/networks";
 import {
   broadcastEvmRawTx,
@@ -108,13 +109,18 @@ export const SendModal: React.FC<SendModalProps> = ({
     setError(null);
 
     const to = recipient.trim();
-    const isFortNative = network.kind === "fortitude" && token.kind === "native";
+    const isFortShieldedRecipient =
+      network.kind === "fortitude" && (token.kind === "native" || token.kind === "frc34");
     if (network.kind === "fortitude") {
-      if (isFortNative && !isValidFortShieldedAddress(to)) {
-        setError("Fortitude Protocol V9 is shielded-only: enter a valid forts2:... or forts1:... shielded payment address.");
+      if (isFortShieldedRecipient && !isValidFortShieldedAddress(to)) {
+        setError(
+          token.kind === "frc34"
+            ? "Private FRC-34 transfers require a valid forts2:... or forts1:... shielded payment address."
+            : "Fortitude is shielded-only: enter a valid forts2:... or forts1:... shielded payment address."
+        );
         return;
       }
-      if (!isFortNative && !isValidFortTagHex(to)) {
+      if (!isFortShieldedRecipient && !isValidFortTagHex(to)) {
         setError("Enter a valid 64-char hex anonymous FRC-20 holder tag (tag32).");
         return;
       }
@@ -179,6 +185,29 @@ export const SendModal: React.FC<SendModalProps> = ({
             recipientStr: to,
             amount: amountRaw,
             anchorRoot,
+            chainId: liveChainId,
+            genesisHash: identity.genesisHash,
+          });
+          const res = await submitFortitudeTx(network, env);
+          onSuccess({ txHash: res.tx_hash, to, amount, symbol: token.symbol });
+          onClose();
+          return;
+        } else if (token.kind === "frc34") {
+          const chosen = selectFortNotesForSpend(notes, FORT_SHIELDED_CALL_FEE);
+          const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+            network,
+            chosen,
+            finality,
+            commitments
+          );
+          const env = await buildFrc34ShieldedTransferEnvelope({
+            network,
+            account: account.fortitude,
+            contractAddress: token.address,
+            recipientShieldedAddress: to,
+            amount: amountRaw,
+            l1Spends: spends,
+            l1AnchorRoot: anchorRoot,
             chainId: liveChainId,
             genesisHash: identity.genesisHash,
           });
@@ -285,7 +314,7 @@ export const SendModal: React.FC<SendModalProps> = ({
             <label className="hp-label">
               Recipient (
               {network.kind === "fortitude"
-                ? token.kind === "native"
+                ? token.kind === "native" || token.kind === "frc34"
                   ? "forts2:... or forts1:... shielded address"
                   : "64-char hex anonymous holder tag32"
                 : "0x... address"}
@@ -295,7 +324,7 @@ export const SendModal: React.FC<SendModalProps> = ({
               className="hp-input hp-mono"
               placeholder={
                 network.kind === "fortitude"
-                  ? token.kind === "native"
+                  ? token.kind === "native" || token.kind === "frc34"
                     ? "forts2:..."
                     : "64-char hex tag32..."
                   : "0x..."
@@ -340,7 +369,9 @@ export const SendModal: React.FC<SendModalProps> = ({
               <span className="hp-muted">Proof / Signing</span>
               <span className="hp-mono">
                 {network.kind === "fortitude"
-                  ? "Plonky3 KoalaBear + Poseidon2 ZK-STARK (v0.5.3)"
+                  ? token.kind === "frc34"
+                    ? "FIP-114 L2 FRC-34 + KoalaBear ZK-STARK"
+                    : "Plonky3 KoalaBear + Poseidon2 ZK-STARK"
                   : "secp256k1 EIP-1559"}
               </span>
             </div>
