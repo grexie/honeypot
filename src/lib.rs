@@ -132,7 +132,7 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 200,
                 "application/json; charset=utf-8",
                 "no-store",
-                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"1.2.4","fortitude_protocol":"v0.7.1-koalabear-v12","closed_source":true,"runtime":"solid-hosted-wasip2"}"#,
+                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"1.2.5","fortitude_protocol":"v0.7.2-koalabear-v12","closed_source":true,"runtime":"solid-hosted-wasip2"}"#,
                 false,
             );
             return;
