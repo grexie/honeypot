@@ -875,7 +875,7 @@ export const App: React.FC = () => {
       } catch (err: any) {
         flash(
           err?.message ||
-            "Fortitude shielded address (forts2:) is not ready yet — wait for fort_zk.wasm to initialize."
+            "Fortitude shielded address (forts2:) is not ready yet. Wait for fort_zk.wasm to initialize."
         );
         return;
       }
@@ -1080,7 +1080,7 @@ export const App: React.FC = () => {
 
           <div className="hp-balance-native">
             {activeNetwork.isTestnet
-              ? `${activeNetwork.name} • Chain ID ${activeNetwork.chainId}`
+              ? `${activeNetwork.name}, Chain ID ${activeNetwork.chainId}`
               : `${formatTokenBalance(nativeBal, nativeToken.decimals, 5)} ${nativeToken.symbol} on ${activeNetwork.shortName}`}
           </div>
 
@@ -1349,7 +1349,7 @@ export const App: React.FC = () => {
                           <div style={{ fontWeight: 650, fontSize: "0.93rem" }}>{tok.name}</div>
                           <div className="hp-muted" style={{ fontSize: "0.76rem" }}>
                             {tok.symbol}
-                            {spot > 0 ? ` • $${spot.toLocaleString(undefined, { maximumFractionDigits: 2 })}` : ""}
+                            {spot > 0 ? ` ($${spot.toLocaleString(undefined, { maximumFractionDigits: 2 })})` : ""}
                           </div>
                         </div>
                       </div>
@@ -1595,8 +1595,8 @@ export const App: React.FC = () => {
                         <div style={{ textAlign: "left" }}>
                           <div style={{ fontWeight: 650, fontSize: "0.9rem" }}>{net.name}</div>
                           <div className="hp-muted" style={{ fontSize: "0.73rem" }}>
-                            {net.symbol} • Chain ID {net.chainId}
-                            {net.kind === "fortitude" ? " • Post-Quantum ML-DSA-65" : ""}
+                            {net.symbol}, Chain ID {net.chainId}
+                            {net.kind === "fortitude" ? ", Post-Quantum ML-DSA-65" : ""}
                           </div>
                         </div>
                       </div>

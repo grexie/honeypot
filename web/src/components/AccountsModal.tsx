@@ -457,7 +457,7 @@ export const AccountsModal: React.FC<AccountsModalProps> = ({
                       </span>
                     ) : (
                       <span className="hp-badge red">
-                        {seedCheck.wordCount} words — checksum not valid yet
+                        {seedCheck.wordCount} words (checksum not valid yet)
                       </span>
                     )}
                   </div>

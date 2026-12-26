@@ -370,7 +370,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
         cloudSynced: sync.synced,
       });
     } catch (err: any) {
-      setError(err?.message || "Decryption failed — check your passphrase.");
+      setError(err?.message || "Decryption failed. Check your passphrase.");
     } finally {
       setBusy(false);
     }
@@ -397,7 +397,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
 
         {pendingWcUri && (
           <div className="hp-alert">
-            <strong>WalletConnect Request Waiting</strong> — Unlock or initialize your Honeypot
+            <strong>WalletConnect Request Waiting:</strong> Unlock or initialize your Honeypot
             to review and confirm the dApp connection in this tab.
           </div>
         )}
@@ -501,7 +501,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
                     </span>
                   ) : (
                     <span className="hp-badge red">
-                      {detected.wordCount} words — checksum not yet valid
+                      {detected.wordCount} words (checksum not yet valid)
                     </span>
                   )}
                 </div>

@@ -644,7 +644,7 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                       <span className="hp-badge green">Valid 12-word BIP-39 phrase</span>
                     ) : (
                       <span className="hp-badge red">
-                        {check12.wordCount} words — enter a valid 12-word BIP-39 phrase
+                        {check12.wordCount} words (enter a valid 12-word BIP-39 phrase)
                       </span>
                     )}
                   </div>
@@ -754,9 +754,9 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                           <span className="hp-badge">12w Archived</span>
                         </div>
                         <div className="hp-mono hp-muted" style={{ fontSize: "0.73rem", marginBottom: 8 }}>
-                          EVM: {display?.evmAddress ? `${display.evmAddress.slice(0, 12)}…${display.evmAddress.slice(-6)}` : "—"}
+                          EVM: {display?.evmAddress ? `${display.evmAddress.slice(0, 12)}…${display.evmAddress.slice(-6)}` : "-"}
                           <br />
-                          FORT: {display?.fortAddress ? `${display.fortAddress.slice(0, 14)}…${display.fortAddress.slice(-6)}` : "—"}
+                          FORT: {display?.fortAddress ? `${display.fortAddress.slice(0, 14)}…${display.fortAddress.slice(-6)}` : "-"}
                         </div>
                         <button
                           className="hp-btn-secondary"

@@ -304,7 +304,7 @@ export const SendModal: React.FC<SendModalProps> = ({
             >
               {tokens.map((t) => (
                 <option key={t.address} value={t.address}>
-                  {t.symbol} — Balance: {formatTokenBalance(balances[t.address] ?? 0n, t.decimals)}
+                  {t.symbol} (Balance: {formatTokenBalance(balances[t.address] ?? 0n, t.decimals)})
                 </option>
               ))}
             </select>

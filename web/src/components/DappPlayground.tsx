@@ -37,11 +37,11 @@ export const DappPlayground: React.FC = () => {
         (wcUri, url) => {
           setUri(wcUri);
           setWalletUrl(url);
-          pushLog("Opened Honeypot Wallet in its own tab — approve the connection there!");
+          pushLog("Opened Honeypot Wallet in its own tab. Approve the connection there.");
         }
       );
       setSession(s);
-      pushLog(`E2E Session established! Safety Code: ${s.safetyCode} • Accounts: ${s.accounts.length}`);
+      pushLog(`E2E session established. Safety Code: ${s.safetyCode}, Accounts: ${s.accounts.length}`);
     } catch (e: any) {
       setError(e?.message || "Connection failed");
     } finally {

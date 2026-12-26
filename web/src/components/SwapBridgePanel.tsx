@@ -493,7 +493,7 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
             <div className="hp-row">
               <span>Estimated Gas / Protocol Fee</span>
               <span className="hp-mono">
-                ${quote.gasUsd} gas • ${quote.feeUsd} fee
+                ${quote.gasUsd} gas, ${quote.feeUsd} fee
               </span>
             </div>
             <div className="hp-row">
