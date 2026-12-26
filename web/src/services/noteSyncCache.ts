@@ -15,7 +15,7 @@
 
 import type { OwnedShieldedNote } from "../crypto/fortitude";
 
-export const NOTE_SYNC_PAGE_LIMIT = 1000;
+export const NOTE_SYNC_PAGE_LIMIT = 200;
 export const MAX_EPOCH_LEAVES = 1_048_576;
 
 const IDB_NAME = "honeypot-fort-note-sync-v1";

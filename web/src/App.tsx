@@ -41,8 +41,8 @@ import {
   buildFortShieldedContractCall,
   buildFortShieldedTransfer,
   ensureFortZkReady,
-  FORT_SHIELDED_CALL_FEE,
   FORT_SHIELDED_TRANSFER_FEE,
+  fortShieldedCallFee,
   getFortShieldedAddress,
   getFortShieldedAddressString,
   getFortShieldedContractTag,
@@ -642,7 +642,8 @@ export const App: React.FC = () => {
       const { notes, commitments } = await getFortitudeUnspentNotes(validatedNet, activeAccount.fortitude);
       if (validation.dataBytes.length > 0) {
         const attachedValue = validation.value;
-        const chosen = selectFortNotesForSpend(notes, FORT_SHIELDED_CALL_FEE + attachedValue);
+        const callFee = fortShieldedCallFee(validation.gasLimit);
+        const chosen = selectFortNotesForSpend(notes, callFee + attachedValue);
         const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
           validatedNet,
           chosen,
@@ -655,8 +656,8 @@ export const App: React.FC = () => {
           contractAddress: validation.to,
           payload: validation.dataBytes,
           attachedValue,
-          // Protocol V8/V9 shielded-only consensus strictly rejects disclosed_value > 0 ([P0-14]).
-          disclosedValue: null,
+          // FIP-115 (Protocol V11+) supports disclosed_value > 0 when attaching native FORT to custody contracts.
+          disclosedValue: attachedValue > 0n ? attachedValue : null,
           gasLimit: validation.gasLimit,
           anchorRoot,
           chainId: validation.chainId,
@@ -905,7 +906,7 @@ export const App: React.FC = () => {
       flash(
         recipientToCopy
           ? `Faucet now uses GitHub Gist verification. Copied your ${asset === "FORT" ? "forts2 address" : "tFRC20 owner tag"} and opened fortitude.grexie.com.`
-          : "Faucet now uses GitHub Gist verification. Opening fortitude.grexie.com/#faucet."
+          : "Faucet uses GitHub Gist verification. Opening fortitude.grexie.com/engineering/faucet/."
       );
     };
     try {

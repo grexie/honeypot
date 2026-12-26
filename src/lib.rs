@@ -106,12 +106,12 @@ const ASSETS_S3_HOST: &str = "grexie-honeypot-public-013969385921-eu-west-1.s3.e
 const FORTITUDE_DEFAULT_RPC: &str = "https://rpc.testnet.fortitude.grexie.com";
 const TABLE_VAULTS: &str = "honeypot_vaults";
 const TABLE_WC: &str = "honeypot_wc";
-const MAX_REQ_BODY: usize = 512 * 1024;
+const MAX_REQ_BODY: usize = 2 * 1024 * 1024;
 const MAX_VAULT_BODY: usize = 128 * 1024;
 const MAX_WC_BODY: usize = 32 * 1024;
 const MAX_WC_CIPHERTEXT: usize = 28 * 1024;
 const MAX_STATIC_RESP: usize = 3_000_000;
-const MAX_RPC_RESP: usize = 512 * 1024;
+const MAX_RPC_RESP: usize = 4 * 1024 * 1024;
 const MAX_ICON_RESP: usize = 262_144;
 
 struct HoneypotServer;
@@ -132,7 +132,7 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 200,
                 "application/json; charset=utf-8",
                 "no-store",
-                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"1.2.3","fortitude_protocol":"v0.5.4-koalabear-v9","closed_source":true,"runtime":"solid-hosted-wasip2"}"#,
+                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"1.2.4","fortitude_protocol":"v0.7.1-koalabear-v12","closed_source":true,"runtime":"solid-hosted-wasip2"}"#,
                 false,
             );
             return;

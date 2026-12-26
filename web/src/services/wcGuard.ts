@@ -3,7 +3,7 @@
  * Zero DOM/React imports so Node unit tests exercise the exact production logic.
  */
 
-export const FORTITUDE_WEBSITE_FAUCET_URL = "https://fortitude.grexie.com/#faucet";
+export const FORTITUDE_WEBSITE_FAUCET_URL = "https://fortitude.grexie.com/engineering/faucet/";
 
 export interface FortNetworkLike {
   key: string;
@@ -428,12 +428,12 @@ export function validateFortSignTransactionRequest(input: {
       typeof tx.gas_limit !== "number" ||
       !Number.isSafeInteger(tx.gas_limit) ||
       tx.gas_limit <= 0 ||
-      tx.gas_limit > 15_000_000
+      tx.gas_limit > 10_000_000
     ) {
       return {
         ok: false,
         code: -32602,
-        error: "Invalid gas_limit (expected integer between 1 and 15,000,000).",
+        error: "Invalid gas_limit (expected integer between 1 and 10,000,000).",
       };
     }
     gasLimit = tx.gas_limit;

@@ -22,6 +22,7 @@ import {
 } from "../crypto/bip";
 import { formatTokenBalance, signEvmTransaction } from "../crypto/evm";
 import {
+  FORT_SHIELDED_TRANSFER_FEE,
   buildFortShieldedTransfer,
   ensureFortZkReady,
   getFortShieldedAddressString,
@@ -401,12 +402,12 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
             );
           }
         }
-        const fee = 5_000_000n;
+        const fee = FORT_SHIELDED_TRANSFER_FEE;
         const spendable = notes.slice(0, 2);
         const totalIn = spendable.reduce((acc, n) => acc + n.value, 0n);
         if (spendable.length === 0 || totalIn <= fee) {
           throw new Error(
-            "No spendable shielded FORT notes (> 0.000000000005 FORT) found on this legacy 12-word account."
+            "No spendable shielded FORT notes (> 0.00000005 FORT) found on this legacy 12-word account."
           );
         }
         const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(

@@ -21,6 +21,7 @@ import {
   decodeShieldedAddress,
   encodeFrc20Transfer,
   encodeShieldedAddressV2,
+  fixedResourceBaseFee,
   getWalletShieldedAddress,
   getWalletShieldedContractTag,
   hexToBytes as libHexToBytes,
@@ -36,8 +37,21 @@ import {
 export const FORT_ADDRESS_HRP = "fort";
 export const FORT_TESTNET_CHAIN_ID = 4314;
 export const FORT_DECIMALS = 18;
-export const FORT_SHIELDED_TRANSFER_FEE = 5_000_000n;
-export const FORT_SHIELDED_CALL_FEE = 10_000_000n;
+export const FORT_FRC20_GAS_LIMIT = 800_000;
+export const FORT_FRC34_GAS_LIMIT = 5_000_000;
+export const FORT_SHIELDED_TRANSFER_FEE = fixedResourceBaseFee({ kind: "transfer" });
+export const FORT_SHIELDED_CALL_FEE = fixedResourceBaseFee({
+  kind: "call",
+  fuelLimit: BigInt(FORT_FRC20_GAS_LIMIT),
+});
+export const FORT_FRC34_CALL_FEE = fixedResourceBaseFee({
+  kind: "call",
+  fuelLimit: BigInt(FORT_FRC34_GAS_LIMIT),
+});
+
+export function fortShieldedCallFee(gasLimit: number = FORT_FRC20_GAS_LIMIT): bigint {
+  return fixedResourceBaseFee({ kind: "call", fuelLimit: BigInt(gasLimit) });
+}
 
 export type { NoteMerklePath, OwnedShieldedNote, ShieldedNoteRecord, ShieldedTxEnvelope };
 
@@ -184,8 +198,8 @@ export function buildFortShieldedFrc20Transfer(args: {
     spends: args.spends,
     contractAddress: args.contractAddress,
     payload,
-    fee: FORT_SHIELDED_CALL_FEE,
-    gasLimit: 800_000,
+    fee: fortShieldedCallFee(FORT_FRC20_GAS_LIMIT),
+    gasLimit: FORT_FRC20_GAS_LIMIT,
     scoped: true,
     anchorRoot: args.anchorRoot,
     chainId,
@@ -207,15 +221,16 @@ export function buildFortShieldedContractCall(args: {
   genesisHash?: Uint8Array | string;
 }): ShieldedTxEnvelope {
   const chainId = requireExplicitFortChainId(args.chainId);
+  const gasLimit = args.gasLimit ?? FORT_FRC20_GAS_LIMIT;
   return buildShieldedContractCallTx({
     wallet: toLibFortitudeWallet(args.account),
     spends: args.spends,
     contractAddress: args.contractAddress,
     payload: args.payload,
-    fee: FORT_SHIELDED_CALL_FEE,
+    fee: fortShieldedCallFee(gasLimit),
     attachedValue: args.attachedValue ?? 0n,
     disclosedValue: args.disclosedValue ?? null,
-    gasLimit: args.gasLimit ?? 800_000,
+    gasLimit,
     scoped: args.scoped ?? true,
     anchorRoot: args.anchorRoot,
     chainId,

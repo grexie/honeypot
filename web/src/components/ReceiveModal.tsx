@@ -144,7 +144,7 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({ network, account, on
                 {addrTab === "evm"
                   ? `Ethereum / BSC / Base / Polygon (${account.evmPath})`
                   : addrTab === "shielded"
-                    ? `Fortitude v0.5.3 Shielded Address (Checksummed forts2: + KoalaBear STARK)`
+                    ? `Fortitude Shielded Address (Checksummed forts2: + KoalaBear STARK)`
                     : "Anonymous tFRC20 Holder Tag (64-char hex tag32)"}
               </span>
             </div>

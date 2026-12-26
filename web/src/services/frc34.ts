@@ -225,9 +225,9 @@ async function callContractRaw(
       path: "/call",
       method: "POST",
       body: {
-        contract: contractAddr,
-        caller_tag: bytesToHex(ZERO_32),
-        payload: bytesToHex(payload),
+        to: contractAddr,
+        caller_tag_hex: bytesToHex(ZERO_32),
+        data_hex: bytesToHex(payload),
       },
     }),
   });
@@ -236,7 +236,7 @@ async function callContractRaw(
   if (data?.status && data.status !== "Success" && data.status !== "ok") {
     throw new Error(data.error || `Contract call reverted (${data.status})`);
   }
-  const raw = data?.return_data;
+  const raw = data?.output_hex ?? data?.return_data;
   if (typeof raw === "string") return hexToBytes(raw);
   if (Array.isArray(raw)) return Uint8Array.from(raw);
   return new Uint8Array(0);
@@ -367,23 +367,45 @@ export async function syncFrc34AccountState(
   const spendSk = deriveFrcKoalaSpendSk(account.spendKey);
   const ownerPk = deriveFrcOwnerPk(spendSk);
 
-  // Incremental paginated log fetch starting at lastSyncedHeight + 1 (re-fetching boundary
-  // height cleanly when a full 500-log page lands mid-block; deduplicated via seenLogKeys).
+  // Determine finalized tip height so we paginate `/logs` strictly within fort-node's
+  // MAX_LOGS_BLOCK_SPAN = 1,000 block window.
+  let tipHeight = cache.lastSyncedHeight;
+  try {
+    const stRes = await fetch("/api/fortitude", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        rpcUrl: network.rpcUrl,
+        path: "/status",
+        method: "GET",
+      }),
+    });
+    if (stRes.ok) {
+      const st = await stRes.json();
+      tipHeight = Number(st?.finalized_height ?? st?.height ?? tipHeight);
+    }
+  } catch {
+    // Fallback to single bounded window if status temporarily unreachable
+  }
+
   let fromBlock = cache.lastSyncedHeight + 1;
-  for (let page = 0; page < 200; page++) {
+  const maxEnd = Math.max(tipHeight, fromBlock);
+  let pages = 0;
+  while (fromBlock <= maxEnd && pages < 500) {
+    pages++;
+    const toBlock = Math.min(fromBlock + 999, maxEnd);
     const res = await fetch("/api/fortitude", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         rpcUrl: network.rpcUrl,
-        path: `/logs?address=${encodeURIComponent(contractAddr)}&from_block=${fromBlock}&limit=500`,
+        path: `/logs?address=${encodeURIComponent(contractAddr)}&from_block=${fromBlock}&to_block=${toBlock}&limit=500`,
         method: "GET",
       }),
     });
     if (!res.ok) break;
     const payload = await res.json();
     const logs: any[] = Array.isArray(payload) ? payload : Array.isArray(payload?.logs) ? payload.logs : [];
-    if (logs.length === 0) break;
 
     let maxH = cache.lastSyncedHeight;
     let sawNewLog = false;
@@ -447,9 +469,13 @@ export async function syncFrc34AccountState(
         });
       }
     }
-    cache.lastSyncedHeight = maxH;
-    if (logs.length < 500 || !sawNewLog) break;
-    fromBlock = maxH > fromBlock ? maxH : maxH + 1;
+    if (logs.length >= 500 && sawNewLog) {
+      cache.lastSyncedHeight = maxH;
+      fromBlock = maxH > fromBlock ? maxH : maxH + 1;
+    } else {
+      cache.lastSyncedHeight = Math.max(maxH, toBlock);
+      fromBlock = toBlock + 1;
+    }
   }
 
   // Filter unspent notes via contract `isNullified(bytes32)` (skipping already-known spent nullifiers)

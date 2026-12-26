@@ -12,6 +12,7 @@ import {
   buildFortShieldedFrc20Transfer,
   buildFortShieldedTransfer,
   ensureFortZkReady,
+  FORT_FRC34_CALL_FEE,
   FORT_SHIELDED_CALL_FEE,
   FORT_SHIELDED_TRANSFER_FEE,
   isValidFortShieldedAddress,
@@ -193,7 +194,7 @@ export const SendModal: React.FC<SendModalProps> = ({
           onClose();
           return;
         } else if (token.kind === "frc34") {
-          const chosen = selectFortNotesForSpend(notes, FORT_SHIELDED_CALL_FEE);
+          const chosen = selectFortNotesForSpend(notes, FORT_FRC34_CALL_FEE);
           const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
             network,
             chosen,
