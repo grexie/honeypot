@@ -101,11 +101,7 @@ pub unsafe extern "C" fn memcmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
 }
 
 const INDEX_HTML: &[u8] = include_bytes!("../web/dist/index.html");
-const FORT_ZK_WASM: &[u8] = include_bytes!("../web/dist/fort_zk.wasm");
-const FAVICON_ICO: &[u8] = include_bytes!("../web/public/favicon.ico");
-const FAVICON_PNG: &[u8] = include_bytes!("../web/public/favicon.png");
-const APPLE_TOUCH_ICON_PNG: &[u8] = include_bytes!("../web/public/apple-touch-icon.png");
-const OG_IMAGE_JPG: &[u8] = include_bytes!("../web/public/og-image.jpg");
+include!(concat!(env!("OUT_DIR"), "/embedded_dist.rs"));
 const ASSETS_S3_HOST: &str = "grexie-honeypot-public-013969385921-eu-west-1.s3.eu-west-1.amazonaws.com";
 const FORTITUDE_DEFAULT_RPC: &str = "https://rpc.testnet.fortitude.grexie.com";
 const TABLE_VAULTS: &str = "honeypot_vaults";
@@ -306,39 +302,20 @@ fn serve_static(path: &str, is_head: bool, out: ResponseOutparam) {
         "public, max-age=86400"
     };
 
-    // Serve `fort_zk.wasm` and core brand icons/social cards directly from the immutable `.solid`
-    // component (`include_bytes!`) for instant 1ms serving and zero S3 roundtrip.
-    match trimmed {
-        "fort_zk.wasm" => {
-            send_bytes(out, 200, "application/wasm", cc, FORT_ZK_WASM, is_head);
-            return;
-        }
-        "favicon.ico" => {
-            send_bytes(out, 200, "image/x-icon", cc, FAVICON_ICO, is_head);
-            return;
-        }
-        "favicon.png" => {
-            send_bytes(out, 200, "image/png", cc, FAVICON_PNG, is_head);
-            return;
-        }
-        "apple-touch-icon.png" => {
-            send_bytes(out, 200, "image/png", cc, APPLE_TOUCH_ICON_PNG, is_head);
-            return;
-        }
-        "og-image.jpg" => {
-            send_bytes(out, 200, "image/jpeg", cc, OG_IMAGE_JPG, is_head);
-            return;
-        }
-        _ => {}
+    // 1. Serve all built frontend dist assets (`assets/*`, `fort_zk.wasm`, `logo.png`, icons, social cards)
+    // directly from the immutable `.solid` component (`include_bytes!`) for instant 1ms serving and zero S3 drift.
+    if let Some(bytes) = lookup_embedded_dist(trimmed) {
+        send_bytes(out, 200, content_type_for(trimmed), cc, bytes, is_head);
+        return;
     }
 
-    // 1. Prefer the embedded readonly `/public` VFS bundled inside `honeypot.solid` ([HP-03]).
+    // 2. Fallback to embedded readonly `/public` VFS if mounted.
     if let Some(bytes) = read_embedded_public_file(trimmed) {
         send_bytes(out, 200, content_type_for(trimmed), cc, &bytes, is_head);
         return;
     }
 
-    // 2. Fallback to S3 origin ONLY for allowlisted non-HTML/non-SVG static extensions.
+    // 3. Fallback to S3 origin ONLY for allowlisted non-HTML/non-SVG static extensions (e.g. legacy chunk hashes).
     let mut url = String::from("https://");
     url.push_str(ASSETS_S3_HOST);
     url.push('/');

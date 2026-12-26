@@ -11,6 +11,5 @@ max_memory_bytes = 33_554_432
 
 [embed]
 modules = []
-mounts = [
-  { source = "web/dist/", target = "/public", readonly = true },
-]
+# Static dist assets are embedded at build time via build.rs + include_bytes! (no VFS mount needed).
+mounts = []
