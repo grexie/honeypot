@@ -20,7 +20,7 @@ export interface TokenConfig {
 
 export const NATIVE_ZERO = "0x0000000000000000000000000000000000000000";
 export const DEFAULT_FORT_TFRC20_ADDR =
-  "fort1hagddr7esupy9sz3f7l3vps8qghdjexvf6nnqyepzmkezvdextgqpqr64k";
+  "fort1fa6hrevkgns0cdpfhy9jq8saw66wve3mhyncqlwcfler39r38rjsmv87q0";
 
 const TW_BASE = "https://raw.githubusercontent.com/trustwallet/assets/master/blockchains";
 const SMOLDAPP_BASE = "https://raw.githubusercontent.com/SmolDapp/tokenAssets/main/tokens";

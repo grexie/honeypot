@@ -1,7 +1,7 @@
 /**
  * Honeypot — Native Post-Quantum Fortitude (FORT) Cryptography & Transaction Signing
  *
- * Bit-for-bit compatible with `libfortitude` & Fortitude v0.5.1 Testnet (`chain_id = 4314`, KoalaBear + Poseidon2):
+ * Bit-for-bit compatible with `libfortitude` & Fortitude v0.5.4 Testnet (`chain_id = 4314`, Protocol V9 KoalaBear + Poseidon2):
  * - NIST FIPS 204 ML-DSA-65 signing with domain context `fort:sig:v1`
  * - NIST FIPS 203 ML-KEM-768 shielded viewing key
  * - Bech32m `fort1...` 32-byte addresses (`SHA3-256("fort:addr:v1:" || pubkey)`)

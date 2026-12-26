@@ -136,7 +136,7 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 200,
                 "application/json; charset=utf-8",
                 "no-store",
-                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"1.2.2","fortitude_protocol":"v0.5.2-koalabear","closed_source":true,"runtime":"solid-hosted-wasip2"}"#,
+                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"1.2.3","fortitude_protocol":"v0.5.4-koalabear-v9","closed_source":true,"runtime":"solid-hosted-wasip2"}"#,
                 false,
             );
             return;
@@ -1199,11 +1199,18 @@ fn is_allowed_fortitude_path(path: &str) -> bool {
     path == "/status"
         || path == "/notes"
         || path.starts_with("/notes?")
+        || path.starts_with("/notes/epoch/")
         || path == "/call"
         || path == "/tx"
         || path == "/faucet"
         || path == "/faucet/info"
         || path == "/supply"
+        || path == "/protocol-params"
+        || path == "/validators"
+        || path == "/logs"
+        || path.starts_with("/logs?")
+        || path.starts_with("/code/")
+        || path.starts_with("/proof/")
         || path.starts_with("/finality/")
         || path.starts_with("/account/")
         || path.starts_with("/note-path/")

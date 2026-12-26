@@ -635,14 +635,15 @@ export const App: React.FC = () => {
       }
       targetNet = validatedNet;
       await ensureFortZkReady();
-      const { notes } = await getFortitudeUnspentNotes(validatedNet, activeAccount.fortitude);
+      const { notes, commitments } = await getFortitudeUnspentNotes(validatedNet, activeAccount.fortitude);
       if (validation.dataBytes.length > 0) {
         const attachedValue = validation.value;
         const chosen = selectFortNotesForSpend(notes, FORT_SHIELDED_CALL_FEE + attachedValue);
         const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
           validatedNet,
           chosen,
-          finality
+          finality,
+          commitments
         );
         const env = buildFortShieldedContractCall({
           account: activeAccount.fortitude,
@@ -650,7 +651,8 @@ export const App: React.FC = () => {
           contractAddress: validation.to,
           payload: validation.dataBytes,
           attachedValue,
-          disclosedValue: attachedValue > 0n ? attachedValue : null,
+          // Protocol V8/V9 shielded-only consensus strictly rejects disclosed_value > 0 ([P0-14]).
+          disclosedValue: null,
           gasLimit: validation.gasLimit,
           anchorRoot,
           chainId: validation.chainId,
@@ -663,7 +665,8 @@ export const App: React.FC = () => {
         const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
           validatedNet,
           chosen,
-          finality
+          finality,
+          commitments
         );
         const env = buildFortShieldedTransfer({
           account: activeAccount.fortitude,

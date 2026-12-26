@@ -6,6 +6,7 @@
  */
 
 import {
+  computeLocalNoteMerklePath,
   FORTITUDE_TESTNET_ROSTER,
   parseJsonSafeBigInt,
   verifyFinalityCertificate,
@@ -274,17 +275,77 @@ export async function isFortitudeNullifierSpent(
 
 const MAX_FORT_NOTE_SCAN_PAGES = 200; // Hard cap on paginated `/notes` scan ([HP-12]).
 
+interface CompactShieldedNoteRecord {
+  leaf_index: number;
+  commitment: string | number[];
+}
+
+function parseNoteCommitmentBytes(raw: string | number[] | Uint8Array): Uint8Array {
+  const bytes =
+    typeof raw === "string"
+      ? hexToBytes(raw)
+      : raw instanceof Uint8Array
+        ? raw
+        : Uint8Array.from(raw);
+  if (bytes.length !== 32) {
+    throw new Error(`Invalid note commitment length: ${bytes.length}`);
+  }
+  return bytes;
+}
+
+export async function listFortitudeCompactNotes(
+  network: NetworkConfig,
+  from = 0,
+  limit = 200
+): Promise<CompactShieldedNoteRecord[]> {
+  return fortitudeApi<CompactShieldedNoteRecord[]>(
+    network,
+    `/notes?from=${from}&limit=${limit}&compact=1`
+  );
+}
+
+async function syncAllFortNoteCommitments(
+  network: NetworkConfig,
+  existing: Uint8Array[] = []
+): Promise<Uint8Array[]> {
+  const commitments = existing.slice();
+  let from = commitments.length;
+  for (let page = 0; page < MAX_FORT_NOTE_SCAN_PAGES; page++) {
+    const batch = await listFortitudeCompactNotes(network, from, 200);
+    if (!Array.isArray(batch) || batch.length === 0) break;
+    for (const rec of batch) {
+      if (rec.leaf_index !== commitments.length) {
+        throw new Error(
+          `Non-contiguous Fortitude note leaf_index ${rec.leaf_index} (expected ${commitments.length}).`
+        );
+      }
+      commitments.push(parseNoteCommitmentBytes(rec.commitment));
+    }
+    const nextFrom = commitments.length;
+    if (nextFrom <= from) break;
+    from = nextFrom;
+    if (batch.length < 200) break;
+  }
+  return commitments;
+}
+
 export async function getFortitudeUnspentNotes(
   network: NetworkConfig,
   account: FortitudeAccount
-): Promise<{ notes: OwnedShieldedNote[]; totalBalance: bigint }> {
+): Promise<{ notes: OwnedShieldedNote[]; totalBalance: bigint; commitments: Uint8Array[] }> {
   await ensureFortZkReady();
   const all: ShieldedNoteRecord[] = [];
+  const commitments: Uint8Array[] = [];
   let from = 0;
   for (let page = 0; page < MAX_FORT_NOTE_SCAN_PAGES; page++) {
     const batch = await listFortitudeNotes(network, from, 200);
     if (!Array.isArray(batch) || batch.length === 0) break;
     all.push(...batch);
+    for (const rec of batch) {
+      if (rec.leaf_index === commitments.length) {
+        commitments.push(parseNoteCommitmentBytes(rec.commitment as any));
+      }
+    }
     const nextFrom = batch[batch.length - 1].leaf_index + 1;
     if (nextFrom <= from) break;
     from = nextFrom;
@@ -302,7 +363,7 @@ export async function getFortitudeUnspentNotes(
     }
   }
   unspent.sort((a, b) => (b.value > a.value ? 1 : b.value < a.value ? -1 : 0));
-  return { notes: unspent, totalBalance };
+  return { notes: unspent, totalBalance, commitments };
 }
 
 export function selectFortNotesForSpend(
@@ -354,89 +415,98 @@ export async function getFortitudeFinalityAtHeight(
   return cert;
 }
 
+/**
+ * Computes consistent depth-20 KoalaBear Poseidon2 note Merkle paths locally from compact
+ * `/notes?compact=1` commitments and authenticates the resulting `note_root` against a
+ * quorum-verified `FinalityCertificate` (`[L-04]`, `[HP-05]`):
+ * - NEVER queries `/note-path/{leafIndex}`, preventing an untrusted RPC node from learning
+ *   which leaf indices the wallet intends to spend.
+ * - Verifies every locally computed path against the quorum-certified `note_root`.
+ */
 export async function fetchFortConsistentMerklePaths(
   network: NetworkConfig,
   chosenNotes: OwnedShieldedNote[],
-  verifiedFinality?: FinalityCertificateJson
+  verifiedFinality?: FinalityCertificateJson,
+  preloadedCommitments?: Uint8Array[]
 ): Promise<{
   anchorRoot: Uint8Array;
   spends: Array<{ note: OwnedShieldedNote; merklePath: NoteMerklePath }>;
 }> {
+  if (chosenNotes.length === 0) {
+    throw new Error("At least one shielded note is required to build Merkle paths.");
+  }
+  await ensureFortZkReady();
   let latestCert = verifiedFinality ?? (await getFortitudeFinalityLatest(network));
   assertVerifiedFinalityCert(network, latestCert, "/finality/latest");
 
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const results = await Promise.all(
-      chosenNotes.map((n) => getFortitudeNoteMerklePath(network, n.leaf_index))
-    );
-    const rootHex = results[0].note_root;
-    const pathHeight =
-      typeof results[0].height === "number" && Number.isSafeInteger(results[0].height)
-        ? results[0].height
-        : undefined;
-    if (!results.every((r) => r.note_root === rootHex && r.height === results[0].height)) {
-      continue;
-    }
-    const anchorRoot = hexToBytes(rootHex);
-    if (anchorRoot.length !== 32) {
-      throw new Error("RPC returned an invalid 32-byte note_root.");
-    }
+  let commitments =
+    preloadedCommitments && preloadedCommitments.length > 0
+      ? preloadedCommitments.slice()
+      : await syncAllFortNoteCommitments(network);
 
-    // Bind anchorRoot to a quorum-verified FinalityCertificate ([HP-05]) so a malicious RPC
-    // cannot supply a fabricated note_root & matching fake Merkle path.
-    let rootCertified = bytesEqual32(anchorRoot, latestCert.roots.note_root);
-    if (!rootCertified && pathHeight !== undefined) {
-      if (pathHeight === latestCert.height) {
-        throw new Error(
-          `RPC /note-path note_root at height #${pathHeight} does not match verified FinalityCertificate!`
-        );
-      }
-      try {
-        const certAtH = await getFortitudeFinalityAtHeight(network, pathHeight);
-        if (certAtH.height === pathHeight && bytesEqual32(anchorRoot, certAtH.roots.note_root)) {
-          rootCertified = true;
-        } else if (pathHeight < latestCert.height) {
-          throw new Error(
-            `RPC /note-path note_root at historical height #${pathHeight} does not match verified finality certificate.`
-          );
-        }
-      } catch (e) {
-        if (pathHeight < latestCert.height) {
-          throw e instanceof Error
-            ? e
-            : new Error(`Failed to verify finality certificate for /note-path height #${pathHeight}.`);
-        }
-      }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const maxLeaf = chosenNotes.reduce((m, n) => Math.max(m, n.leaf_index), 0);
+    if (commitments.length <= maxLeaf) {
+      commitments = await syncAllFortNoteCommitments(network, commitments);
     }
-    if (!rootCertified) {
-      // Refresh latest finality certificate in case the chain advanced between calls.
-      if (attempt < 2) {
-        await new Promise((r) => setTimeout(r, 600));
-        latestCert = await getFortitudeFinalityLatest(network);
-        if (bytesEqual32(anchorRoot, latestCert.roots.note_root)) {
-          rootCertified = true;
-        } else {
-          continue;
-        }
-      }
-    }
-    if (!rootCertified) {
+    if (commitments.length <= maxLeaf) {
       throw new Error(
-        "Refusing to sign: RPC /note-path note_root could not be authenticated against any verified FinalityCertificate."
+        `Local note tree has ${commitments.length} leaves; cannot prove leaf #${maxLeaf}.`
       );
     }
 
-    // Cryptographically verify every RPC `/note-path` Merkle inclusion proof against the certified `anchorRoot` ([HP-05]).
+    const computed = chosenNotes.map((note) =>
+      computeLocalNoteMerklePath(commitments, note.leaf_index)
+    );
+    const anchorRoot = computed[0].noteRoot;
+
+    // Bind locally computed noteRoot to quorum-verified FinalityCertificate ([HP-05]).
+    let rootCertified = bytesEqual32(anchorRoot, latestCert.roots.note_root);
+    if (!rootCertified && attempt < 2) {
+      // A block may have landed while scanning; refresh compact tail commitments and finality cert.
+      commitments = await syncAllFortNoteCommitments(network, commitments);
+      await new Promise((r) => setTimeout(r, 400));
+      latestCert = await getFortitudeFinalityLatest(network);
+      assertVerifiedFinalityCert(network, latestCert, "/finality/latest");
+      const retriedFirst = computeLocalNoteMerklePath(commitments, chosenNotes[0].leaf_index);
+      if (bytesEqual32(retriedFirst.noteRoot, latestCert.roots.note_root)) {
+        const retried = chosenNotes.map((note) =>
+          computeLocalNoteMerklePath(commitments, note.leaf_index)
+        );
+        for (let idx = 0; idx < chosenNotes.length; idx++) {
+          if (!verifyNoteMerklePath(chosenNotes[idx].commitment, retried[idx].path, retriedFirst.noteRoot)) {
+            throw new Error(
+              `Local KoalaBear Poseidon2 Merkle path verification failed for leaf #${chosenNotes[idx].leaf_index}.`
+            );
+          }
+        }
+        return {
+          anchorRoot: retriedFirst.noteRoot,
+          spends: chosenNotes.map((note, idx) => ({
+            note,
+            merklePath: retried[idx].path,
+          })),
+        };
+      }
+      continue;
+    }
+
+    if (!rootCertified) {
+      throw new Error(
+        "Refusing to sign: locally computed note_root could not be authenticated against any verified FinalityCertificate."
+      );
+    }
+
     for (let idx = 0; idx < chosenNotes.length; idx++) {
       const note = chosenNotes[idx];
-      const path = results[idx].path;
+      const path = computed[idx].path;
       if (
         !path ||
         path.leaf_index !== note.leaf_index ||
         !verifyNoteMerklePath(note.commitment, path, anchorRoot)
       ) {
         throw new Error(
-          `RPC /note-path/${note.leaf_index} failed KoalaBear Poseidon2 Merkle path verification.`
+          `Local KoalaBear Poseidon2 Merkle path verification failed for leaf #${note.leaf_index}.`
         );
       }
     }
@@ -444,11 +514,11 @@ export async function fetchFortConsistentMerklePaths(
       anchorRoot,
       spends: chosenNotes.map((note, idx) => ({
         note,
-        merklePath: results[idx].path,
+        merklePath: computed[idx].path,
       })),
     };
   }
-  throw new Error("Note commitment root advanced while fetching Merkle paths; please retry.");
+  throw new Error("Note commitment root advanced while syncing compact notes; please retry.");
 }
 
 /**

@@ -111,7 +111,7 @@ export const SendModal: React.FC<SendModalProps> = ({
     const isFortNative = network.kind === "fortitude" && token.kind === "native";
     if (network.kind === "fortitude") {
       if (isFortNative && !isValidFortShieldedAddress(to)) {
-        setError("Protocol V8 is shielded-only: enter a valid forts2:... or forts1:... shielded payment address.");
+        setError("Fortitude Protocol V9 is shielded-only: enter a valid forts2:... or forts1:... shielded payment address.");
         return;
       }
       if (!isFortNative && !isValidFortTagHex(to)) {
@@ -140,7 +140,7 @@ export const SendModal: React.FC<SendModalProps> = ({
           throw new Error("This account does not have a Fortitude key. Switch to a dual-chain or Fortitude account.");
         }
         await ensureFortZkReady();
-        const [{ notes }, status, finality] = await Promise.all([
+        const [{ notes, commitments }, status, finality] = await Promise.all([
           getFortitudeUnspentNotes(network, account.fortitude),
           getFortitudeStatus(network),
           getFortitudeFinalityLatest(network),
@@ -170,7 +170,8 @@ export const SendModal: React.FC<SendModalProps> = ({
           const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
             network,
             chosen,
-            finality
+            finality,
+            commitments
           );
           const env = buildFortShieldedTransfer({
             account: account.fortitude,
@@ -191,7 +192,8 @@ export const SendModal: React.FC<SendModalProps> = ({
           const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
             network,
             chosen,
-            finality
+            finality,
+            commitments
           );
           const env = buildFortShieldedFrc20Transfer({
             account: account.fortitude,

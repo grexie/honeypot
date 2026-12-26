@@ -379,7 +379,7 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
           throw new Error("Primary account has no Fortitude account to sweep into.");
         }
         await ensureFortZkReady();
-        const [{ notes }, status, finality] = await Promise.all([
+        const [{ notes, commitments }, status, finality] = await Promise.all([
           getFortitudeUnspentNotes(activeNetwork, legacyAcct.fortitude),
           getFortitudeStatus(activeNetwork),
           getFortitudeFinalityLatest(activeNetwork),
@@ -412,7 +412,8 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
         const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
           activeNetwork,
           spendable,
-          finality
+          finality,
+          commitments
         );
         const recipientStr = await getFortShieldedAddressString(primaryAccount.fortitude);
         const sendVal = totalIn - fee;
