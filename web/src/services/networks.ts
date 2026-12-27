@@ -1,5 +1,5 @@
 /**
- * Honeypot — Multi-Chain Network Registry (Mainnets & Testnets + Fortitude Testnet)
+ * Honeypot — Multi-Chain Network Registry (Mainnets & Testnets + Fortitude Maranaia Testnet)
  */
 
 export interface NetworkConfig {
@@ -145,7 +145,7 @@ export const DEFAULT_NETWORKS: NetworkConfig[] = [
   // --- Testnets ---
   {
     key: "fortitude-testnet",
-    name: "Fortitude Testnet (v0.7.3 BFT)",
+    name: "Fortitude Maranaia Testnet (v0.7.3 BFT)",
     shortName: "Fortitude",
     chainId: 4314,
     caip2: "fortitude:4314",
@@ -153,7 +153,7 @@ export const DEFAULT_NETWORKS: NetworkConfig[] = [
     decimals: 18,
     kind: "fortitude",
     isTestnet: true,
-    rpcUrl: "https://rpc.testnet.fortitude.grexie.com",
+    rpcUrl: "https://rpc.testnet-maranaia.fortitude.grexie.com",
     explorerUrl: "https://fortitude.grexie.com",
     genesisHash: "79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd",
     color: "#9340ff",

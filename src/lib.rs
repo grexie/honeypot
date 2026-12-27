@@ -103,7 +103,7 @@ pub unsafe extern "C" fn memcmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
 const INDEX_HTML: &[u8] = include_bytes!("../web/dist/index.html");
 include!(concat!(env!("OUT_DIR"), "/embedded_dist.rs"));
 const ASSETS_S3_HOST: &str = "grexie-honeypot-public-013969385921-eu-west-1.s3.eu-west-1.amazonaws.com";
-const FORTITUDE_DEFAULT_RPC: &str = "https://rpc.testnet.fortitude.grexie.com";
+const FORTITUDE_DEFAULT_RPC: &str = "https://rpc.testnet-maranaia.fortitude.grexie.com";
 const TABLE_VAULTS: &str = "honeypot_vaults";
 const TABLE_WC: &str = "honeypot_wc";
 const MAX_REQ_BODY: usize = 2 * 1024 * 1024;
