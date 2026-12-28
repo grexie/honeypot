@@ -1,6 +1,6 @@
-import React, { useState } from "react";
-import { ArrowUpRight, X } from "lucide-react";
-import type { DerivedWalletAccount } from "../crypto/bip";
+import React, { useEffect, useState } from "react";
+import { ArrowUpRight, Check, Copy, X } from "lucide-react";
+import { bytesToHex, type DerivedWalletAccount } from "../crypto/bip";
 import {
   encodeErc20Transfer,
   formatTokenBalance,
@@ -15,6 +15,7 @@ import {
   FORT_FRC34_CALL_FEE,
   FORT_SHIELDED_CALL_FEE,
   FORT_SHIELDED_TRANSFER_FEE,
+  getFortShieldedContractTag,
   isValidFortShieldedAddress,
   isValidFortTagHex,
 } from "../crypto/fortitude";
@@ -65,9 +66,44 @@ export const SendModal: React.FC<SendModalProps> = ({
   const [amount, setAmount] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [callerTagHex, setCallerTagHex] = useState<string>("");
+  const [copiedTag, setCopiedTag] = useState(false);
 
   const token = tokens.find((t) => t.address === selectedAddr) ?? tokens[0];
   const rawBal = balances[token.address] ?? 0n;
+  const isFortFrc20 = network.kind === "fortitude" && token.kind === "frc20";
+
+  useEffect(() => {
+    setCopiedTag(false);
+    if (!isFortFrc20 || !account.fortitude) {
+      setCallerTagHex("");
+      return;
+    }
+    let cancelled = false;
+    const pinnedContract = resolvePinnedFortFrc20Contract(network, token.address);
+    getFortShieldedContractTag(account.fortitude, pinnedContract)
+      .then((tag) => {
+        if (!cancelled) setCallerTagHex(bytesToHex(tag));
+      })
+      .catch(() => {
+        if (!cancelled) setCallerTagHex("");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isFortFrc20, account.fortitude, network, token.address]);
+
+  const shortenedCallerTag =
+    callerTagHex.length > 22
+      ? `${callerTagHex.slice(0, 10)}…${callerTagHex.slice(-10)}`
+      : callerTagHex;
+
+  const handleCopyCallerTag = async () => {
+    if (!callerTagHex) return;
+    await navigator.clipboard.writeText(callerTagHex);
+    setCopiedTag(true);
+    setTimeout(() => setCopiedTag(false), 1800);
+  };
 
   const handleMaxClick = async () => {
     setError(null);
@@ -310,6 +346,49 @@ export const SendModal: React.FC<SendModalProps> = ({
               ))}
             </select>
           </div>
+
+          {isFortFrc20 && account.fortitude && (
+            <div className="hp-field">
+              <label className="hp-label">Your {token.symbol} Caller Tag (click to copy)</label>
+              <button
+                type="button"
+                className="hp-card-box"
+                onClick={() => void handleCopyCallerTag()}
+                disabled={!callerTagHex}
+                title={callerTagHex || "Deriving contract caller tag…"}
+                style={{
+                  width: "100%",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  cursor: callerTagHex ? "pointer" : "default",
+                  textAlign: "left",
+                  fontSize: "0.82rem",
+                  marginBottom: 0,
+                  padding: "10px 12px",
+                }}
+              >
+                <span className="hp-mono" style={{ color: "var(--addr-text)", fontWeight: 600 }}>
+                  {shortenedCallerTag || "Deriving tag32…"}
+                </span>
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 5,
+                    fontSize: "0.75rem",
+                    fontWeight: 600,
+                    color: copiedTag ? "#16a34a" : "var(--honey-bright)",
+                    flexShrink: 0,
+                  }}
+                >
+                  {copiedTag ? <Check size={14} /> : <Copy size={14} />}
+                  {copiedTag ? "Copied" : "Copy"}
+                </span>
+              </button>
+            </div>
+          )}
 
           <div className="hp-field">
             <label className="hp-label">

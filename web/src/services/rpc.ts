@@ -521,10 +521,11 @@ export function selectFortNotesForSpend(
   throw new Error("Insufficient shielded FORT note balance (max 2 notes per ZK-STARK spend).");
 }
 
-function bytesEqual32(a: Uint8Array, b: Uint8Array | number[]): boolean {
-  if (a.length !== 32 || b.length !== 32) return false;
+function bytesEqual32(a: Uint8Array, b: Uint8Array | number[] | string): boolean {
+  const bBytes = typeof b === "string" ? hexToBytes(b) : b;
+  if (a.length !== 32 || bBytes.length !== 32) return false;
   let diff = 0;
-  for (let i = 0; i < 32; i++) diff |= a[i] ^ b[i];
+  for (let i = 0; i < 32; i++) diff |= a[i] ^ bBytes[i];
   return diff === 0;
 }
 
