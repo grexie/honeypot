@@ -1,14 +1,18 @@
 /**
- * Honeypot — Zero-Knowledge Cloud Vault Sync backed by Solid Hosted `solid:db`
+ * Honeypot — Zero-Knowledge Cloud Vault Sync & Split-Key Browser Sessions backed by `solid:db`
  *
- * Stores ONLY WebAuthn PRF AES-256-GCM encrypted ciphertexts in `solid:db` (DynamoDB)
- * plus a local encrypted mirror in `localStorage` so the user can always unlock even if offline.
- * Plaintext seed phrases and private keys NEVER touch storage or the network.
+ * - Stores ONLY WebAuthn PRF AES-256-GCM encrypted ciphertexts in `solid:db` (DynamoDB)
+ *   plus a local encrypted mirror in `localStorage` so the user can always unlock even if offline.
+ * - Tab-scoped session continuity stores ONLY an AES-256-GCM wrapped session envelope + opaque
+ *   random API session token in `sessionStorage`; the server holds the complementary `wrapSecret`
+ *   in `solid:db` with TTL & instant lock revocation so the raw vault encryption key NEVER sits
+ *   in `sessionStorage` or on the server.
  */
 
-import type { EncryptedVaultEnvelope } from "../crypto/passkey";
+import type { EncryptedVaultEnvelope, WrappedSessionSecrets } from "../crypto/passkey";
 
 const LOCAL_VAULT_KEY = "honeypot:encrypted_vault:v1";
+const SESSION_STORAGE_KEY = "honeypot:session:v1";
 
 export interface StoredVaultRecord {
   vaultId: string;
@@ -16,6 +20,16 @@ export interface StoredVaultRecord {
   seedFingerprint?: string;
   envelope: EncryptedVaultEnvelope;
   updatedAt: number;
+}
+
+export interface StoredSessionRecord {
+  version: 1;
+  sessionId: string;
+  sessionToken: string;
+  vaultId: string;
+  credentialId?: string;
+  wrappedSession: WrappedSessionSecrets;
+  expiresAt: number;
 }
 
 export function loadLocalVaultRecord(): StoredVaultRecord | null {
@@ -29,11 +43,87 @@ export function loadLocalVaultRecord(): StoredVaultRecord | null {
 }
 
 export function saveLocalVaultRecord(rec: StoredVaultRecord): void {
-  localStorage.setItem(LOCAL_VAULT_KEY, JSON.stringify(rec));
+  try {
+    localStorage.setItem(LOCAL_VAULT_KEY, JSON.stringify(rec));
+  } catch {
+    // ignore quota errors in private browsing
+  }
 }
 
 export function clearLocalVaultRecord(): void {
-  localStorage.removeItem(LOCAL_VAULT_KEY);
+  try {
+    localStorage.removeItem(LOCAL_VAULT_KEY);
+  } catch {}
+}
+
+export function loadSessionStorageRecord(): StoredSessionRecord | null {
+  try {
+    if (typeof sessionStorage === "undefined") return null;
+    const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoredSessionRecord;
+    if (
+      !parsed ||
+      parsed.version !== 1 ||
+      typeof parsed.sessionId !== "string" ||
+      typeof parsed.sessionToken !== "string" ||
+      typeof parsed.vaultId !== "string" ||
+      !parsed.wrappedSession
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function saveSessionStorageRecord(rec: StoredSessionRecord): void {
+  try {
+    if (typeof sessionStorage === "undefined") return;
+    sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(rec));
+  } catch {}
+}
+
+export function clearSessionStorageRecord(): void {
+  try {
+    if (typeof sessionStorage === "undefined") return;
+    sessionStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {}
+}
+
+/**
+ * Reconciles a cloud vault record with the local mirror so a stale cloud snapshot
+ * (e.g. from an earlier transient sync failure) NEVER overwrites newer local edits.
+ */
+export function reconcileVaultRecords(
+  cloudRec: StoredVaultRecord | null,
+  localRec: StoredVaultRecord | null,
+  expectedCredentialId?: string
+): { record: StoredVaultRecord | null; needsCloudPush: boolean } {
+  const localMatches =
+    localRec !== null &&
+    ((cloudRec !== null && localRec.vaultId === cloudRec.vaultId) ||
+      (expectedCredentialId !== undefined && localRec.credentialId === expectedCredentialId) ||
+      (cloudRec === null && expectedCredentialId === undefined));
+
+  if (cloudRec && localMatches && localRec) {
+    const localTs = Number(localRec.updatedAt) || 0;
+    const cloudTs = Number(cloudRec.updatedAt) || 0;
+    if (localTs > cloudTs) {
+      return { record: localRec, needsCloudPush: true };
+    }
+    saveLocalVaultRecord(cloudRec);
+    return { record: cloudRec, needsCloudPush: false };
+  }
+  if (cloudRec) {
+    saveLocalVaultRecord(cloudRec);
+    return { record: cloudRec, needsCloudPush: false };
+  }
+  if (localMatches && localRec) {
+    return { record: localRec, needsCloudPush: true };
+  }
+  return { record: null, needsCloudPush: false };
 }
 
 export async function pushEncryptedVaultToCloud(params: {
@@ -54,20 +144,32 @@ export async function pushEncryptedVaultToCloud(params: {
     updatedAt: params.updatedAt,
   });
 
-  try {
-    const res = await fetch("/api/vault/put", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(params),
-    });
-    const data = await res.json();
-    if (!res.ok || !data?.ok) {
+  const bodyStr = JSON.stringify(params);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch("/api/vault/put", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: bodyStr,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.ok) {
+        return { ok: true, synced: true };
+      }
+      if (res.status === 429 && attempt === 0) {
+        await new Promise((r) => setTimeout(r, 1200));
+        continue;
+      }
       return { ok: false, synced: false, error: data?.error || `HTTP ${res.status}` };
+    } catch (err: any) {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 600));
+        continue;
+      }
+      return { ok: false, synced: false, error: err?.message || "cloud sync unreachable" };
     }
-    return { ok: true, synced: true };
-  } catch (err: any) {
-    return { ok: false, synced: false, error: err?.message || "cloud sync unreachable" };
   }
+  return { ok: false, synced: false, error: "cloud sync failed" };
 }
 
 export async function fetchEncryptedVaultFromCloud(query: {
@@ -85,15 +187,13 @@ export async function fetchEncryptedVaultFromCloud(query: {
     if (!res.ok) return null;
     const data = await res.json();
     if (data?.found && data?.vault?.envelope) {
-      const rec: StoredVaultRecord = {
+      return {
         vaultId: data.vault.vaultId,
         credentialId: data.vault.credentialId,
         seedFingerprint: data.vault.seedFingerprint,
         envelope: data.vault.envelope,
         updatedAt: data.vault.updatedAt ?? Date.now(),
       };
-      saveLocalVaultRecord(rec);
-      return rec;
     }
     return null;
   } catch {
@@ -119,4 +219,84 @@ export async function deleteEncryptedVaultFromCloud(params: {
   } catch (err: any) {
     return { ok: false, deleted: false, error: err?.message || "cloud delete unreachable" };
   }
+}
+
+export async function createApiSession(params: {
+  vaultId: string;
+  authToken: string;
+  ttlSeconds?: number;
+}): Promise<{
+  sessionId: string;
+  sessionToken: string;
+  wrapSecret: string;
+  expiresAt: number;
+} | null> {
+  try {
+    const res = await fetch("/api/session/create", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(params),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (
+      data?.ok &&
+      typeof data.sessionId === "string" &&
+      typeof data.sessionToken === "string" &&
+      typeof data.wrapSecret === "string"
+    ) {
+      return {
+        sessionId: data.sessionId,
+        sessionToken: data.sessionToken,
+        wrapSecret: data.wrapSecret,
+        expiresAt: Number(data.expiresAt) || Date.now() + 900_000,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function resumeApiSession(params: {
+  sessionId: string;
+  sessionToken: string;
+}): Promise<{
+  vaultId: string;
+  wrapSecret: string;
+  expiresAt: number;
+} | null> {
+  try {
+    const res = await fetch("/api/session/resume", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(params),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data?.ok && typeof data.vaultId === "string" && typeof data.wrapSecret === "string") {
+      return {
+        vaultId: data.vaultId,
+        wrapSecret: data.wrapSecret,
+        expiresAt: Number(data.expiresAt) || Date.now() + 900_000,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function revokeApiSession(params: {
+  sessionId: string;
+  sessionToken: string;
+}): Promise<void> {
+  try {
+    await fetch("/api/session/revoke", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(params),
+      keepalive: true,
+    });
+  } catch {}
 }

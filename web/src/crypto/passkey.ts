@@ -15,7 +15,7 @@
  */
 
 import { sha256 } from "@noble/hashes/sha256";
-import { bytesToHex } from "./bip";
+import { bytesToHex, hexToBytes } from "./bip";
 
 const te = new TextEncoder();
 const td = new TextDecoder();
@@ -23,6 +23,7 @@ const td = new TextDecoder();
 const PRF_SALT_V1 = te.encode("honeypot:webauthn:prf:v1");
 const HKDF_ENC_INFO = te.encode("honeypot:vault:enc:v1");
 const HKDF_AUTH_INFO = te.encode("honeypot:cloud:auth:v1");
+const SESSION_WRAP_INFO = te.encode("honeypot:session:wrap:v1");
 const PASSPHRASE_ENC_INFO = te.encode("honeypot:vault:passphrase:enc:v2");
 const PASSPHRASE_AUTH_INFO = te.encode("honeypot:vault:passphrase:auth:v2");
 const PBKDF2_ITERATIONS = 210_000;
@@ -33,9 +34,24 @@ export interface EncryptedVaultEnvelope {
     | "webauthn-prf-aes256gcm"
     | "passphrase-pbkdf2-aes256gcm"
     | "passphrase-pbkdf2-hkdf-aes256gcm";
+  encoding?: "gzip";
   saltB64: string;
   ivB64: string;
   ciphertextB64: string;
+}
+
+export interface WrappedSessionSecrets {
+  version: 1;
+  ivB64: string;
+  ciphertextB64: string;
+}
+
+export interface SessionSecretsPlaintext {
+  prfSecretB64?: string;
+  passphrase?: string;
+  passphraseSaltB64?: string;
+  authToken: string;
+  authHash: string;
 }
 
 export interface VaultPayload {
@@ -421,6 +437,78 @@ export async function deriveCloudAuth(
   }
 }
 
+async function readTransformStream(
+  input: Uint8Array,
+  stream: TransformStream<Uint8Array, Uint8Array>
+): Promise<Uint8Array> {
+  const writer = stream.writable.getWriter();
+  const writePromise = writer.write(input).then(() => writer.close());
+  const reader = stream.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    }
+    await writePromise;
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+      c.fill(0);
+    }
+    return out;
+  } finally {
+    for (const c of chunks) c.fill(0);
+  }
+}
+
+async function maybeGzipPayload(pt: Uint8Array): Promise<{ bytes: Uint8Array; compressed: boolean }> {
+  if (typeof CompressionStream !== "function" || pt.byteLength < 256) {
+    return { bytes: pt, compressed: false };
+  }
+  try {
+    const gz = await readTransformStream(
+      pt,
+      new CompressionStream("gzip") as unknown as TransformStream<Uint8Array, Uint8Array>
+    );
+    if (gz.byteLength > 0 && gz.byteLength < pt.byteLength) {
+      return { bytes: gz, compressed: true };
+    }
+    gz.fill(0);
+  } catch {
+    // Fall back to uncompressed JSON if runtime lacks gzip CompressionStream
+  }
+  return { bytes: pt, compressed: false };
+}
+
+async function decodeDecryptedPayload(
+  ptBytes: Uint8Array,
+  encoding?: "gzip"
+): Promise<VaultPayload> {
+  if (encoding === "gzip") {
+    if (typeof DecompressionStream !== "function") {
+      throw new Error("This browser does not support gzip DecompressionStream needed to unlock this vault.");
+    }
+    const raw = await readTransformStream(
+      ptBytes,
+      new DecompressionStream("gzip") as unknown as TransformStream<Uint8Array, Uint8Array>
+    );
+    try {
+      return JSON.parse(td.decode(raw)) as VaultPayload;
+    } finally {
+      raw.fill(0);
+    }
+  }
+  return JSON.parse(td.decode(ptBytes)) as VaultPayload;
+}
+
 export async function encryptVaultWithPrf(
   payload: VaultPayload,
   prfSecret: Uint8Array
@@ -431,17 +519,28 @@ export async function encryptVaultWithPrf(
   crypto.getRandomValues(iv);
   const key = await deriveAesKeyFromPrf(prfSecret, salt);
   const pt = te.encode(JSON.stringify(payload));
+  let toEncrypt: Uint8Array = pt;
+  let compressed = false;
   try {
-    const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv as BufferSource }, key, pt as BufferSource);
+    const packed = await maybeGzipPayload(pt);
+    toEncrypt = packed.bytes;
+    compressed = packed.compressed;
+    const ct = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: iv as BufferSource },
+      key,
+      toEncrypt as BufferSource
+    );
     return {
       version: 1,
       scheme: "webauthn-prf-aes256gcm",
+      ...(compressed ? { encoding: "gzip" as const } : {}),
       saltB64: toBase64Url(salt),
       ivB64: toBase64Url(iv),
       ciphertextB64: toBase64Url(new Uint8Array(ct)),
     };
   } finally {
     pt.fill(0);
+    if (toEncrypt !== pt) toEncrypt.fill(0);
   }
 }
 
@@ -460,7 +559,7 @@ export async function decryptVaultWithPrf(
   );
   const ptBytes = new Uint8Array(ptBuf);
   try {
-    return JSON.parse(td.decode(ptBytes)) as VaultPayload;
+    return await decodeDecryptedPayload(ptBytes, envelope.encoding);
   } finally {
     ptBytes.fill(0);
   }
@@ -479,17 +578,28 @@ export async function encryptVaultWithPassphrase(
   crypto.getRandomValues(iv);
   const { encKey } = await derivePassphraseVaultKeys(passphrase, salt);
   const pt = te.encode(JSON.stringify(payload));
+  let toEncrypt: Uint8Array = pt;
+  let compressed = false;
   try {
-    const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv as BufferSource }, encKey, pt as BufferSource);
+    const packed = await maybeGzipPayload(pt);
+    toEncrypt = packed.bytes;
+    compressed = packed.compressed;
+    const ct = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: iv as BufferSource },
+      encKey,
+      toEncrypt as BufferSource
+    );
     return {
       version: 1,
       scheme: "passphrase-pbkdf2-hkdf-aes256gcm",
+      ...(compressed ? { encoding: "gzip" as const } : {}),
       saltB64: toBase64Url(salt),
       ivB64: toBase64Url(iv),
       ciphertextB64: toBase64Url(new Uint8Array(ct)),
     };
   } finally {
     pt.fill(0);
+    if (toEncrypt !== pt) toEncrypt.fill(0);
   }
 }
 
@@ -591,8 +701,134 @@ export async function decryptVaultWithPassphrase(
   );
   const ptBytes = new Uint8Array(ptBuf);
   try {
-    return JSON.parse(td.decode(ptBytes)) as VaultPayload;
+    return await decodeDecryptedPayload(ptBytes, envelope.encoding);
   } finally {
     ptBytes.fill(0);
+  }
+}
+
+async function deriveSessionWrapKey(
+  wrapSecretHex: string,
+  sessionTokenHex: string,
+  sessionId: string
+): Promise<CryptoKey> {
+  const w = hexToBytes(wrapSecretHex);
+  const t = hexToBytes(sessionTokenHex);
+  const ikm = new Uint8Array(w.length + t.length);
+  ikm.set(w, 0);
+  ikm.set(t, w.length);
+  const salt = te.encode(sessionId);
+  try {
+    const baseKey = await crypto.subtle.importKey("raw", ikm as BufferSource, "HKDF", false, [
+      "deriveKey",
+    ]);
+    return await crypto.subtle.deriveKey(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: salt as BufferSource,
+        info: SESSION_WRAP_INFO,
+      },
+      baseKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+  } finally {
+    w.fill(0);
+    t.fill(0);
+    ikm.fill(0);
+  }
+}
+
+/**
+ * Encrypts the active unlock secrets (PRF bytes or passphrase + cloud authToken) under a
+ * split-knowledge key derived from BOTH the server-held `wrapSecret` AND the tab's `sessionToken`.
+ * Storing only the resulting ciphertext in `sessionStorage` ensures the raw vault encryption key
+ * never sits in `sessionStorage` and cannot be recovered once the server session expires or is revoked.
+ */
+export async function wrapSessionSecrets(
+  secrets: SessionSecretsPlaintext,
+  wrapSecretHex: string,
+  sessionTokenHex: string,
+  sessionId: string
+): Promise<WrappedSessionSecrets> {
+  const key = await deriveSessionWrapKey(wrapSecretHex, sessionTokenHex, sessionId);
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const pt = te.encode(JSON.stringify(secrets));
+  try {
+    const ct = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: iv as BufferSource },
+      key,
+      pt as BufferSource
+    );
+    return {
+      version: 1,
+      ivB64: toBase64Url(iv),
+      ciphertextB64: toBase64Url(new Uint8Array(ct)),
+    };
+  } finally {
+    pt.fill(0);
+  }
+}
+
+export async function unwrapSessionSecrets(
+  wrapped: WrappedSessionSecrets,
+  wrapSecretHex: string,
+  sessionTokenHex: string,
+  sessionId: string
+): Promise<SessionSecretsPlaintext> {
+  if (!wrapped || wrapped.version !== 1) {
+    throw new Error("Unsupported wrapped session format.");
+  }
+  const key = await deriveSessionWrapKey(wrapSecretHex, sessionTokenHex, sessionId);
+  const iv = fromBase64Url(wrapped.ivB64);
+  const ct = fromBase64Url(wrapped.ciphertextB64);
+  const ptBuf = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: iv as BufferSource },
+    key,
+    ct as BufferSource
+  );
+  const ptBytes = new Uint8Array(ptBuf);
+  try {
+    const parsed = JSON.parse(td.decode(ptBytes)) as SessionSecretsPlaintext;
+    if (!parsed || typeof parsed.authToken !== "string" || typeof parsed.authHash !== "string") {
+      throw new Error("Corrupt wrapped session payload.");
+    }
+    return parsed;
+  } finally {
+    ptBytes.fill(0);
+  }
+}
+
+/**
+ * Requires live hardware Passkey verification (matching the bound credentialId and PRF output
+ * when available) before any destructive, signing, payment, or secret-reveal action.
+ */
+export async function confirmPasskeyAction(
+  credentialId?: string,
+  expectedPrfSecret?: Uint8Array
+): Promise<void> {
+  if (!credentialId) return;
+  const auth = await authenticateWithPasskey(credentialId);
+  try {
+    if (auth.credentialId !== credentialId) {
+      throw new Error("Passkey credential did not match the unlocked Honeypot vault.");
+    }
+    if (expectedPrfSecret && auth.prfSecret) {
+      if (auth.prfSecret.length !== expectedPrfSecret.length) {
+        throw new Error("Passkey PRF verification mismatch.");
+      }
+      let diff = 0;
+      for (let i = 0; i < expectedPrfSecret.length; i++) {
+        diff |= auth.prfSecret[i] ^ expectedPrfSecret[i];
+      }
+      if (diff !== 0) {
+        throw new Error("Passkey verification failed: authenticator output mismatch.");
+      }
+    }
+  } finally {
+    auth.prfSecret?.fill(0);
   }
 }

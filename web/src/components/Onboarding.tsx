@@ -37,6 +37,7 @@ import {
   fetchEncryptedVaultFromCloud,
   loadLocalVaultRecord,
   pushEncryptedVaultToCloud,
+  reconcileVaultRecords,
   type StoredVaultRecord,
 } from "../services/vaultApi";
 
@@ -228,13 +229,15 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
 
       const { authToken, authHash } = await deriveCloudAuth(auth.prfSecret);
       setStatus("Fetching encrypted cloud vault...");
-      let rec: StoredVaultRecord | null = await fetchEncryptedVaultFromCloud({
+      const cloudRec: StoredVaultRecord | null = await fetchEncryptedVaultFromCloud({
         credentialId: auth.credentialId,
         authToken,
       });
-      if (!rec && localRec && localRec.credentialId === auth.credentialId) {
-        rec = localRec;
-      }
+      const { record: rec, needsCloudPush } = reconcileVaultRecords(
+        cloudRec,
+        localRec,
+        auth.credentialId
+      );
       if (!rec) {
         throw new Error(
           "No Honeypot cloud vault found for this Passkey. Create a new Honeypot or restore from your 24-word seed phrase."
@@ -243,6 +246,22 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
 
       setStatus("Decrypting vault locally with AES-256-GCM...");
       const payload = await decryptVaultWithPrf(rec.envelope, auth.prfSecret);
+      let cloudSynced = !needsCloudPush;
+      if (needsCloudPush) {
+        setStatus("Syncing newer local vault changes to cloud...");
+        const envelope = await encryptVaultWithPrf(payload, auth.prfSecret);
+        const seedFingerprint = computeSeedFingerprint(payload.mnemonic);
+        const pushed = await pushEncryptedVaultToCloud({
+          vaultId: rec.vaultId,
+          credentialId: auth.credentialId,
+          seedFingerprint,
+          authHash,
+          authToken,
+          envelope,
+          updatedAt: Math.max(Date.now(), rec.updatedAt || payload.updatedAt || 0),
+        });
+        cloudSynced = pushed.synced;
+      }
       onUnlocked({
         vaultId: rec.vaultId,
         credentialId: auth.credentialId,
@@ -250,7 +269,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
         authToken,
         authHash,
         payload,
-        cloudSynced: true,
+        cloudSynced,
       });
     } catch (e: any) {
       setError(e?.message || "Passkey unlock failed.");
@@ -325,19 +344,42 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
     try {
       if (fallbackAction === "unlock") {
         if (!localRec) throw new Error("No local encrypted vault found.");
-        const payload = await decryptVaultWithPassphrase(localRec.envelope, fallbackPassphrase);
         const { authToken, authHash } = await derivePassphraseCloudAuth(
           fallbackPassphrase,
           localRec.envelope.saltB64
         );
-        onUnlocked({
+        const cloudRec = await fetchEncryptedVaultFromCloud({
           vaultId: localRec.vaultId,
+          authToken,
+        });
+        const { record: chosen, needsCloudPush } = reconcileVaultRecords(cloudRec, localRec);
+        const activeRec = chosen ?? localRec;
+        const payload = await decryptVaultWithPassphrase(activeRec.envelope, fallbackPassphrase);
+        let cloudSynced = !needsCloudPush;
+        if (needsCloudPush) {
+          const envelope = await encryptVaultWithPassphrase(
+            payload,
+            fallbackPassphrase,
+            activeRec.envelope.saltB64
+          );
+          const pushed = await pushEncryptedVaultToCloud({
+            vaultId: activeRec.vaultId,
+            seedFingerprint: computeSeedFingerprint(payload.mnemonic),
+            authHash,
+            authToken,
+            envelope,
+            updatedAt: Math.max(Date.now(), activeRec.updatedAt || payload.updatedAt || 0),
+          });
+          cloudSynced = pushed.synced;
+        }
+        onUnlocked({
+          vaultId: activeRec.vaultId,
           passphrase: fallbackPassphrase,
-          passphraseSaltB64: localRec.envelope.saltB64,
+          passphraseSaltB64: activeRec.envelope.saltB64,
           authToken,
           authHash,
           payload,
-          cloudSynced: true,
+          cloudSynced,
         });
         return;
       }
@@ -382,25 +424,29 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
     <div className="hp-shell">
       <header className="hp-site-header">
         <div className="hp-site-header-inner">
-          <a className="hp-brand" href="/">
-            <img src="/logo.png" alt="Honeypot" />
-            <span className="hp-brand-name">Honeypot</span>
-          </a>
-          <nav className="hp-site-nav" aria-label="Fortitude ecosystem">
-            <a href="https://fortitude.grexie.com/">Fortitude</a>
-            <a href="https://fortscan.grexie.com/">Explorer</a>
-            <a href="https://grants.fortitude.grexie.com/">Grants</a>
-            <a href="https://vesting.fortitude.grexie.com/">Vesting</a>
-          </nav>
-          <button
-            type="button"
-            className="hp-theme-btn"
-            onClick={theme.toggle}
-            title={theme.title}
-            aria-label={theme.title}
-          >
-            {theme.resolved === "dark" ? <Sun size={15} /> : <Moon size={15} />}
-          </button>
+          <div className="hp-header-left">
+            <a className="hp-brand" href="/">
+              <img src="/logo.png" alt="Honeypot" />
+              <span className="hp-brand-name">Honeypot</span>
+            </a>
+            <nav className="hp-site-nav" aria-label="Fortitude ecosystem">
+              <a href="https://fortitude.grexie.com/">Fortitude</a>
+              <a href="https://fortscan.grexie.com/">Explorer</a>
+              <a href="https://grants.fortitude.grexie.com/">Grants</a>
+              <a href="https://vesting.fortitude.grexie.com/">Vesting</a>
+            </nav>
+          </div>
+          <div className="hp-header-actions">
+            <button
+              type="button"
+              className="hp-theme-btn"
+              onClick={theme.toggle}
+              title={theme.title}
+              aria-label={theme.title}
+            >
+              {theme.resolved === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+            </button>
+          </div>
         </div>
       </header>
 

@@ -28,6 +28,7 @@ interface SwapBridgePanelProps {
   account: DerivedWalletAccount;
   balances: Record<string, bigint>;
   customTokens: any[];
+  onAuthorizeAction: (actionLabel: string) => Promise<void>;
   onTxSubmitted: (rec: {
     type: "swap" | "bridge" | "approve";
     chainKey: string;
@@ -45,6 +46,7 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
   account,
   balances,
   customTokens,
+  onAuthorizeAction,
   onTxSubmitted,
 }) => {
   const swappableNets = DEFAULT_NETWORKS.filter((n) => n.supportsSwap);
@@ -221,6 +223,8 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
     }
     setExecuting(true);
     try {
+      setStatusMsg("Confirm with your Passkey to sign transaction...");
+      await onAuthorizeAction(mode === "bridge" ? "Bridge tokens" : "Swap tokens");
       const amountRaw = BigInt(quote.fromAmount);
 
       // 1. Check & submit ERC-20 approval if needed (exact MetaMask Swap/Bridge mechanic!)

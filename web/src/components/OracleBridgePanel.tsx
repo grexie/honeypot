@@ -103,6 +103,7 @@ export interface OracleBridgePanelProps {
   onSelectAccount?: (accountId: string) => void;
   allNetworks: NetworkConfig[];
   onLock?: () => void;
+  onAuthorizeAction?: (actionLabel: string) => Promise<void>;
   onRecordActivity?: (entry: {
     chainKey: string;
     chainName: string;
@@ -122,6 +123,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
   onSelectAccount,
   allNetworks,
   onLock,
+  onAuthorizeAction,
   onRecordActivity,
   children,
 }) => {
@@ -611,6 +613,9 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
       }
 
       if (currentConsent.kind === "audit_receipt") {
+        if (onAuthorizeAction) {
+          await onAuthorizeAction("Export shielded audit receipt");
+        }
         const opened = decryptSingleNoteForAudit(
           activeAccount.fortitude.viewingDk,
           currentConsent.note
@@ -645,6 +650,9 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
       }
 
       if (currentConsent.kind === "write_call") {
+        if (onAuthorizeAction) {
+          await onAuthorizeAction("Sign Fortitude contract call");
+        }
         const net = findFortNetwork(currentConsent.chainId);
         if (!net) {
           throw new Error(`Fortitude chain ${currentConsent.chainId} is not configured in Honeypot.`);

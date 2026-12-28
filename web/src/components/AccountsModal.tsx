@@ -1,6 +1,6 @@
 import React, { useRef, useState } from "react";
 import { HDKey } from "@scure/bip32";
-import { Check, FileUp, KeyRound, Plus, Shield, Trash2, Upload, Users, X } from "lucide-react";
+import { Check, FileUp, KeyRound, Pencil, Plus, Shield, Trash2, Upload, Users, X } from "lucide-react";
 import {
   isValidMnemonic,
   normalizeEvmPrivateKey,
@@ -21,7 +21,8 @@ interface AccountsModalProps {
   onImportEvmKey: (label: string, privateKeyHex: string) => void;
   onImportFortKey: (label: string, keyHex: string) => void;
   onImportSeedWallet: (label: string, mnemonic: string, wordCount: 12 | 24) => void;
-  onDeleteAccount: (account: DerivedWalletAccount) => void;
+  onRenameAccount: (account: DerivedWalletAccount, newLabel: string) => void;
+  onDeleteAccount: (account: DerivedWalletAccount) => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -35,12 +36,16 @@ export const AccountsModal: React.FC<AccountsModalProps> = ({
   onImportEvmKey,
   onImportFortKey,
   onImportSeedWallet,
+  onRenameAccount,
   onDeleteAccount,
   onClose,
 }) => {
   const [actionTab, setActionTab] = useState<ActionTab>("derive");
   const [error, setError] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingLabel, setEditingLabel] = useState("");
 
   // Derive tab
   const [newLabel, setNewLabel] = useState("");
@@ -181,6 +186,40 @@ export const AccountsModal: React.FC<AccountsModalProps> = ({
     setSeedInput("");
   };
 
+  const startRename = (acct: DerivedWalletAccount) => {
+    setError(null);
+    setConfirmDeleteId(null);
+    setEditingId(acct.id);
+    setEditingLabel(acct.label);
+  };
+
+  const commitRename = (acct: DerivedWalletAccount) => {
+    const trimmed = editingLabel.trim().slice(0, 80);
+    if (!trimmed) {
+      setError("Account name cannot be empty.");
+      return;
+    }
+    setError(null);
+    if (trimmed !== acct.label) {
+      onRenameAccount(acct, trimmed);
+    }
+    setEditingId(null);
+    setEditingLabel("");
+  };
+
+  const handleConfirmDelete = async (acct: DerivedWalletAccount) => {
+    setError(null);
+    setDeletingId(acct.id);
+    try {
+      await onDeleteAccount(acct);
+      setConfirmDeleteId(null);
+    } catch (err: any) {
+      setError(err?.message || "Passkey confirmation cancelled; account was not deleted.");
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   const badgeForAccount = (acct: DerivedWalletAccount) => {
     switch (acct.source) {
       case "primary24":
@@ -215,38 +254,99 @@ export const AccountsModal: React.FC<AccountsModalProps> = ({
               const active = acct.id === activeAccountId;
               const deletable = canDelete(acct);
               const confirming = confirmDeleteId === acct.id;
+              const editing = editingId === acct.id;
+              const deleting = deletingId === acct.id;
               return (
                 <div
                   key={acct.id}
                   onClick={() => {
-                    if (confirming) return;
+                    if (confirming || editing || deleting) return;
                     onSelect(acct.id);
                     onClose();
                   }}
                   className="hp-card-box"
                   style={{
                     marginBottom: 0,
-                    cursor: confirming ? "default" : "pointer",
+                    cursor: confirming || editing || deleting ? "default" : "pointer",
                     borderColor: active ? "var(--honey)" : "var(--border)",
                     background: active ? "var(--honey-glow)" : "var(--bg-surface-soft)",
                   }}
                 >
                   <div className="hp-row" style={{ marginBottom: 6 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <strong>{acct.label}</strong>
-                      {badgeForAccount(acct)}
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", flex: 1, minWidth: 0 }}>
+                      {editing ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            commitRename(acct);
+                          }}
+                          onClick={(e) => e.stopPropagation()}
+                          style={{ display: "flex", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}
+                        >
+                          <input
+                            className="hp-input"
+                            style={{ padding: "4px 8px", fontSize: "0.82rem", flex: 1, minWidth: 0 }}
+                            value={editingLabel}
+                            maxLength={80}
+                            autoFocus
+                            onChange={(e) => setEditingLabel(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape") {
+                                setEditingId(null);
+                                setEditingLabel("");
+                              }
+                            }}
+                          />
+                          <button
+                            type="submit"
+                            className="hp-pill-btn"
+                            style={{ padding: "4px 9px", fontSize: "0.73rem", flexShrink: 0 }}
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            className="hp-pill-btn"
+                            style={{ padding: "4px 9px", fontSize: "0.73rem", flexShrink: 0 }}
+                            onClick={() => {
+                              setEditingId(null);
+                              setEditingLabel("");
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </form>
+                      ) : (
+                        <>
+                          <strong>{acct.label}</strong>
+                          {badgeForAccount(acct)}
+                        </>
+                      )}
                     </div>
                     <div
                       style={{ display: "flex", alignItems: "center", gap: 6 }}
                       onClick={(e) => e.stopPropagation()}
                     >
-                      {active && <Check size={16} color="var(--honey)" />}
-                      {deletable && !confirming && (
+                      {active && !editing && <Check size={16} color="var(--honey)" />}
+                      {!editing && !confirming && (
+                        <button
+                          type="button"
+                          className="hp-icon-btn"
+                          style={{ width: 28, height: 28 }}
+                          title={`Rename ${acct.label}`}
+                          aria-label={`Rename ${acct.label}`}
+                          onClick={() => startRename(acct)}
+                        >
+                          <Pencil size={13} />
+                        </button>
+                      )}
+                      {deletable && !confirming && !editing && (
                         <button
                           type="button"
                           className="hp-icon-btn"
                           style={{ width: 28, height: 28 }}
                           title={`Delete ${acct.label}`}
+                          aria-label={`Delete ${acct.label}`}
                           onClick={() => setConfirmDeleteId(acct.id)}
                         >
                           <Trash2 size={13} />
@@ -258,17 +358,16 @@ export const AccountsModal: React.FC<AccountsModalProps> = ({
                             type="button"
                             className="hp-btn-danger"
                             style={{ padding: "4px 9px", fontSize: "0.73rem" }}
-                            onClick={() => {
-                              onDeleteAccount(acct);
-                              setConfirmDeleteId(null);
-                            }}
+                            disabled={deleting}
+                            onClick={() => void handleConfirmDelete(acct)}
                           >
-                            Delete
+                            {deleting ? "Verifying…" : "Delete"}
                           </button>
                           <button
                             type="button"
                             className="hp-pill-btn"
                             style={{ padding: "4px 9px", fontSize: "0.73rem" }}
+                            disabled={deleting}
                             onClick={() => setConfirmDeleteId(null)}
                           >
                             Cancel

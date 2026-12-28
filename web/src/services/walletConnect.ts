@@ -33,6 +33,12 @@ export interface WcPeerMeta {
   icon?: string;
 }
 
+export interface WcFortitudeMeta {
+  shieldedDisplayId?: string;
+  shieldedRecipientHash?: string;
+  contractTags?: Record<string, string>;
+}
+
 export interface WcSessionProposal {
   id: string;
   pairingTopic: string;
@@ -41,6 +47,7 @@ export interface WcSessionProposal {
   proposer: WcPeerMeta;
   requiredChains: string[]; // e.g. ["eip155:1", "eip155:8453", "fortitude:4077"]
   methods: string[];
+  contractTagTargets?: string[]; // optional Fortitude contract addresses for per-contract tag32 derivation
   ts: number;
 }
 
@@ -394,6 +401,15 @@ export class HoneypotWcWalletEngine {
               url: typeof rawProp?.url === "string" ? rawProp.url.trim() : "",
               icon: typeof rawProp?.icon === "string" ? rawProp.icon : undefined,
             };
+            const contractTagTargets = Array.isArray(dec.contractTagTargets)
+              ? dec.contractTagTargets
+                  .filter(
+                    (t: unknown): t is string =>
+                      typeof t === "string" && /^fort1[a-z0-9]{58}$/.test(t.trim())
+                  )
+                  .map((t: string) => t.trim())
+                  .slice(0, 4)
+              : undefined;
             const proposal: WcSessionProposal = {
               id: propId,
               pairingTopic: parsed.topic,
@@ -404,6 +420,7 @@ export class HoneypotWcWalletEngine {
                 ? dec.requiredChains
                 : [],
               methods: Array.isArray(dec.methods) ? dec.methods : [],
+              ...(contractTagTargets?.length ? { contractTagTargets } : {}),
               ts: dec.ts ?? m.ts,
             };
             this.onProposal?.(proposal);
@@ -421,7 +438,8 @@ export class HoneypotWcWalletEngine {
     proposal: WcSessionProposal,
     accounts: string[],
     approvedChains?: string[],
-    approvedMethods?: string[]
+    approvedMethods?: string[],
+    fortitudeMeta?: WcFortitudeMeta
   ): Promise<WcActiveSession> {
     const walletKp = generateX25519Keypair();
     const { sessionKeyHex, sessionTopic, safetyCode } = await deriveSessionKeyHex(
@@ -475,6 +493,7 @@ export class HoneypotWcWalletEngine {
         accounts,
         chains,
         methods,
+        ...(fortitudeMeta ? { fortitudeMeta } : {}),
         walletMeta: {
           name: "Honeypot",
           description: "Honeypot - A pot to store your honey",

@@ -41,6 +41,7 @@ interface SendModalProps {
   tokens: TokenConfig[];
   balances: Record<string, bigint>;
   initialToken?: TokenConfig;
+  onAuthorizeAction: (actionLabel: string) => Promise<void>;
   onClose: () => void;
   onSuccess: (record: {
     txHash: string;
@@ -56,6 +57,7 @@ export const SendModal: React.FC<SendModalProps> = ({
   tokens,
   balances,
   initialToken,
+  onAuthorizeAction,
   onClose,
   onSuccess,
 }) => {
@@ -194,6 +196,7 @@ export const SendModal: React.FC<SendModalProps> = ({
 
     setBusy(true);
     try {
+      await onAuthorizeAction(`Send ${amount} ${token.symbol}`);
       if (network.kind === "fortitude") {
         if (!account.fortitude) {
           throw new Error("This account does not have a Fortitude key. Switch to a dual-chain or Fortitude account.");

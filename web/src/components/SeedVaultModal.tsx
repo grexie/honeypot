@@ -28,7 +28,6 @@ import {
   getFortShieldedAddressString,
 } from "../crypto/fortitude";
 import {
-  authenticateWithPasskey,
   createRevealPassphraseVerifier,
   verifyRevealPassphrase,
   type VaultPayload,
@@ -53,7 +52,8 @@ interface SeedVaultModalProps {
   primaryAccount: DerivedWalletAccount;
   sessionPassphrase?: string;
   credentialId?: string;
-  onUpdatePayload: (next: VaultPayload) => Promise<void>;
+  onAuthorizeAction: (actionLabel: string) => Promise<void>;
+  onUpdatePayload: (next: VaultPayload | ((prev: VaultPayload) => VaultPayload)) => Promise<void>;
   onRebindPasskey: (passkeyName?: string) => Promise<void>;
   onClose: () => void;
 }
@@ -75,6 +75,7 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
   primaryAccount,
   sessionPassphrase,
   credentialId,
+  onAuthorizeAction,
   onUpdatePayload,
   onRebindPasskey,
   onClose,
@@ -210,6 +211,9 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
           setError("Incorrect passphrase.");
           return;
         }
+        if (credentialId) {
+          await onAuthorizeAction("Reveal seed phrase");
+        }
       } else {
         if (passInput.length < 8) {
           setError("Passphrase must be at least 8 characters long.");
@@ -220,7 +224,7 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
           return;
         }
         if (credentialId) {
-          await authenticateWithPasskey(credentialId);
+          await onAuthorizeAction("Set seed reveal passphrase");
         }
         const verifier = await createRevealPassphraseVerifier(passInput);
         await onUpdatePayload({
@@ -265,7 +269,7 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
         );
       }
       if (credentialId) {
-        await authenticateWithPasskey(credentialId);
+        await onAuthorizeAction("Replace primary seed phrase");
       } else if (hasExistingPassphrase) {
         const ok = payload.revealPassphrase
           ? await verifyRevealPassphrase(upgradePassInput, payload.revealPassphrase)
@@ -374,6 +378,7 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
     setMessage(null);
     let legacyAcct: DerivedWalletAccount | null = null;
     try {
+      await onAuthorizeAction("Sweep legacy 12-word wallet");
       legacyAcct = deriveAccountAt(legacyMnemonic, 0, { source: "legacy12" });
       if (activeNetwork.kind === "fortitude") {
         if (!legacyAcct.fortitude || !primaryAccount.fortitude) {
@@ -793,6 +798,30 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                   before upload. Grexie servers never receive your seed phrase, passkey name, or
                   decryption key.
                 </p>
+                {!cloudSynced && (
+                  <button
+                    className="hp-btn-secondary"
+                    type="button"
+                    disabled={busy}
+                    style={{ marginTop: 10, padding: "8px 12px", fontSize: "0.8rem" }}
+                    onClick={async () => {
+                      setBusy(true);
+                      setError(null);
+                      setMessage(null);
+                      try {
+                        await onUpdatePayload((prev) => ({ ...prev }));
+                        setMessage("Triggered encrypted cloud backup sync.");
+                      } catch (e: any) {
+                        setError(e?.message || "Cloud backup sync failed.");
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    <RefreshCw size={14} />
+                    {busy ? "Syncing..." : "Retry Cloud Backup Sync"}
+                  </button>
+                )}
               </div>
 
               <div className="hp-field">

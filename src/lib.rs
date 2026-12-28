@@ -18,6 +18,7 @@ use wasi::http::types::{
     ResponseOutparam, Scheme,
 };
 use wasi::io::streams::StreamError;
+use wasi::random::random as wasi_random;
 
 wit_bindgen::generate!({
     path: "wit/db.wit",
@@ -104,9 +105,11 @@ const INDEX_HTML: &[u8] = include_bytes!("../web/dist/index.html");
 include!(concat!(env!("OUT_DIR"), "/embedded_dist.rs"));
 const FORTITUDE_DEFAULT_RPC: &str = "https://rpc.testnet-maranaia.fortitude.grexie.com";
 const TABLE_VAULTS: &str = "honeypot_vaults";
+const TABLE_SESSIONS: &str = "honeypot_sessions";
 const TABLE_WC: &str = "honeypot_wc";
 const MAX_REQ_BODY: usize = 2 * 1024 * 1024;
 const MAX_VAULT_BODY: usize = 128 * 1024;
+const MAX_SESSION_BODY: usize = 4 * 1024;
 const MAX_WC_BODY: usize = 32 * 1024;
 const MAX_WC_CIPHERTEXT: usize = 28 * 1024;
 const MAX_STATIC_RESP: usize = 3_000_000;
@@ -157,6 +160,8 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
             }
             let body_cap = if is_wc_relay_path(path) {
                 MAX_WC_BODY
+            } else if path.starts_with("/api/session/") {
+                MAX_SESSION_BODY
             } else if path.starts_with("/api/vault/") {
                 MAX_VAULT_BODY
             } else {
@@ -185,6 +190,9 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 (Method::Post, "/api/vault/put") => handle_vault_put(body_str, response_out),
                 (Method::Post, "/api/vault/get") => handle_vault_get(body_str, response_out),
                 (Method::Post, "/api/vault/delete") => handle_vault_delete(body_str, response_out),
+                (Method::Post, "/api/session/create") => handle_session_create(body_str, response_out),
+                (Method::Post, "/api/session/resume") => handle_session_resume(body_str, response_out),
+                (Method::Post, "/api/session/revoke") => handle_session_revoke(body_str, response_out),
                 (Method::Post, "/api/wc/publish") => handle_wc_publish(body_str, response_out),
                 (Method::Post, "/api/wc/poll") => handle_wc_poll(body_str, response_out),
                 (Method::Post, "/api/wc/ack") => handle_wc_ack(body_str, response_out),
@@ -409,25 +417,48 @@ fn verify_vault_auth(stored_doc: &str, auth_token: Option<&str>) -> Result<bool,
     Ok(ct_eq_ascii_hex(&sha256_hex(tok.as_bytes()), &stored_hash))
 }
 
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(hex_nibble(b >> 4));
+        s.push(hex_nibble(b & 0x0f));
+    }
+    s
+}
+
+fn db_write_err_response(err: &str) -> (u16, &'static str) {
+    if err.contains("RateLimited") || err.contains("WCU/s") || err.contains("quota") {
+        (429, "vault write rate limited, please retry")
+    } else if err.contains("ItemTooLarge") || err.contains("exceeds max_item_bytes") {
+        (413, "vault exceeds maximum storage item size")
+    } else {
+        (500, "vault storage error")
+    }
+}
+
+fn estimate_item_bytes(pk: &str, sk: Option<&str>, attrs: &str) -> usize {
+    pk.len() + sk.map(|s| s.len()).unwrap_or(0) + attrs.len()
+}
+
 fn verify_index_overwrite_auth(
     idx_pk: String,
     target_vault_id: &str,
     auth_token: Option<&str>,
     prev_auth_token: Option<&str>,
-) -> Result<(), (u16, &'static str)> {
+) -> Result<bool, (u16, &'static str)> {
     let idx_key = db::KeyValue { pk: idx_pk, sk: Some("VAULT".to_string()) };
     let existing_idx = match db::get_item(TABLE_VAULTS, &idx_key, true) {
         Ok(v) => v,
         Err(_) => return Err((500, "vault storage error")),
     };
     let Some(idx_item) = existing_idx else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(existing_vid) = json_get_str(&idx_item.attributes_json, "vaultId") else {
         return Err((403, "vault index ownership check failed"));
     };
     if existing_vid == target_vault_id {
-        return Ok(());
+        return Ok(true);
     }
     let old_key = db::KeyValue { pk: prefixed("VAULT#", &existing_vid), sk: Some("LATEST".to_string()) };
     let old_vault = match db::get_item(TABLE_VAULTS, &old_key, true) {
@@ -435,7 +466,7 @@ fn verify_index_overwrite_auth(
         Err(_) => return Err((500, "vault storage error")),
     };
     let Some(old_item) = old_vault else {
-        return Ok(());
+        return Ok(false);
     };
     let ok_cur = verify_vault_auth(&old_item.attributes_json, auth_token)
         .map_err(|_| (403, "vault auth record invalid"))?;
@@ -448,7 +479,7 @@ fn verify_index_overwrite_auth(
     if !ok_cur && !ok_prev {
         return Err((403, "index already bound to another vault"));
     }
-    Ok(())
+    Ok(false)
 }
 
 fn handle_vault_put(body: &str, out: ResponseOutparam) {
@@ -526,35 +557,43 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
         }
     }
 
+    let mut cred_idx_already_bound = false;
     if let Some(cid) = cred_id.as_deref() {
         if !validate_id(cid, 256) {
             send_err(out, 400, "invalid credentialId");
             return;
         }
-        if let Err((st, msg)) = verify_index_overwrite_auth(
+        match verify_index_overwrite_auth(
             prefixed("CRED#", cid),
             &vault_id,
             Some(&auth_token),
             prev_auth_token.as_deref(),
         ) {
-            send_err(out, st, msg);
-            return;
+            Ok(already) => cred_idx_already_bound = already,
+            Err((st, msg)) => {
+                send_err(out, st, msg);
+                return;
+            }
         }
     }
 
+    let mut fp_idx_already_bound = false;
     if let Some(fp) = seed_fp.as_deref() {
         if !validate_id(fp, 128) {
             send_err(out, 400, "invalid seedFingerprint");
             return;
         }
-        if let Err((st, msg)) = verify_index_overwrite_auth(
+        match verify_index_overwrite_auth(
             prefixed("SEEDFP#", fp),
             &vault_id,
             Some(&auth_token),
             prev_auth_token.as_deref(),
         ) {
-            send_err(out, st, msg);
-            return;
+            Ok(already) => fp_idx_already_bound = already,
+            Err((st, msg)) => {
+                send_err(out, st, msg);
+                return;
+            }
         }
     }
 
@@ -578,26 +617,25 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
     push_u64(&mut idx_doc, updated_at);
     idx_doc.push('}');
 
-    // Atomically write VAULT#, CRED#, SEEDFP#, and delete any stale rotated index entries ([HP-02]).
-    let mut ops: Vec<db::TransactItem> = Vec::with_capacity(5);
-    ops.push(db::TransactItem {
-        table: TABLE_VAULTS.to_string(),
-        op: db::WriteOp::Put(db::Item {
-            pk,
-            sk: Some("LATEST".to_string()),
-            attributes_json: doc,
-        }),
-    });
+    let vault_item = db::Item {
+        pk,
+        sk: Some("LATEST".to_string()),
+        attributes_json: doc,
+    };
 
+    // Only touch CRED# / SEEDFP# index rows when they are missing, changed, or rotated.
+    // On routine vault updates (accounts, names, tokens, activeAccountId), index bindings
+    // are unchanged, so a single 1x-WCU put_item avoids Starter tier's 10 WCU burst ceiling
+    // that 2x-WCU multi-item transact_write hits above ~3 KiB.
+    let mut extra_ops: Vec<db::WriteOp> = Vec::with_capacity(4);
     if let Some(cid) = cred_id.as_deref() {
-        ops.push(db::TransactItem {
-            table: TABLE_VAULTS.to_string(),
-            op: db::WriteOp::Put(db::Item {
+        if !cred_idx_already_bound {
+            extra_ops.push(db::WriteOp::Put(db::Item {
                 pk: prefixed("CRED#", cid),
                 sk: Some("VAULT".to_string()),
                 attributes_json: idx_doc.clone(),
-            }),
-        });
+            }));
+        }
     }
     if let Some(prev_cid) = old_cred_id.as_deref() {
         if cred_id.as_deref() != Some(prev_cid) && validate_id(prev_cid, 256) {
@@ -607,24 +645,20 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
             };
             if let Ok(Some(item)) = db::get_item(TABLE_VAULTS, &old_idx_key, true) {
                 if json_get_str(&item.attributes_json, "vaultId").as_deref() == Some(vault_id.as_str()) {
-                    ops.push(db::TransactItem {
-                        table: TABLE_VAULTS.to_string(),
-                        op: db::WriteOp::Delete(old_idx_key),
-                    });
+                    extra_ops.push(db::WriteOp::Delete(old_idx_key));
                 }
             }
         }
     }
 
     if let Some(fp) = seed_fp.as_deref() {
-        ops.push(db::TransactItem {
-            table: TABLE_VAULTS.to_string(),
-            op: db::WriteOp::Put(db::Item {
+        if !fp_idx_already_bound {
+            extra_ops.push(db::WriteOp::Put(db::Item {
                 pk: prefixed("SEEDFP#", fp),
                 sk: Some("VAULT".to_string()),
                 attributes_json: idx_doc,
-            }),
-        });
+            }));
+        }
     }
     if let Some(prev_fp) = old_seed_fp.as_deref() {
         if seed_fp.as_deref() != Some(prev_fp) && validate_id(prev_fp, 128) {
@@ -634,18 +668,73 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
             };
             if let Ok(Some(item)) = db::get_item(TABLE_VAULTS, &old_idx_key, true) {
                 if json_get_str(&item.attributes_json, "vaultId").as_deref() == Some(vault_id.as_str()) {
-                    ops.push(db::TransactItem {
-                        table: TABLE_VAULTS.to_string(),
-                        op: db::WriteOp::Delete(old_idx_key),
-                    });
+                    extra_ops.push(db::WriteOp::Delete(old_idx_key));
                 }
             }
         }
     }
 
-    if db::transact_write(&ops).is_err() {
-        send_err(out, 500, "vault storage error");
-        return;
+    if extra_ops.is_empty() {
+        if let Err(err) = db::put_item(TABLE_VAULTS, &vault_item) {
+            let (st, msg) = db_write_err_response(&err);
+            send_err(out, st, msg);
+            return;
+        }
+    } else {
+        // Estimate DynamoDB TransactWriteItems 2x WCU cost; stay atomic whenever <= 10 WCU,
+        // and fall back to sequential 1x put_item/delete_item when rebinding/creating large vaults.
+        let vault_bytes = estimate_item_bytes(
+            &vault_item.pk,
+            vault_item.sk.as_deref(),
+            &vault_item.attributes_json,
+        );
+        let mut est_tx_wcu = vault_bytes.max(1).div_ceil(1024).saturating_mul(2);
+        for op in &extra_ops {
+            match op {
+                db::WriteOp::Put(it) => {
+                    let b = estimate_item_bytes(&it.pk, it.sk.as_deref(), &it.attributes_json);
+                    est_tx_wcu = est_tx_wcu.saturating_add(b.max(1).div_ceil(1024).saturating_mul(2));
+                }
+                db::WriteOp::Delete(_) => {
+                    est_tx_wcu = est_tx_wcu.saturating_add(2);
+                }
+            }
+        }
+        if est_tx_wcu <= 10 {
+            let mut ops: Vec<db::TransactItem> = Vec::with_capacity(1 + extra_ops.len());
+            ops.push(db::TransactItem {
+                table: TABLE_VAULTS.to_string(),
+                op: db::WriteOp::Put(vault_item),
+            });
+            for op in extra_ops {
+                ops.push(db::TransactItem {
+                    table: TABLE_VAULTS.to_string(),
+                    op,
+                });
+            }
+            if let Err(err) = db::transact_write(&ops) {
+                let (st, msg) = db_write_err_response(&err);
+                send_err(out, st, msg);
+                return;
+            }
+        } else {
+            if let Err(err) = db::put_item(TABLE_VAULTS, &vault_item) {
+                let (st, msg) = db_write_err_response(&err);
+                send_err(out, st, msg);
+                return;
+            }
+            for op in extra_ops {
+                let res = match op {
+                    db::WriteOp::Put(it) => db::put_item(TABLE_VAULTS, &it),
+                    db::WriteOp::Delete(k) => db::delete_item(TABLE_VAULTS, &k),
+                };
+                if let Err(err) = res {
+                    let (st, msg) = db_write_err_response(&err);
+                    send_err(out, st, msg);
+                    return;
+                }
+            }
+        }
     }
 
     let mut resp = String::from(r#"{"ok":true,"vaultId":""#);
@@ -795,6 +884,214 @@ fn handle_vault_delete(body: &str, out: ResponseOutparam) {
         return;
     }
     send_bytes(out, 200, "application/json; charset=utf-8", "no-store", br#"{"ok":true,"deleted":true}"#, false);
+}
+
+/// Mints a short-lived split-key browser session bound to an unlocked passkey vault.
+/// The server generates a CSPRNG `sessionToken` (only its SHA-256 hash is stored) and a
+/// server-held `wrapSecret` (never persisted in `sessionStorage`), so neither `sessionStorage`
+/// alone nor the server alone ever possesses the raw vault encryption key.
+fn handle_session_create(body: &str, out: ResponseOutparam) {
+    let Some(vault_id) = json_get_str(body, "vaultId").filter(|s| validate_id(s, 128)) else {
+        send_err(out, 400, "invalid vaultId");
+        return;
+    };
+    let Some(auth_token) = json_get_str(body, "authToken").filter(|t| !t.is_empty()) else {
+        send_err(out, 403, "unauthorized");
+        return;
+    };
+    let key = db::KeyValue { pk: prefixed("VAULT#", &vault_id), sk: Some("LATEST".to_string()) };
+    let existing = match db::get_item(TABLE_VAULTS, &key, true) {
+        Ok(Some(item)) => item,
+        Ok(None) => {
+            send_err(out, 403, "unauthorized");
+            return;
+        }
+        Err(_) => {
+            send_err(out, 500, "vault storage error");
+            return;
+        }
+    };
+    match verify_vault_auth(&existing.attributes_json, Some(&auth_token)) {
+        Ok(true) => {}
+        Ok(false) | Err(_) => {
+            send_err(out, 403, "unauthorized");
+            return;
+        }
+    }
+
+    let ttl_secs = json_get_u64(body, "ttlSeconds").unwrap_or(900).clamp(60, 7200);
+    let now_ms = server_now_ms();
+    let expires_at = now_ms.saturating_add(ttl_secs.saturating_mul(1000));
+
+    let sid_bytes = wasi_random::get_random_bytes(16);
+    let tok_bytes = wasi_random::get_random_bytes(32);
+    let wrap_bytes = wasi_random::get_random_bytes(32);
+    if sid_bytes.len() != 16 || tok_bytes.len() != 32 || wrap_bytes.len() != 32 {
+        send_err(out, 500, "entropy source unavailable");
+        return;
+    }
+    let session_id = bytes_to_hex(&sid_bytes);
+    let session_token = bytes_to_hex(&tok_bytes);
+    let wrap_secret = bytes_to_hex(&wrap_bytes);
+    let token_hash = sha256_hex(session_token.as_bytes());
+
+    let mut doc = String::from(r#"{"vaultId":""#);
+    push_json_escaped(&mut doc, &vault_id);
+    doc.push_str(r#"","tokenHash":""#);
+    doc.push_str(&token_hash);
+    doc.push_str(r#"","wrapSecret":""#);
+    doc.push_str(&wrap_secret);
+    doc.push_str(r#"","ttlSeconds":"#);
+    push_u64(&mut doc, ttl_secs);
+    doc.push_str(r#","expiresAt":"#);
+    push_u64(&mut doc, expires_at);
+    doc.push_str(r#","updatedAt":"#);
+    push_u64(&mut doc, now_ms);
+    doc.push('}');
+
+    let sess_item = db::Item {
+        pk: prefixed("SESS#", &session_id),
+        sk: Some("ACTIVE".to_string()),
+        attributes_json: doc,
+    };
+    if let Err(err) = db::put_item(TABLE_SESSIONS, &sess_item) {
+        let (st, msg) = db_write_err_response(&err);
+        send_err(out, st, msg);
+        return;
+    }
+
+    let mut resp = String::from(r#"{"ok":true,"sessionId":""#);
+    resp.push_str(&session_id);
+    resp.push_str(r#"","sessionToken":""#);
+    resp.push_str(&session_token);
+    resp.push_str(r#"","wrapSecret":""#);
+    resp.push_str(&wrap_secret);
+    resp.push_str(r#"","expiresAt":"#);
+    push_u64(&mut resp, expires_at);
+    resp.push('}');
+    send_bytes(out, 200, "application/json; charset=utf-8", "no-store", resp.as_bytes(), false);
+}
+
+/// Verifies a `sessionStorage` token against `solid:db` and returns the server-held `wrapSecret`
+/// needed to unwrap the tab's encrypted passkey session envelope without re-prompting WebAuthn.
+fn handle_session_resume(body: &str, out: ResponseOutparam) {
+    let Some(session_id) = json_get_str(body, "sessionId").filter(|s| validate_id(s, 64)) else {
+        send_err(out, 403, "session expired or invalid");
+        return;
+    };
+    let Some(session_token) = json_get_str(body, "sessionToken").filter(|t| !t.is_empty() && t.len() <= 128) else {
+        send_err(out, 403, "session expired or invalid");
+        return;
+    };
+    let sess_key = db::KeyValue {
+        pk: prefixed("SESS#", &session_id),
+        sk: Some("ACTIVE".to_string()),
+    };
+    let item = match db::get_item(TABLE_SESSIONS, &sess_key, true) {
+        Ok(Some(it)) => it,
+        Ok(None) => {
+            send_err(out, 403, "session expired or invalid");
+            return;
+        }
+        Err(_) => {
+            send_err(out, 500, "session storage error");
+            return;
+        }
+    };
+    let doc = &item.attributes_json;
+    let Some(stored_hash) = json_get_str(doc, "tokenHash").filter(|h| is_valid_sha256_hex(h)) else {
+        send_err(out, 403, "session expired or invalid");
+        return;
+    };
+    if !ct_eq_ascii_hex(&sha256_hex(session_token.as_bytes()), &stored_hash) {
+        send_err(out, 403, "session expired or invalid");
+        return;
+    }
+    let Some(vault_id) = json_get_str(doc, "vaultId").filter(|s| validate_id(s, 128)) else {
+        send_err(out, 403, "session expired or invalid");
+        return;
+    };
+    let Some(wrap_secret) = json_get_str(doc, "wrapSecret").filter(|s| is_valid_sha256_hex(s)) else {
+        send_err(out, 403, "session expired or invalid");
+        return;
+    };
+    let now_ms = server_now_ms();
+    let mut expires_at = json_get_u64(doc, "expiresAt").unwrap_or(0);
+    if now_ms >= expires_at {
+        let _ = db::delete_item(TABLE_SESSIONS, &sess_key);
+        send_err(out, 403, "session expired or invalid");
+        return;
+    }
+
+    // Slide expiry forward at most once per minute to conserve WCU while keeping active tabs alive.
+    let ttl_secs = json_get_u64(doc, "ttlSeconds").unwrap_or(900).clamp(60, 7200);
+    let updated_at = json_get_u64(doc, "updatedAt").unwrap_or(0);
+    if now_ms.saturating_sub(updated_at) >= 60_000 {
+        let new_exp = now_ms.saturating_add(ttl_secs.saturating_mul(1000));
+        let mut refreshed = String::from(r#"{"vaultId":""#);
+        push_json_escaped(&mut refreshed, &vault_id);
+        refreshed.push_str(r#"","tokenHash":""#);
+        refreshed.push_str(&stored_hash);
+        refreshed.push_str(r#"","wrapSecret":""#);
+        refreshed.push_str(&wrap_secret);
+        refreshed.push_str(r#"","ttlSeconds":"#);
+        push_u64(&mut refreshed, ttl_secs);
+        refreshed.push_str(r#","expiresAt":"#);
+        push_u64(&mut refreshed, new_exp);
+        refreshed.push_str(r#","updatedAt":"#);
+        push_u64(&mut refreshed, now_ms);
+        refreshed.push('}');
+        let _ = db::put_item(
+            TABLE_SESSIONS,
+            &db::Item {
+                pk: sess_key.pk,
+                sk: sess_key.sk,
+                attributes_json: refreshed,
+            },
+        );
+        expires_at = new_exp;
+    }
+
+    let mut resp = String::from(r#"{"ok":true,"vaultId":""#);
+    push_json_escaped(&mut resp, &vault_id);
+    resp.push_str(r#"","wrapSecret":""#);
+    resp.push_str(&wrap_secret);
+    resp.push_str(r#"","expiresAt":"#);
+    push_u64(&mut resp, expires_at);
+    resp.push('}');
+    send_bytes(out, 200, "application/json; charset=utf-8", "no-store", resp.as_bytes(), false);
+}
+
+/// Immediately destroys a server-side session wrapping secret on lock/logout.
+fn handle_session_revoke(body: &str, out: ResponseOutparam) {
+    let Some(session_id) = json_get_str(body, "sessionId").filter(|s| validate_id(s, 64)) else {
+        send_bytes(out, 200, "application/json; charset=utf-8", "no-store", br#"{"ok":true,"revoked":false}"#, false);
+        return;
+    };
+    let Some(session_token) = json_get_str(body, "sessionToken").filter(|t| !t.is_empty() && t.len() <= 128) else {
+        send_bytes(out, 200, "application/json; charset=utf-8", "no-store", br#"{"ok":true,"revoked":false}"#, false);
+        return;
+    };
+    let sess_key = db::KeyValue {
+        pk: prefixed("SESS#", &session_id),
+        sk: Some("ACTIVE".to_string()),
+    };
+    let mut revoked = false;
+    if let Ok(Some(item)) = db::get_item(TABLE_SESSIONS, &sess_key, true) {
+        if let Some(stored_hash) = json_get_str(&item.attributes_json, "tokenHash").filter(|h| is_valid_sha256_hex(h)) {
+            if ct_eq_ascii_hex(&sha256_hex(session_token.as_bytes()), &stored_hash) {
+                if db::delete_item(TABLE_SESSIONS, &sess_key).is_ok() {
+                    revoked = true;
+                }
+            }
+        }
+    }
+    let body_bytes: &[u8] = if revoked {
+        br#"{"ok":true,"revoked":true}"#
+    } else {
+        br#"{"ok":true,"revoked":false}"#
+    };
+    send_bytes(out, 200, "application/json; charset=utf-8", "no-store", body_bytes, false);
 }
 
 fn is_wc_relay_path(path: &str) -> bool {

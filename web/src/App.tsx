@@ -51,10 +51,18 @@ import {
 } from "./crypto/fortitude";
 import {
   authenticateWithPasskey,
+  confirmPasskeyAction,
   createPasskeyWithPrf,
+  decryptVaultWithPassphrase,
+  decryptVaultWithPrf,
   deriveCloudAuth,
   encryptVaultWithPassphrase,
   encryptVaultWithPrf,
+  fromBase64Url,
+  toBase64Url,
+  unwrapSessionSecrets,
+  wrapSessionSecrets,
+  type SessionSecretsPlaintext,
   type VaultPayload,
 } from "./crypto/passkey";
 import { DEFAULT_NETWORKS, findNetwork, type NetworkConfig } from "./services/networks";
@@ -83,7 +91,19 @@ import {
 import { clearVolatileFrc34Cache, detectFortTokenMetadata } from "./services/frc34";
 import { clearVolatileNoteSyncCache } from "./services/noteSyncCache";
 import { DEFAULT_FORT_TFRC20_ADDR, getTokensForChain, type TokenConfig } from "./services/tokens";
-import { deleteEncryptedVaultFromCloud, pushEncryptedVaultToCloud } from "./services/vaultApi";
+import {
+  clearSessionStorageRecord,
+  createApiSession,
+  deleteEncryptedVaultFromCloud,
+  fetchEncryptedVaultFromCloud,
+  loadLocalVaultRecord,
+  loadSessionStorageRecord,
+  pushEncryptedVaultToCloud,
+  reconcileVaultRecords,
+  resumeApiSession,
+  revokeApiSession,
+  saveSessionStorageRecord,
+} from "./services/vaultApi";
 import {
   clearWcSessions,
   DEFAULT_WC_METHODS,
@@ -156,6 +176,12 @@ export const App: React.FC = () => {
 
   const theme = useTheme();
   const [session, setSession] = useState<UnlockedSession | null>(null);
+  const [sessionRestoring, setSessionRestoring] = useState<boolean>(
+    () => typeof window !== "undefined" && Boolean(loadSessionStorageRecord())
+  );
+  const latestSessionRef = useRef<UnlockedSession | null>(null);
+  latestSessionRef.current = session;
+  const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [pendingWcUri, setPendingWcUri] = useState<string | null>(() => {
     if (typeof window === "undefined") return null;
     return extractWcUriFromLocation(window.location).uri;
@@ -331,9 +357,183 @@ export const App: React.FC = () => {
     };
   }, [derivedAccounts]);
 
+  const establishBrowserSession = useCallback(async (unlocked: UnlockedSession) => {
+    const prevStored = loadSessionStorageRecord();
+    const ttlMinutes = Math.min(
+      120,
+      Math.max(1, Math.floor(unlocked.payload.autoLockMinutes ?? DEFAULT_AUTO_LOCK_MINUTES))
+    );
+    const created = await createApiSession({
+      vaultId: unlocked.vaultId,
+      authToken: unlocked.authToken,
+      ttlSeconds: ttlMinutes * 60,
+    });
+    if (!created) return;
+    const secrets: SessionSecretsPlaintext = {
+      ...(unlocked.prfSecret ? { prfSecretB64: toBase64Url(unlocked.prfSecret) } : {}),
+      ...(unlocked.passphrase ? { passphrase: unlocked.passphrase } : {}),
+      ...(unlocked.passphraseSaltB64 ? { passphraseSaltB64: unlocked.passphraseSaltB64 } : {}),
+      authToken: unlocked.authToken,
+      authHash: unlocked.authHash,
+    };
+    const wrappedSession = await wrapSessionSecrets(
+      secrets,
+      created.wrapSecret,
+      created.sessionToken,
+      created.sessionId
+    );
+    saveSessionStorageRecord({
+      version: 1,
+      sessionId: created.sessionId,
+      sessionToken: created.sessionToken,
+      vaultId: unlocked.vaultId,
+      credentialId: unlocked.credentialId,
+      wrappedSession,
+      expiresAt: created.expiresAt,
+    });
+    if (prevStored && prevStored.sessionId !== created.sessionId) {
+      void revokeApiSession({
+        sessionId: prevStored.sessionId,
+        sessionToken: prevStored.sessionToken,
+      });
+    }
+  }, []);
+
+  const handleSessionUnlocked = useCallback(
+    (unlocked: UnlockedSession) => {
+      latestSessionRef.current = unlocked;
+      setSession(unlocked);
+      void establishBrowserSession(unlocked);
+    },
+    [establishBrowserSession]
+  );
+
+  // Resume split-key API-backed sessionStorage login on reload without storing raw keys in sessionStorage.
+  useEffect(() => {
+    const stored = loadSessionStorageRecord();
+    if (!stored) {
+      setSessionRestoring(false);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        if (stored.expiresAt && Date.now() >= stored.expiresAt) {
+          clearSessionStorageRecord();
+          void revokeApiSession({
+            sessionId: stored.sessionId,
+            sessionToken: stored.sessionToken,
+          });
+          return;
+        }
+        const resumed = await resumeApiSession({
+          sessionId: stored.sessionId,
+          sessionToken: stored.sessionToken,
+        });
+        if (!resumed || resumed.vaultId !== stored.vaultId) {
+          clearSessionStorageRecord();
+          return;
+        }
+        const secrets = await unwrapSessionSecrets(
+          stored.wrappedSession,
+          resumed.wrapSecret,
+          stored.sessionToken,
+          stored.sessionId
+        );
+        const cloudRec = await fetchEncryptedVaultFromCloud({
+          vaultId: stored.vaultId,
+          credentialId: stored.credentialId,
+          authToken: secrets.authToken,
+        });
+        const localRec = loadLocalVaultRecord();
+        const { record: rec, needsCloudPush } = reconcileVaultRecords(
+          cloudRec,
+          localRec,
+          stored.credentialId
+        );
+        if (!rec) {
+          clearSessionStorageRecord();
+          return;
+        }
+        const prfSecret = secrets.prfSecretB64 ? fromBase64Url(secrets.prfSecretB64) : undefined;
+        let payload: VaultPayload;
+        if (prfSecret) {
+          payload = await decryptVaultWithPrf(rec.envelope, prfSecret);
+        } else if (secrets.passphrase) {
+          payload = await decryptVaultWithPassphrase(rec.envelope, secrets.passphrase);
+        } else {
+          clearSessionStorageRecord();
+          return;
+        }
+        let cloudSynced = !needsCloudPush;
+        if (needsCloudPush) {
+          const reEnvelope = prfSecret
+            ? await encryptVaultWithPrf(payload, prfSecret)
+            : await encryptVaultWithPassphrase(
+                payload,
+                secrets.passphrase ?? "",
+                secrets.passphraseSaltB64 ?? rec.envelope.saltB64
+              );
+          const pushed = await pushEncryptedVaultToCloud({
+            vaultId: rec.vaultId,
+            credentialId: stored.credentialId,
+            seedFingerprint: computeSeedFingerprint(payload.mnemonic),
+            authHash: secrets.authHash,
+            authToken: secrets.authToken,
+            envelope: reEnvelope,
+            updatedAt: Math.max(Date.now(), rec.updatedAt || payload.updatedAt || 0),
+          });
+          cloudSynced = pushed.synced;
+        }
+        if (cancelled) {
+          prfSecret?.fill(0);
+          return;
+        }
+        saveSessionStorageRecord({ ...stored, expiresAt: resumed.expiresAt });
+        const restored: UnlockedSession = {
+          vaultId: rec.vaultId,
+          credentialId: stored.credentialId,
+          prfSecret,
+          passphrase: secrets.passphrase,
+          passphraseSaltB64: secrets.passphraseSaltB64 ?? rec.envelope.saltB64,
+          authToken: secrets.authToken,
+          authHash: secrets.authHash,
+          payload,
+          cloudSynced,
+        };
+        latestSessionRef.current = restored;
+        setSession(restored);
+      } catch {
+        clearSessionStorageRecord();
+      } finally {
+        if (!cancelled) setSessionRestoring(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const authorizeDestructiveAction = useCallback(async (_actionLabel: string): Promise<void> => {
+    const cur = latestSessionRef.current;
+    if (!cur) {
+      throw new Error("Honeypot is locked. Unlock with your Passkey first.");
+    }
+    await confirmPasskeyAction(cur.credentialId, cur.prfSecret);
+  }, []);
+
   const lockWallet = useCallback(
     (reason?: string) => {
-      session?.prfSecret?.fill(0);
+      const storedSess = loadSessionStorageRecord();
+      clearSessionStorageRecord();
+      if (storedSess) {
+        void revokeApiSession({
+          sessionId: storedSess.sessionId,
+          sessionToken: storedSess.sessionToken,
+        });
+      }
+      latestSessionRef.current?.prfSecret?.fill(0);
+      latestSessionRef.current = null;
       zeroizeDerivedAccounts(derivedAccounts);
       clearVolatileNoteSyncCache();
       clearVolatileFrc34Cache();
@@ -344,7 +544,7 @@ export const App: React.FC = () => {
       setSession(null);
       if (reason) flash(reason);
     },
-    [session, derivedAccounts, flash]
+    [derivedAccounts, flash]
   );
 
   // Configurable inactivity auto-lock (default 15 minutes — [HP-09]).
@@ -437,34 +637,62 @@ export const App: React.FC = () => {
     };
   }, [activeNetwork.kind, activeAccount?.fortitude]);
 
-  // Persist encrypted vault to localStorage + cloud backup on every state mutation
+  // Persist encrypted vault to localStorage + cloud backup on every state mutation.
+  // Serialized via `persistQueueRef` and `latestSessionRef` so rapid updates never race or drop fields.
   const persistPayload = useCallback(
-    async (next: VaultPayload) => {
-      if (!session) return;
-      const stamped = { ...next, updatedAt: Date.now() };
-      const envelope = session.prfSecret
-        ? await encryptVaultWithPrf(stamped, session.prfSecret)
-        : await encryptVaultWithPassphrase(
-            stamped,
-            session.passphrase ?? "",
-            session.passphraseSaltB64
-          );
+    async (nextOrUpdater: VaultPayload | ((prev: VaultPayload) => VaultPayload)) => {
+      const cur = latestSessionRef.current;
+      if (!cur) return;
+      const prevAutoLock = cur.payload.autoLockMinutes;
+      const rawNext =
+        typeof nextOrUpdater === "function" ? nextOrUpdater(cur.payload) : nextOrUpdater;
+      const stamped: VaultPayload = {
+        ...rawNext,
+        activity: (rawNext.activity ?? []).slice(0, 60),
+        updatedAt: Math.max(Date.now(), (cur.payload.updatedAt || 0) + 1),
+      };
+      const nextSession: UnlockedSession = { ...cur, payload: stamped };
+      latestSessionRef.current = nextSession;
+      setSession(nextSession);
 
-      const seedFingerprint = computeSeedFingerprint(stamped.mnemonic);
-      setSession((prev) => (prev ? { ...prev, payload: stamped } : null));
+      const job = persistQueueRef.current.then(async () => {
+        const active = latestSessionRef.current;
+        if (!active || active.vaultId !== cur.vaultId) return;
+        const envelope = active.prfSecret
+          ? await encryptVaultWithPrf(stamped, active.prfSecret)
+          : await encryptVaultWithPassphrase(
+              stamped,
+              active.passphrase ?? "",
+              active.passphraseSaltB64
+            );
 
-      const sync = await pushEncryptedVaultToCloud({
-        vaultId: session.vaultId,
-        credentialId: session.credentialId,
-        seedFingerprint,
-        authHash: session.authHash,
-        authToken: session.authToken,
-        envelope,
-        updatedAt: stamped.updatedAt,
+        const seedFingerprint = computeSeedFingerprint(stamped.mnemonic);
+        const sync = await pushEncryptedVaultToCloud({
+          vaultId: active.vaultId,
+          credentialId: active.credentialId,
+          seedFingerprint,
+          authHash: active.authHash,
+          authToken: active.authToken,
+          envelope,
+          updatedAt: stamped.updatedAt,
+        });
+        setSession((prev) => {
+          if (!prev || prev.vaultId !== active.vaultId) return prev;
+          const updated = { ...prev, cloudSynced: sync.synced };
+          latestSessionRef.current = updated;
+          return updated;
+        });
+        if (!sync.synced) {
+          flash(`Saved locally — cloud sync failed (${sync.error || "retry needed"}).`);
+        }
+        if (stamped.autoLockMinutes !== prevAutoLock) {
+          void establishBrowserSession({ ...active, payload: stamped, cloudSynced: sync.synced });
+        }
       });
-      setSession((prev) => (prev ? { ...prev, cloudSynced: sync.synced } : null));
+      persistQueueRef.current = job.catch(() => {});
+      await job;
     },
-    [session]
+    [establishBrowserSession, flash]
   );
 
   // Fetch balances + USD prices when account or network changes (`[C2]` preserves last-known
@@ -535,9 +763,12 @@ export const App: React.FC = () => {
   }, [session?.vaultId]);
 
   const handleRebindPasskey = async (passkeyName?: string) => {
-    if (!session) return;
-    const oldVaultId = session.vaultId;
-    const oldAuthToken = session.authToken;
+    const cur = latestSessionRef.current;
+    if (!cur) return;
+    // Require current Passkey verification before rotating/replacing the vault Passkey.
+    await authorizeDestructiveAction("Rebind passkey");
+    const oldVaultId = cur.vaultId;
+    const oldAuthToken = cur.authToken;
     const reg = await createPasskeyWithPrf(passkeyName || "Honeypot Wallet");
     let prf = reg.prfSecret;
     if (!prf && reg.prfSupported) {
@@ -547,8 +778,12 @@ export const App: React.FC = () => {
     if (!prf) throw new Error("New passkey did not return WebAuthn PRF output.");
     const { authToken, authHash } = await deriveCloudAuth(prf);
     const vaultId = `hp_${reg.credentialId.slice(0, 24)}`;
-    const envelope = await encryptVaultWithPrf(session.payload, prf);
-    const seedFingerprint = computeSeedFingerprint(session.payload.mnemonic);
+    const stampedPayload = {
+      ...cur.payload,
+      updatedAt: Math.max(Date.now(), (cur.payload.updatedAt || 0) + 1),
+    };
+    const envelope = await encryptVaultWithPrf(stampedPayload, prf);
+    const seedFingerprint = computeSeedFingerprint(stampedPayload.mnemonic);
     const sync = await pushEncryptedVaultToCloud({
       vaultId,
       credentialId: reg.credentialId,
@@ -557,23 +792,26 @@ export const App: React.FC = () => {
       authToken,
       previousAuthToken: oldAuthToken,
       envelope,
-      updatedAt: Date.now(),
+      updatedAt: stampedPayload.updatedAt,
     });
     if (sync.synced && oldVaultId && oldVaultId !== vaultId && oldAuthToken) {
       await deleteEncryptedVaultFromCloud({ vaultId: oldVaultId, authToken: oldAuthToken }).catch(
         () => {}
       );
     }
-    session.prfSecret?.fill(0);
-    setSession({
+    cur.prfSecret?.fill(0);
+    const nextUnlocked: UnlockedSession = {
       vaultId,
       credentialId: reg.credentialId,
       prfSecret: prf,
       authToken,
       authHash,
-      payload: session.payload,
+      payload: stampedPayload,
       cloudSynced: sync.synced,
-    });
+    };
+    latestSessionRef.current = nextUnlocked;
+    setSession(nextUnlocked);
+    void establishBrowserSession(nextUnlocked);
   };
 
   // Handle confirmed E2E WalletConnect request in Wallet tab
@@ -613,6 +851,10 @@ export const App: React.FC = () => {
         );
       }
     };
+
+    if (req.method !== "wallet_switchEthereumChain") {
+      await authorizeDestructiveAction(`Approve ${req.method} for ${req.peer.name}`);
+    }
 
     if (req.method === "fort_signTransaction") {
       if (!activeAccount.fortitude) throw new Error("Active account has no Fortitude key.");
@@ -778,7 +1020,7 @@ export const App: React.FC = () => {
         throw new Error(`Chain ${found.caip2} is not authorized in this WalletConnect session.`);
       }
       targetNet = found;
-      await persistPayload({ ...session.payload, activeChainKey: found.key });
+      await persistPayload((prev) => ({ ...prev, activeChainKey: found.key }));
       result = null;
     } else if (req.method === "eth_sendTransaction") {
       targetNet = findNetwork(req.chainId, allNetworks);
@@ -852,28 +1094,28 @@ export const App: React.FC = () => {
     }
 
     await wcRef.current.respondToRequest(req, { result });
-    await persistPayload({
-      ...session.payload,
+    await persistPayload((prev) => ({
+      ...prev,
       activity: [
         {
           id: `wc_${Date.now()}`,
           ts: Date.now(),
-          chainKey: targetNet.key,
-          chainName: targetNet.shortName,
+          chainKey: targetNet!.key,
+          chainName: targetNet!.shortName,
           type: "wc" as const,
           summary: `${req.peer.name}: ${req.method}`,
           amount: "",
-          symbol: targetNet.symbol,
+          symbol: targetNet!.symbol,
           from:
-            targetNet.kind === "fortitude"
+            targetNet!.kind === "fortitude"
               ? activeAccount.fortitude?.address ?? ""
               : activeAccount.evmAddress ?? "",
           txHash: typeof result === "string" ? result : undefined,
           status: "confirmed" as const,
         },
-        ...session.payload.activity,
-      ].slice(0, 80),
-    });
+        ...prev.activity,
+      ].slice(0, 60),
+    }));
     popRequest();
     flash(`Confirmed ${req.method} for ${req.peer.name}`);
   };
@@ -889,14 +1131,13 @@ export const App: React.FC = () => {
         derivedAccounts={derivedAccounts}
         allNetworks={allNetworks}
         onLock={() => lockWallet("Honeypot bridge locked.")}
+        onAuthorizeAction={authorizeDestructiveAction}
         onSelectAccount={(accountId) => {
-          if (!session) return;
-          void persistPayload({ ...session.payload, activeAccountId: accountId });
+          void persistPayload((prev) => ({ ...prev, activeAccountId: accountId }));
         }}
         onRecordActivity={(entry) => {
-          if (!session) return;
-          void persistPayload({
-            ...session.payload,
+          void persistPayload((prev) => ({
+            ...prev,
             activity: [
               {
                 id: `bridge_${Date.now()}`,
@@ -911,18 +1152,59 @@ export const App: React.FC = () => {
                 txHash: entry.txHash,
                 status: "confirmed" as const,
               },
-              ...session.payload.activity,
-            ].slice(0, 80),
-          });
+              ...prev.activity,
+            ].slice(0, 60),
+          }));
         }}
       >
-        <Onboarding onUnlocked={setSession} pendingWcUri={pendingWcUri} />
+        <Onboarding onUnlocked={handleSessionUnlocked} pendingWcUri={pendingWcUri} />
       </OracleBridgePanel>
     );
   }
 
+  if (sessionRestoring && !session) {
+    return (
+      <div className="hp-shell">
+        <header className="hp-site-header">
+          <div className="hp-site-header-inner">
+            <div className="hp-header-left">
+              <a className="hp-brand" href="/">
+                <img src="/logo.png" alt="Honeypot" />
+                <span className="hp-brand-name">Honeypot</span>
+              </a>
+              <nav className="hp-site-nav" aria-label="Fortitude ecosystem">
+                <a href="https://fortitude.grexie.com/">Fortitude</a>
+                <a href="https://fortscan.grexie.com/">Explorer</a>
+                <a href="https://grants.fortitude.grexie.com/">Grants</a>
+                <a href="https://vesting.fortitude.grexie.com/">Vesting</a>
+              </nav>
+            </div>
+            <div className="hp-header-actions">
+              <button
+                type="button"
+                className="hp-theme-btn"
+                onClick={theme.toggle}
+                title={theme.title}
+                aria-label={theme.title}
+              >
+                {theme.resolved === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+              </button>
+            </div>
+          </div>
+        </header>
+        <main className="hp-main">
+          <div className="hp-wallet-card hp-onboard" style={{ textAlign: "center", padding: "36px 24px" }}>
+            <img src="/logo.png" alt="Honeypot logo" className="hp-onboard-logo" />
+            <h1>Honeypot Wallet</h1>
+            <p className="tagline">Restoring your encrypted passkey session…</p>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
   if (!session || !activeAccount) {
-    return <Onboarding onUnlocked={setSession} pendingWcUri={pendingWcUri} />;
+    return <Onboarding onUnlocked={handleSessionUnlocked} pendingWcUri={pendingWcUri} />;
   }
 
   const activeAddress =
@@ -1014,8 +1296,8 @@ export const App: React.FC = () => {
               owner_tag_hex: recipientToCopy,
             });
       flash(res.message || `Dripped private testnet ${asset}!`);
-      await persistPayload({
-        ...session.payload,
+      await persistPayload((prev) => ({
+        ...prev,
         activity: [
           {
             id: `faucet_${Date.now()}`,
@@ -1030,9 +1312,9 @@ export const App: React.FC = () => {
             txHash: res.tx_hash,
             status: "confirmed" as const,
           },
-          ...session.payload.activity,
-        ].slice(0, 80),
-      });
+          ...prev.activity,
+        ].slice(0, 60),
+      }));
       setTimeout(() => void refreshBalances(), 2000);
     } catch (e: any) {
       const msg = e?.message || "";
@@ -1051,11 +1333,11 @@ export const App: React.FC = () => {
       {/* Unified Fortitude Ecosystem Top Header */}
       <header className="hp-site-header">
         <div className="hp-site-header-inner">
-          <div style={{ display: "flex", alignItems: "center", gap: 24 }}>
-            <div className="hp-brand">
+          <div className="hp-header-left">
+            <a className="hp-brand" href="/" onClick={(e) => e.preventDefault()}>
               <img src="/logo.png" alt="Honeypot" />
               <span className="hp-brand-name">Honeypot</span>
-            </div>
+            </a>
             <nav className="hp-site-nav" aria-label="Fortitude ecosystem">
               <a href="https://fortitude.grexie.com/">Fortitude</a>
               <a href="https://fortscan.grexie.com/">Explorer</a>
@@ -1064,7 +1346,7 @@ export const App: React.FC = () => {
             </nav>
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div className="hp-header-actions">
             <button
               className="hp-pill-btn"
               onClick={() => setShowWcModal(true)}
@@ -1085,10 +1367,17 @@ export const App: React.FC = () => {
 
             <button
               className="hp-icon-btn"
-              title={session.cloudSynced ? "Encrypted Cloud Backup Synced" : "Seed & Cloud Vault"}
+              title={
+                session.cloudSynced
+                  ? "Encrypted Cloud Backup Synced"
+                  : "Local Cache Only — Click to retry cloud backup sync"
+              }
               onClick={() => setShowSeedVault(true)}
             >
-              <Cloud size={15} color={session.cloudSynced ? "var(--success)" : "currentColor"} />
+              <Cloud
+                size={15}
+                color={session.cloudSynced ? "var(--success)" : "var(--honey)"}
+              />
             </button>
 
             <button
@@ -1338,10 +1627,16 @@ export const App: React.FC = () => {
                         // Keep manual FRC-20 defaults if contract metadata probe fails
                       }
                     }
-                    await persistPayload({
-                      ...session.payload,
+                    await persistPayload((prev) => ({
+                      ...prev,
                       customTokens: [
-                        ...session.payload.customTokens,
+                        ...prev.customTokens.filter(
+                          (t) =>
+                            !(
+                              t.chainKey === activeNetwork.key &&
+                              t.address.toLowerCase() === addr.toLowerCase()
+                            )
+                        ),
                         {
                           chainKey: activeNetwork.key,
                           address: addr,
@@ -1352,7 +1647,7 @@ export const App: React.FC = () => {
                           ...(finalIconUrl ? { iconUrl: finalIconUrl } : {}),
                         },
                       ],
-                    });
+                    }));
                     setCustomTokAddr("");
                     setCustomTokSym("");
                     setCustomTokDec("18");
@@ -1446,9 +1741,10 @@ export const App: React.FC = () => {
               account={activeAccount}
               balances={balances}
               customTokens={session.payload.customTokens}
+              onAuthorizeAction={authorizeDestructiveAction}
               onTxSubmitted={async (rec) => {
-                await persistPayload({
-                  ...session.payload,
+                await persistPayload((prev) => ({
+                  ...prev,
                   activity: [
                     {
                       id: `tx_${Date.now()}`,
@@ -1463,9 +1759,9 @@ export const App: React.FC = () => {
                       txHash: rec.txHash,
                       status: "confirmed" as const,
                     },
-                    ...session.payload.activity,
-                  ].slice(0, 80),
-                });
+                    ...prev.activity,
+                  ].slice(0, 60),
+                }));
                 flash(`${rec.summary} broadcast!`);
                 setTimeout(() => void refreshBalances(), 3000);
               }}
@@ -1540,10 +1836,10 @@ export const App: React.FC = () => {
                 <IosSwitch
                   checked={session.payload.showTestnets}
                   onChange={(checked) =>
-                    void persistPayload({
-                      ...session.payload,
+                    void persistPayload((prev) => ({
+                      ...prev,
                       showTestnets: checked,
-                    })
+                    }))
                   }
                   label="Show test networks"
                 />
@@ -1573,10 +1869,10 @@ export const App: React.FC = () => {
                       return;
                     }
                     const key = `custom-${cid}-${Date.now()}`;
-                    await persistPayload({
-                      ...session.payload,
+                    await persistPayload((prev) => ({
+                      ...prev,
                       customNetworks: [
-                        ...session.payload.customNetworks,
+                        ...prev.customNetworks,
                         {
                           key,
                           name: customNetName.trim(),
@@ -1589,7 +1885,7 @@ export const App: React.FC = () => {
                         },
                       ],
                       activeChainKey: key,
-                    });
+                    }));
                     setShowAddNet(false);
                     setShowNetworks(false);
                   }}
@@ -1655,7 +1951,7 @@ export const App: React.FC = () => {
                         background: selected ? "rgba(245,166,35,0.1)" : "rgba(255,255,255,0.025)",
                       }}
                       onClick={async () => {
-                        await persistPayload({ ...session.payload, activeChainKey: net.key });
+                        await persistPayload((prev) => ({ ...prev, activeChainKey: net.key }));
                         setShowNetworks(false);
                       }}
                     >
@@ -1687,53 +1983,55 @@ export const App: React.FC = () => {
         <AccountsModal
           accounts={derivedAccounts}
           activeAccountId={activeAccount.id}
-          onSelect={(id) => void persistPayload({ ...session.payload, activeAccountId: id })}
+          onSelect={(id) => void persistPayload((prev) => ({ ...prev, activeAccountId: id }))}
           onCreateAccount={(label, customEvmPath) => {
-            const primaryIndices = session.payload.accounts
-              .filter((a) => a.source === (session.payload.wordCount === 24 ? "primary24" : "legacy12"))
-              .map((a) => a.index);
-            const nextIdx = primaryIndices.length ? Math.max(...primaryIndices) + 1 : 0;
-            const src = session.payload.wordCount === 24 ? "primary24" : "legacy12";
-            void persistPayload({
-              ...session.payload,
-              accounts: [
-                ...session.payload.accounts,
-                { index: nextIdx, label, source: src, customEvmPath },
-              ],
-              activeAccountId: `${src}:${nextIdx}`,
+            void persistPayload((prev) => {
+              const src = prev.wordCount === 24 ? "primary24" : "legacy12";
+              const primaryIndices = prev.accounts
+                .filter((a) => a.source === src && !a.legacyId)
+                .map((a) => a.index);
+              const nextIdx = primaryIndices.length ? Math.max(...primaryIndices) + 1 : 0;
+              return {
+                ...prev,
+                accounts: [
+                  ...prev.accounts,
+                  { index: nextIdx, label, source: src, customEvmPath },
+                ],
+                activeAccountId: `${src}:${nextIdx}`,
+              };
             });
             flash(`Derived ${label} (EVM + Fortitude BIP-44) & synced backup.`);
           }}
           onImportEvmKey={(label, privateKeyHex) => {
             const id = `evm_${Date.now()}`;
-            void persistPayload({
-              ...session.payload,
+            void persistPayload((prev) => ({
+              ...prev,
               importedKeys: [
-                ...(session.payload.importedKeys ?? []),
+                ...(prev.importedKeys ?? []),
                 { id, label, kind: "evm", privateKeyHex, importedAt: Date.now() },
               ],
               activeAccountId: `imp_evm:${id}`,
-            });
+            }));
             flash(`Imported EVM key "${label}" into encrypted vault.`);
           }}
           onImportFortKey={(label, keyHex) => {
             const id = `fort_${Date.now()}`;
-            void persistPayload({
-              ...session.payload,
+            void persistPayload((prev) => ({
+              ...prev,
               importedKeys: [
-                ...(session.payload.importedKeys ?? []),
+                ...(prev.importedKeys ?? []),
                 { id, label, kind: "fortitude", privateKeyHex: keyHex, importedAt: Date.now() },
               ],
               activeAccountId: `imp_fort:${id}`,
-            });
+            }));
             flash(`Imported Fortitude key "${label}" into encrypted vault.`);
           }}
           onImportSeedWallet={(label, mnemonic, wordCount) => {
             const id = `seed_${Date.now()}`;
-            void persistPayload({
-              ...session.payload,
+            void persistPayload((prev) => ({
+              ...prev,
               importedWallets: [
-                ...(session.payload.importedWallets ?? []),
+                ...(prev.importedWallets ?? []),
                 {
                   id,
                   label,
@@ -1744,49 +2042,94 @@ export const App: React.FC = () => {
                 },
               ],
               activeAccountId: `imp_seed:${id}:0`,
-            });
+            }));
             flash(`Imported ${wordCount}-word seed wallet "${label}" (EVM + Fortitude).`);
           }}
-          onDeleteAccount={(acct) => {
+          onRenameAccount={(acct, newLabel) => {
+            const clean = newLabel.trim().slice(0, 80);
+            if (!clean) return;
+            void persistPayload((prev) => {
+              if (acct.source === "imported-evm" || acct.source === "imported-fort") {
+                return {
+                  ...prev,
+                  importedKeys: (prev.importedKeys ?? []).map((k) =>
+                    k.id === acct.walletId ? { ...k, label: clean } : k
+                  ),
+                };
+              }
+              if (acct.source === "imported-seed") {
+                return {
+                  ...prev,
+                  importedWallets: (prev.importedWallets ?? []).map((w) =>
+                    w.id === acct.walletId ? { ...w, label: clean } : w
+                  ),
+                };
+              }
+              if (acct.source === "legacy12" && acct.walletId) {
+                return {
+                  ...prev,
+                  accounts: prev.accounts.map((a) =>
+                    a.source === "legacy12" && a.legacyId === acct.walletId && a.index === acct.index
+                      ? { ...a, label: clean }
+                      : a
+                  ),
+                };
+              }
+              return {
+                ...prev,
+                accounts: prev.accounts.map((a) =>
+                  a.source === acct.source && !a.legacyId && a.index === acct.index
+                    ? { ...a, label: clean }
+                    : a
+                ),
+              };
+            });
+            flash(`Renamed account to "${clean}".`);
+          }}
+          onDeleteAccount={async (acct) => {
+            await authorizeDestructiveAction(`Delete account "${acct.label}"`);
             const remaining = derivedAccounts.filter((a) => a.id !== acct.id);
-            const nextActiveId =
-              session.payload.activeAccountId === acct.id
-                ? remaining[0]?.id ?? "primary24:0"
-                : session.payload.activeAccountId;
+            await persistPayload((prev) => {
+              const nextActiveId =
+                prev.activeAccountId === acct.id
+                  ? remaining[0]?.id ?? "primary24:0"
+                  : prev.activeAccountId;
 
-            if (acct.source === "imported-evm" || acct.source === "imported-fort") {
-              void persistPayload({
-                ...session.payload,
-                importedKeys: (session.payload.importedKeys ?? []).filter(
-                  (k) => k.id !== acct.walletId
-                ),
-                activeAccountId: nextActiveId,
-              });
-            } else if (acct.source === "imported-seed") {
-              void persistPayload({
-                ...session.payload,
-                importedWallets: (session.payload.importedWallets ?? []).filter(
-                  (w) => w.id !== acct.walletId
-                ),
-                activeAccountId: nextActiveId,
-              });
-            } else if (acct.source === "legacy12" && acct.walletId) {
-              void persistPayload({
-                ...session.payload,
-                accounts: session.payload.accounts.filter(
-                  (a) => !(a.source === "legacy12" && a.legacyId === acct.walletId && a.index === acct.index)
-                ),
-                activeAccountId: nextActiveId,
-              });
-            } else {
-              void persistPayload({
-                ...session.payload,
-                accounts: session.payload.accounts.filter(
+              if (acct.source === "imported-evm" || acct.source === "imported-fort") {
+                return {
+                  ...prev,
+                  importedKeys: (prev.importedKeys ?? []).filter(
+                    (k) => k.id !== acct.walletId
+                  ),
+                  activeAccountId: nextActiveId,
+                };
+              }
+              if (acct.source === "imported-seed") {
+                return {
+                  ...prev,
+                  importedWallets: (prev.importedWallets ?? []).filter(
+                    (w) => w.id !== acct.walletId
+                  ),
+                  activeAccountId: nextActiveId,
+                };
+              }
+              if (acct.source === "legacy12" && acct.walletId) {
+                return {
+                  ...prev,
+                  accounts: prev.accounts.filter(
+                    (a) => !(a.source === "legacy12" && a.legacyId === acct.walletId && a.index === acct.index)
+                  ),
+                  activeAccountId: nextActiveId,
+                };
+              }
+              return {
+                ...prev,
+                accounts: prev.accounts.filter(
                   (a) => !(a.source === acct.source && !a.legacyId && a.index === acct.index)
                 ),
                 activeAccountId: nextActiveId,
-              });
-            }
+              };
+            });
             flash(`Deleted account "${acct.label}".`);
           }}
           onClose={() => setShowAccounts(false)}
@@ -1801,10 +2144,11 @@ export const App: React.FC = () => {
           tokens={activeTokens}
           balances={balances}
           initialToken={sendInitialToken}
+          onAuthorizeAction={authorizeDestructiveAction}
           onClose={() => setShowSend(false)}
           onSuccess={async (rec) => {
-            await persistPayload({
-              ...session.payload,
+            await persistPayload((prev) => ({
+              ...prev,
               activity: [
                 {
                   id: `send_${Date.now()}`,
@@ -1820,9 +2164,9 @@ export const App: React.FC = () => {
                   txHash: rec.txHash,
                   status: "confirmed" as const,
                 },
-                ...session.payload.activity,
-              ].slice(0, 80),
-            });
+                ...prev.activity,
+              ].slice(0, 60),
+            }));
             flash(`Sent ${rec.amount} ${rec.symbol}! Tx: ${rec.txHash.slice(0, 14)}…`);
             setTimeout(() => void refreshBalances(), 2500);
           }}
@@ -1848,6 +2192,7 @@ export const App: React.FC = () => {
           primaryAccount={derivedAccounts[0]}
           sessionPassphrase={session.passphrase}
           credentialId={session.credentialId}
+          onAuthorizeAction={authorizeDestructiveAction}
           onUpdatePayload={persistPayload}
           onRebindPasskey={handleRebindPasskey}
           onClose={() => setShowSeedVault(false)}
@@ -1912,11 +2257,48 @@ export const App: React.FC = () => {
               flash("Rejected session: no supported networks or methods for this account.");
               return;
             }
+            let fortitudeMeta:
+              | {
+                  shieldedDisplayId?: string;
+                  shieldedRecipientHash?: string;
+                  contractTags?: Record<string, string>;
+                }
+              | undefined;
+            if (
+              approvedChains.some((c) => c.startsWith("fortitude:")) &&
+              activeAccount.fortitude
+            ) {
+              try {
+                await ensureFortZkReady();
+                const sh = await getFortShieldedAddress(activeAccount.fortitude);
+                const payloadBytes = new Uint8Array(sh.spend_pk.length + sh.viewing_ek.length);
+                payloadBytes.set(sh.spend_pk, 0);
+                payloadBytes.set(sh.viewing_ek, sh.spend_pk.length);
+                const hashBuf = await crypto.subtle.digest("SHA-256", payloadBytes);
+                const shieldedRecipientHash = bytesToHex(new Uint8Array(hashBuf));
+                const contractTags: Record<string, string> = {};
+                for (const target of wcProposal.contractTagTargets ?? []) {
+                  const tagBytes = await getFortShieldedContractTag(
+                    activeAccount.fortitude,
+                    target
+                  );
+                  contractTags[target] = bytesToHex(tagBytes);
+                }
+                fortitudeMeta = {
+                  shieldedDisplayId: sh.display_id,
+                  shieldedRecipientHash,
+                  ...(Object.keys(contractTags).length > 0 ? { contractTags } : {}),
+                };
+              } catch {
+                // Non-fatal: continue settling session with CAIP-10 account list
+              }
+            }
             const s = await wcRef.current.approveProposal(
               wcProposal,
               caipAccounts,
               approvedChains,
-              approvedMethods
+              approvedMethods,
+              fortitudeMeta
             );
             setWcProposal(null);
             flash(`Connected to ${s.peer.name} (E2E Code: ${s.safetyCode})`);
