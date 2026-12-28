@@ -40,12 +40,14 @@ import {
 import {
   buildFortShieldedContractCall,
   buildFortShieldedTransfer,
+  buildFortZeroNoteSponsoredContractCall,
   ensureFortZkReady,
   FORT_SHIELDED_TRANSFER_FEE,
   fortShieldedCallFee,
   getFortShieldedAddress,
   getFortShieldedAddressString,
   getFortShieldedContractTag,
+  requestFortFeeSponsor,
   isValidFortAddress,
   signFortMessage,
 } from "./crypto/fortitude";
@@ -891,6 +893,7 @@ export const App: React.FC = () => {
       const validation = validateFortSignTransactionRequest({
         reqChainId: req.chainId,
         sessionChains: wcRef.current.getSession(req.sessionTopic)?.chains,
+        peerUrl: req.peer.url,
         txObj: req.params[0],
         allNetworks,
         activeNetwork,
@@ -921,51 +924,109 @@ export const App: React.FC = () => {
       }
       targetNet = validatedNet;
       await ensureFortZkReady();
-      const { notes, commitments } = await getFortitudeUnspentNotes(validatedNet, activeAccount.fortitude);
-      if (validation.dataBytes.length > 0) {
+      if (validation.dataBytes.length > 0 && validation.sponsored && validation.sponsorUrl) {
         const attachedValue = validation.value;
-        const callFee = fortShieldedCallFee(validation.gasLimit);
-        const chosen = selectFortNotesForSpend(notes, callFee + attachedValue);
-        const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
-          validatedNet,
-          chosen,
-          finality,
-          commitments
-        );
-        const env = buildFortShieldedContractCall({
-          account: activeAccount.fortitude,
-          spends,
-          contractAddress: validation.to,
-          payload: validation.dataBytes,
-          attachedValue,
-          // FIP-115 (Protocol V11+) supports disclosed_value > 0 when attaching native FORT to custody contracts.
-          disclosedValue: attachedValue > 0n ? attachedValue : null,
-          gasLimit: validation.gasLimit,
-          anchorRoot,
-          chainId: validation.chainId,
-          genesisHash: validation.genesisHash,
-        });
-        const submitted = await submitFortitudeTx(validatedNet, env);
-        result = submitted.tx_hash;
+        const liveHeight = Number((status as any)?.finalized_height ?? (status as any)?.height ?? 0);
+        if (attachedValue === 0n) {
+          // Layer 1 FIP-103 Mode B0: zero-note authenticated caller_tag STARK (works with 0 FORT / 0 notes!).
+          const env = buildFortZeroNoteSponsoredContractCall({
+            account: activeAccount.fortitude,
+            contractAddress: validation.to,
+            payload: validation.dataBytes,
+            gasLimit: validation.gasLimit,
+            scoped: true,
+            chainId: validation.chainId,
+            genesisHash: validation.genesisHash,
+          });
+          const feeSponsor = await requestFortFeeSponsor({
+            sponsorUrl: validation.sponsorUrl,
+            unsignedBody: env.body,
+            genesisHash: validation.genesisHash,
+            liveHeight,
+          });
+          env.body.kind.Shielded.fee_sponsor = feeSponsor;
+          const submitted = await submitFortitudeTx(validatedNet, env);
+          result = submitted.tx_hash;
+        } else {
+          // Layer 1 FIP-103 Mode B: attached FORT value comes from user notes, 0 FORT network fee paid by sponsor.
+          const { notes, commitments } = await getFortitudeUnspentNotes(validatedNet, activeAccount.fortitude);
+          const chosen = selectFortNotesForSpend(notes, attachedValue);
+          const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+            validatedNet,
+            chosen,
+            finality,
+            commitments
+          );
+          const env = buildFortShieldedContractCall({
+            account: activeAccount.fortitude,
+            spends,
+            contractAddress: validation.to,
+            payload: validation.dataBytes,
+            fee: 0n,
+            attachedValue,
+            disclosedValue: attachedValue,
+            gasLimit: validation.gasLimit,
+            anchorRoot,
+            chainId: validation.chainId,
+            genesisHash: validation.genesisHash,
+          });
+          const feeSponsor = await requestFortFeeSponsor({
+            sponsorUrl: validation.sponsorUrl,
+            unsignedBody: env.body,
+            genesisHash: validation.genesisHash,
+            liveHeight,
+          });
+          env.body.kind.Shielded.fee_sponsor = feeSponsor;
+          const submitted = await submitFortitudeTx(validatedNet, env);
+          result = submitted.tx_hash;
+        }
       } else {
-        const chosen = selectFortNotesForSpend(notes, validation.value + FORT_SHIELDED_TRANSFER_FEE);
-        const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
-          validatedNet,
-          chosen,
-          finality,
-          commitments
-        );
-        const env = buildFortShieldedTransfer({
-          account: activeAccount.fortitude,
-          spends,
-          recipientStr: validation.to,
-          amount: validation.value,
-          anchorRoot,
-          chainId: validation.chainId,
-          genesisHash: validation.genesisHash,
-        });
-        const submitted = await submitFortitudeTx(validatedNet, env);
-        result = submitted.tx_hash;
+        const { notes, commitments } = await getFortitudeUnspentNotes(validatedNet, activeAccount.fortitude);
+        if (validation.dataBytes.length > 0) {
+          const attachedValue = validation.value;
+          const callFee = fortShieldedCallFee(validation.gasLimit);
+          const chosen = selectFortNotesForSpend(notes, callFee + attachedValue);
+          const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+            validatedNet,
+            chosen,
+            finality,
+            commitments
+          );
+          const env = buildFortShieldedContractCall({
+            account: activeAccount.fortitude,
+            spends,
+            contractAddress: validation.to,
+            payload: validation.dataBytes,
+            attachedValue,
+            // FIP-115 (Protocol V11+) supports disclosed_value > 0 when attaching native FORT to custody contracts.
+            disclosedValue: attachedValue > 0n ? attachedValue : null,
+            gasLimit: validation.gasLimit,
+            anchorRoot,
+            chainId: validation.chainId,
+            genesisHash: validation.genesisHash,
+          });
+          const submitted = await submitFortitudeTx(validatedNet, env);
+          result = submitted.tx_hash;
+        } else {
+          const chosen = selectFortNotesForSpend(notes, validation.value + FORT_SHIELDED_TRANSFER_FEE);
+          const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+            validatedNet,
+            chosen,
+            finality,
+            commitments
+          );
+          const env = buildFortShieldedTransfer({
+            account: activeAccount.fortitude,
+            spends,
+            recipientStr: validation.to,
+            amount: validation.value,
+            anchorRoot,
+            chainId: validation.chainId,
+            genesisHash: validation.genesisHash,
+          });
+          const submitted = await submitFortitudeTx(validatedNet, env);
+          result = submitted.tx_hash;
+        }
       }
     } else if (req.method === "personal_sign") {
       targetNet = findNetwork(req.chainId, allNetworks);

@@ -231,12 +231,58 @@ export type FortSignTxValidationResult =
       dataBytes: Uint8Array;
       value: bigint;
       gasLimit: number;
+      sponsored: boolean;
+      sponsorUrl?: string;
     }
   | {
       ok: false;
       code: number;
       error: string;
     };
+
+function isAllowedSponsorUrl(rawUrl: string, peerUrl?: string): { ok: true; url: string } | { ok: false; error: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, error: "Invalid sponsor_url format." };
+  }
+  if (parsed.protocol !== "https:") {
+    return { ok: false, error: "sponsor_url must use https://." };
+  }
+  if (parsed.username || parsed.password || parsed.hash) {
+    return { ok: false, error: "sponsor_url cannot contain credentials or fragments." };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    /^\d+\.\d+\.\d+\.\d+$/.test(host) ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
+    return { ok: false, error: "sponsor_url cannot target local or IP-literal hosts." };
+  }
+  const isFortitudeHosted =
+    host === "grants.fortitude.grexie.com" ||
+    host.endsWith(".fortitude.grexie.com") ||
+    host === "fortitude.grexie.com";
+  let matchesPeer = false;
+  if (peerUrl) {
+    try {
+      const p = new URL(peerUrl);
+      matchesPeer = p.protocol === "https:" && p.origin.toLowerCase() === parsed.origin.toLowerCase();
+    } catch {}
+  }
+  if (!isFortitudeHosted && !matchesPeer) {
+    return {
+      ok: false,
+      error: "sponsor_url must match the connected dApp's HTTPS origin or an allowlisted Fortitude host.",
+    };
+  }
+  return { ok: true, url: parsed.toString() };
+}
 
 /**
  * Strictly validates a WalletConnect `fort_signTransaction` request before signing.
@@ -245,6 +291,7 @@ export type FortSignTxValidationResult =
 export function validateFortSignTransactionRequest(input: {
   reqChainId: unknown;
   sessionChains?: string[];
+  peerUrl?: string;
   txObj: unknown;
   allNetworks: FortNetworkLike[];
   activeNetwork: FortNetworkLike;
@@ -439,6 +486,39 @@ export function validateFortSignTransactionRequest(input: {
     gasLimit = tx.gas_limit;
   }
 
+  let sponsored = false;
+  let sponsorUrl: string | undefined;
+  const rawSponsorUrl = tx.sponsor_url ?? tx.sponsorUrl;
+  if (tx.sponsored === true || rawSponsorUrl !== undefined) {
+    if (tx.sponsored !== true && rawSponsorUrl !== undefined && rawSponsorUrl !== null) {
+      return {
+        ok: false,
+        code: -32602,
+        error: "sponsor_url requires sponsored: true.",
+      };
+    }
+    if (dataBytes.length === 0) {
+      return {
+        ok: false,
+        code: -32602,
+        error: "Gas sponsorship is only permitted for smart contract calls (non-empty data).",
+      };
+    }
+    if (typeof rawSponsorUrl !== "string" || !rawSponsorUrl.trim()) {
+      return {
+        ok: false,
+        code: -32602,
+        error: "sponsored: true requires an explicit HTTPS sponsor_url.",
+      };
+    }
+    const checked = isAllowedSponsorUrl(rawSponsorUrl, input.peerUrl);
+    if (!checked.ok) {
+      return { ok: false, code: -32602, error: checked.error };
+    }
+    sponsored = true;
+    sponsorUrl = checked.url;
+  }
+
   return {
     ok: true,
     network: targetNet,
@@ -448,6 +528,8 @@ export function validateFortSignTransactionRequest(input: {
     dataBytes,
     value,
     gasLimit,
+    sponsored,
+    ...(sponsorUrl ? { sponsorUrl } : {}),
   };
 }
 

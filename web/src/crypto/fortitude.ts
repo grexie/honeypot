@@ -17,6 +17,7 @@ import { bech32m } from "@scure/base";
 import {
   buildShieldedContractCallTx,
   buildShieldedTransferTx,
+  buildZeroNoteSponsoredContractCallTx,
   decodeFortAddress as libDecodeFortAddress,
   decodeShieldedAddress,
   encodeFrc20Transfer,
@@ -29,6 +30,8 @@ import {
   initFortZk,
   scanOwnedNotes,
   stringifyJsonWithBigInt,
+  verifyFeeSponsorAuth,
+  type FeeSponsorAuth,
   type NoteMerklePath,
   type OwnedShieldedNote,
   type ShieldedNoteRecord,
@@ -215,6 +218,7 @@ export function buildFortShieldedContractCall(args: {
   payload: Uint8Array;
   attachedValue?: bigint;
   disclosedValue?: bigint | null;
+  fee?: bigint;
   gasLimit?: number;
   scoped?: boolean;
   anchorRoot: Uint8Array;
@@ -228,7 +232,7 @@ export function buildFortShieldedContractCall(args: {
     spends: args.spends,
     contractAddress: args.contractAddress,
     payload: args.payload,
-    fee: fortShieldedCallFee(gasLimit),
+    fee: args.fee ?? fortShieldedCallFee(gasLimit),
     attachedValue: args.attachedValue ?? 0n,
     disclosedValue: args.disclosedValue ?? null,
     gasLimit,
@@ -237,6 +241,87 @@ export function buildFortShieldedContractCall(args: {
     chainId,
     genesisHash: toOptionalGenesisBytes(args.genesisHash),
   });
+}
+
+/**
+ * Builds a Layer 1 FIP-103 Mode B0 zero-note authenticated `caller_tag` contract call (`version: 4`).
+ * Requires ZERO FORT balance and ZERO shielded notes; private spendKey never leaves Honeypot.
+ */
+export function buildFortZeroNoteSponsoredContractCall(args: {
+  account: FortitudeAccount;
+  contractAddress: string;
+  payload: Uint8Array;
+  gasLimit?: number;
+  scoped?: boolean;
+  chainId: number;
+  genesisHash?: Uint8Array | string;
+}): ShieldedTxEnvelope {
+  const chainId = requireExplicitFortChainId(args.chainId);
+  return buildZeroNoteSponsoredContractCallTx({
+    wallet: toLibFortitudeWallet(args.account),
+    contractAddress: args.contractAddress,
+    payload: args.payload,
+    gasLimit: args.gasLimit ?? 1_500_000,
+    scoped: args.scoped ?? true,
+    chainId,
+    genesisHash: toOptionalGenesisBytes(args.genesisHash),
+  });
+}
+
+/**
+ * Requests a Layer 1 FIP-103 ML-DSA-65 `FeeSponsorAuth` co-signature from an HTTPS paymaster
+ * by sending ONLY the unsigned `TxBody` (zero private keys/spend keys leave Honeypot),
+ * then cryptographically verifies the returned signature and target_scope before attaching.
+ */
+export async function requestFortFeeSponsor(args: {
+  sponsorUrl: string;
+  unsignedBody: ShieldedTxEnvelope["body"];
+  genesisHash: string;
+  liveHeight?: number;
+}): Promise<FeeSponsorAuth> {
+  const res = await fetch(args.sponsorUrl, {
+    method: "POST",
+    credentials: "omit",
+    cache: "no-store",
+    headers: { "content-type": "application/json" },
+    body: stringifyJsonWithBigInt({ body: args.unsignedBody }),
+  });
+  const text = await res.text();
+  let json: any = null;
+  try {
+    json = JSON.parse(text);
+  } catch {}
+  if (!res.ok || !json?.ok || !json?.fee_sponsor) {
+    throw new Error(
+      json?.error || `Gas sponsorship paymaster rejected request (HTTP ${res.status}).`
+    );
+  }
+  const raw = json.fee_sponsor;
+  const auth: FeeSponsorAuth = {
+    sponsor_id: raw.sponsor_id,
+    profile: raw.profile,
+    sponsor_nonce: Number(raw.sponsor_nonce),
+    max_sponsored_fee: BigInt(String(raw.max_sponsored_fee)),
+    expiry_height: Number(raw.expiry_height),
+    target_scope: raw.target_scope ?? null,
+    sig_alg: raw.sig_alg,
+    sponsor_pubkey: raw.sponsor_pubkey,
+    sponsor_signature: raw.sponsor_signature,
+  };
+  if (args.liveHeight !== undefined && auth.expiry_height <= args.liveHeight) {
+    throw new Error("Gas sponsorship ticket returned by paymaster is already expired.");
+  }
+  const genesisBytes = libHexToBytes(args.genesisHash);
+  if (
+    !verifyFeeSponsorAuth({
+      auth,
+      body: args.unsignedBody,
+      genesisHash: genesisBytes,
+    })
+  ) {
+    throw new Error("Gas sponsorship paymaster returned an invalid ML-DSA-65 FeeSponsorAuth signature.");
+  }
+  return auth;
 }
 
 const te = new TextEncoder();

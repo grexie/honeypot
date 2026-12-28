@@ -785,6 +785,25 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                     <span className="hp-muted">Gas Limit</span>
                     <span className="hp-mono">{String(txObj.gas_limit ?? 800000)}</span>
                   </div>
+                  {txObj.sponsored === true && typeof (txObj.sponsor_url ?? txObj.sponsorUrl) === "string" && (
+                    <div
+                      className="hp-row"
+                      style={{
+                        marginBottom: 8,
+                        padding: "6px 8px",
+                        borderRadius: 6,
+                        background: "rgba(16, 185, 129, 0.12)",
+                        border: "1px solid rgba(16, 185, 129, 0.35)",
+                      }}
+                    >
+                      <span style={{ color: "#10b981", fontWeight: 600 }}>
+                        Network Fee (FIP-103)
+                      </span>
+                      <span className="hp-mono" style={{ color: "#10b981", fontWeight: 700 }}>
+                        0 FORT · Gas Sponsored
+                      </span>
+                    </div>
+                  )}
                   {decodedFrc20 && (
                     <>
                       <div className="hp-row" style={{ marginBottom: 4 }}>

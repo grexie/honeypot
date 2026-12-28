@@ -317,3 +317,76 @@ test("[v0.5.2 HP-06 + HP-10 + HP-11] LI.FI router allowlist, strict hexToBytes, 
     "/api/icon?url=https%3A%2F%2Fgrexie.com%2Fbrands%2Ffortitude.png"
   );
 });
+
+test("[FIP-103] validateFortSignTransactionRequest strictly validates sponsored & sponsor_url", () => {
+  const fort4314 = DEFAULT_NETWORKS.find((n) => n.chainId === 4314);
+  const baseCall = {
+    chain_id: 4314,
+    genesis_hash: GENESIS_4314,
+    to: "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h",
+    data: "0x5f9edaee",
+    value: "0",
+    gas_limit: 1500000,
+  };
+
+  // Valid Grants DAO gas sponsorship request
+  const okRes = validateFortSignTransactionRequest({
+    reqChainId: "fortitude:4314",
+    peerUrl: "https://grants.fortitude.grexie.com",
+    txObj: {
+      ...baseCall,
+      sponsored: true,
+      sponsor_url: "https://grants.fortitude.grexie.com/api/sponsor/sign",
+    },
+    allNetworks: DEFAULT_NETWORKS,
+    activeNetwork: fort4314,
+    liveStatus: { chain_id: 4314, genesis_hash: GENESIS_4314 },
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.sponsored, true);
+  assert.equal(okRes.sponsorUrl, "https://grants.fortitude.grexie.com/api/sponsor/sign");
+
+  // Reject http:// sponsor_url
+  assert.equal(
+    validateFortSignTransactionRequest({
+      reqChainId: "fortitude:4314",
+      peerUrl: "https://grants.fortitude.grexie.com",
+      txObj: { ...baseCall, sponsored: true, sponsor_url: "http://grants.fortitude.grexie.com/api/sponsor/sign" },
+      allNetworks: DEFAULT_NETWORKS,
+      activeNetwork: fort4314,
+      liveStatus: { chain_id: 4314, genesis_hash: GENESIS_4314 },
+    }).ok,
+    false
+  );
+
+  // Reject cross-origin untrusted sponsor_url
+  assert.equal(
+    validateFortSignTransactionRequest({
+      reqChainId: "fortitude:4314",
+      peerUrl: "https://dapp.example",
+      txObj: { ...baseCall, sponsored: true, sponsor_url: "https://evil.example/api/sponsor/sign" },
+      allNetworks: DEFAULT_NETWORKS,
+      activeNetwork: fort4314,
+      liveStatus: { chain_id: 4314, genesis_hash: GENESIS_4314 },
+    }).ok,
+    false
+  );
+
+  // Reject sponsored native transfer (empty data)
+  assert.equal(
+    validateFortSignTransactionRequest({
+      reqChainId: "fortitude:4314",
+      peerUrl: "https://grants.fortitude.grexie.com",
+      txObj: {
+        ...baseCall,
+        data: "0x",
+        sponsored: true,
+        sponsor_url: "https://grants.fortitude.grexie.com/api/sponsor/sign",
+      },
+      allNetworks: DEFAULT_NETWORKS,
+      activeNetwork: fort4314,
+      liveStatus: { chain_id: 4314, genesis_hash: GENESIS_4314 },
+    }).ok,
+    false
+  );
+});
