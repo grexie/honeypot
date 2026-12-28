@@ -96,6 +96,7 @@ import { AccountsModal } from "./components/AccountsModal";
 import { DappPlayground } from "./components/DappPlayground";
 import { IosSwitch } from "./components/IosSwitch";
 import { Onboarding, type UnlockedSession } from "./components/Onboarding";
+import { OracleBridgePanel } from "./components/OracleBridgePanel";
 import { ReceiveModal } from "./components/ReceiveModal";
 import { SeedVaultModal } from "./components/SeedVaultModal";
 import { SendModal } from "./components/SendModal";
@@ -494,7 +495,7 @@ export const App: React.FC = () => {
       });
       const firstErr = Object.values(balRes.errors)[0];
       if (firstErr) {
-        flash(`RPC temporarily unavailable (${firstErr}) — showing last-known balance`);
+        flash(`RPC temporarily unavailable (${firstErr}), showing last-known balance`);
       }
       setPrices((prev) => ({ ...prev, ...priceMap }));
     } finally {
@@ -877,6 +878,49 @@ export const App: React.FC = () => {
     flash(`Confirmed ${req.method} for ${req.peer.name}`);
   };
 
+  const isOracleBridge =
+    typeof window !== "undefined" && window.location.pathname.startsWith("/oracle-bridge");
+
+  if (isOracleBridge) {
+    return (
+      <OracleBridgePanel
+        unlocked={Boolean(session && activeAccount)}
+        activeAccount={activeAccount}
+        derivedAccounts={derivedAccounts}
+        allNetworks={allNetworks}
+        onLock={() => lockWallet("Honeypot bridge locked.")}
+        onSelectAccount={(accountId) => {
+          if (!session) return;
+          void persistPayload({ ...session.payload, activeAccountId: accountId });
+        }}
+        onRecordActivity={(entry) => {
+          if (!session) return;
+          void persistPayload({
+            ...session.payload,
+            activity: [
+              {
+                id: `bridge_${Date.now()}`,
+                ts: Date.now(),
+                chainKey: entry.chainKey,
+                chainName: entry.chainName,
+                type: "wc" as const,
+                summary: entry.summary,
+                amount: entry.amount,
+                symbol: entry.symbol,
+                from: entry.from,
+                txHash: entry.txHash,
+                status: "confirmed" as const,
+              },
+              ...session.payload.activity,
+            ].slice(0, 80),
+          });
+        }}
+      >
+        <Onboarding onUnlocked={setSession} pendingWcUri={pendingWcUri} />
+      </OracleBridgePanel>
+    );
+  }
+
   if (!session || !activeAccount) {
     return <Onboarding onUnlocked={setSession} pendingWcUri={pendingWcUri} />;
   }
@@ -1004,97 +1048,89 @@ export const App: React.FC = () => {
 
   return (
     <div className="hp-shell">
-      {/* Top Brand Bar */}
-      <div className="hp-topbar">
-        <div className="hp-brand">
-          <img src="/logo.png" alt="Honeypot logo" />
-          <div>
-            <div className="hp-brand-name">Honeypot</div>
-            <div className="hp-brand-tag">A pot to store your honey</div>
+      {/* Unified Fortitude Ecosystem Top Header */}
+      <header className="hp-site-header">
+        <div className="hp-site-header-inner">
+          <div style={{ display: "flex", alignItems: "center", gap: 24 }}>
+            <div className="hp-brand">
+              <img src="/logo.png" alt="Honeypot" />
+              <span className="hp-brand-name">Honeypot</span>
+            </div>
+            <nav className="hp-site-nav" aria-label="Fortitude ecosystem">
+              <a href="https://fortitude.grexie.com/">Fortitude</a>
+              <a href="https://fortscan.grexie.com/">Explorer</a>
+              <a href="https://grants.fortitude.grexie.com/">Grants</a>
+              <a href="https://vesting.fortitude.grexie.com/">Vesting</a>
+            </nav>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <button
+              className="hp-pill-btn"
+              onClick={() => setShowWcModal(true)}
+              title="WalletConnect E2E Sessions"
+            >
+              <Link2 size={14} color={wcSessions.length > 0 ? "var(--success)" : "currentColor"} />
+              {wcSessions.length > 0 ? `WC (${wcSessions.length})` : "Connect"}
+            </button>
+
+            <button
+              className="hp-theme-btn"
+              onClick={theme.toggle}
+              title={theme.title}
+              aria-label={theme.title}
+            >
+              {theme.resolved === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+            </button>
+
+            <button
+              className="hp-icon-btn"
+              title={session.cloudSynced ? "Encrypted Cloud Backup Synced" : "Seed & Cloud Vault"}
+              onClick={() => setShowSeedVault(true)}
+            >
+              <Cloud size={15} color={session.cloudSynced ? "var(--success)" : "currentColor"} />
+            </button>
+
+            <button
+              className="hp-icon-btn"
+              title="Lock Honeypot"
+              onClick={() => lockWallet()}
+            >
+              <Lock size={15} />
+            </button>
           </div>
         </div>
+      </header>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <button
-            className="hp-pill-btn"
-            style={{ fontSize: "0.74rem", padding: "6px 10px" }}
-            onClick={() => setShowWcModal(true)}
-            title="WalletConnect E2E Sessions"
-          >
-            <Link2 size={14} color={wcSessions.length > 0 ? "var(--success)" : "var(--honey)"} />
-            {wcSessions.length > 0 ? `WC (${wcSessions.length})` : "Connect"}
-          </button>
-
-          <button
-            className="hp-theme-btn"
-            onClick={theme.toggle}
-            title={theme.title}
-            aria-label={theme.title}
-          >
-            {theme.resolved === "dark" ? <Sun size={15} /> : <Moon size={15} />}
-          </button>
-
-          <button
-            className="hp-icon-btn"
-            title={session.cloudSynced ? "Encrypted Cloud Backup Synced" : "Seed & Cloud Vault"}
-            onClick={() => setShowSeedVault(true)}
-          >
-            <Cloud size={15} color={session.cloudSynced ? "var(--success)" : "var(--honey)"} />
-          </button>
-
-          <button
-            className="hp-icon-btn"
-            title="Lock Honeypot"
-            onClick={() => lockWallet()}
-          >
-            <Lock size={15} />
-          </button>
-        </div>
-      </div>
-
+      <main className="hp-main">
       {toast && (
         <div
           className="hp-alert success"
-          style={{ width: "100%", maxWidth: 520, marginBottom: 12 }}
+          style={{ width: "100%", maxWidth: 500, marginBottom: 12 }}
         >
           {toast}
         </div>
       )}
 
-      {/* Main MetaMask-Style Wallet Card */}
+      {/* Main Wallet Card */}
       <div className="hp-wallet-card">
         {/* Wallet Header: Network Selector + Account Picker */}
         <div className="hp-wallet-header">
           <button className="hp-pill-btn" onClick={() => setShowNetworks(true)}>
             <span className="hp-dot" style={{ background: activeNetwork.color }} />
             <span>{activeNetwork.shortName}</span>
-            {activeNetwork.isTestnet && (
-              <span
-                style={{
-                  fontSize: "0.65rem",
-                  fontWeight: 700,
-                  padding: "1px 6px",
-                  borderRadius: 6,
-                  background: "rgba(124,58,237,0.14)",
-                  color: "var(--badge-purple-text)",
-                  border: "1px solid rgba(124,58,237,0.28)",
-                }}
-              >
-                TEST
-              </span>
-            )}
             <ChevronDown size={14} />
           </button>
 
           <button className="hp-pill-btn" onClick={() => setShowAccounts(true)}>
-            <Users size={14} color="#f5a623" />
+            <Users size={14} />
             <span>{activeAccount.label}</span>
             <ChevronDown size={14} />
           </button>
 
           <button
             className="hp-icon-btn"
-            title="24-Word Seed & 12→24 Upgrade"
+            title="24-Word Seed and Cloud Vault"
             onClick={() => setShowSeedVault(true)}
           >
             <KeyRound size={15} />
@@ -1144,20 +1180,18 @@ export const App: React.FC = () => {
             <div style={{ display: "flex", justifyContent: "center", gap: 8, marginTop: 12 }}>
               <button
                 className="hp-pill-btn"
-                style={{ fontSize: "0.75rem", borderColor: "rgba(155,81,255,0.4)" }}
                 disabled={faucetBusy}
                 onClick={() => handleFortitudeFaucet("FORT")}
               >
-                <Droplets size={13} color="var(--fortitude-soft)" />
+                <Droplets size={13} />
                 {faucetBusy ? "Dripping..." : "Faucet +0.5 FORT"}
               </button>
               <button
                 className="hp-pill-btn"
-                style={{ fontSize: "0.75rem", borderColor: "rgba(155,81,255,0.4)" }}
                 disabled={faucetBusy}
                 onClick={() => handleFortitudeFaucet("FRC20")}
               >
-                <Droplets size={13} color="var(--fortitude-soft)" />
+                <Droplets size={13} />
                 Faucet +tFRC20
               </button>
             </div>
@@ -1475,20 +1509,21 @@ export const App: React.FC = () => {
           )}
         </div>
       </div>
+      </main>
 
-      {/* Footer */}
-      <div className="hp-footer">
-        <span>Honeypot by Grexie</span>
-        <a href="/dapp" target="_blank" rel="noopener noreferrer">
-          dApp WalletConnect Tester ↗
-        </a>
-        <a href="https://fortitude.grexie.com" target="_blank" rel="noopener noreferrer">
-          Fortitude Testnet ↗
-        </a>
-        <a href="https://grexie.com" target="_blank" rel="noopener noreferrer">
-          grexie.com
-        </a>
-      </div>
+      {/* Unified Ecosystem Footer */}
+      <footer className="hp-footer">
+        <div className="hp-footer-inner">
+          <span>Honeypot Wallet by Grexie</span>
+          <div className="hp-footer-links">
+            <a href="https://fortitude.grexie.com/">Fortitude</a>
+            <a href="https://fortscan.grexie.com/">Explorer</a>
+            <a href="https://grants.fortitude.grexie.com/">Grants</a>
+            <a href="https://vesting.fortitude.grexie.com/">Vesting</a>
+            <a href="/dapp" target="_blank" rel="noopener noreferrer">WalletConnect Tester</a>
+          </div>
+        </div>
+      </footer>
 
       {/* Network Switcher Modal */}
       {showNetworks && (

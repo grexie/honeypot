@@ -112,7 +112,7 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
-      setZkError("Clipboard access denied — please copy the value manually.");
+      setZkError("Clipboard access denied: please copy the value manually.");
     }
   };
 

@@ -105,7 +105,7 @@ export const SendModal: React.FC<SendModalProps> = ({
       setCopiedTag(true);
       setTimeout(() => setCopiedTag(false), 1800);
     } catch {
-      setError("Clipboard access denied — copy your tag manually.");
+      setError("Clipboard access denied: copy your tag manually.");
     }
   };
 

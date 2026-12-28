@@ -44,7 +44,7 @@ export function applyThemeToDocument(resolved: ResolvedTheme): void {
   document.documentElement.dataset.theme = resolved;
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) {
-    meta.setAttribute("content", resolved === "light" ? "#faf7f2" : "#0b0907");
+    meta.setAttribute("content", resolved === "light" ? "#ffffff" : "#0e0f12");
   }
 }
 

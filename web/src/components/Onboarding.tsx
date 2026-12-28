@@ -380,20 +380,35 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
 
   return (
     <div className="hp-shell">
-      <div className="hp-wallet-card hp-onboard" style={{ position: "relative" }}>
-        <button
-          type="button"
-          className="hp-theme-btn"
-          style={{ position: "absolute", top: 14, right: 14 }}
-          onClick={theme.toggle}
-          title={theme.title}
-          aria-label={theme.title}
-        >
-          {theme.resolved === "dark" ? <Sun size={16} /> : <Moon size={16} />}
-        </button>
+      <header className="hp-site-header">
+        <div className="hp-site-header-inner">
+          <a className="hp-brand" href="/">
+            <img src="/logo.png" alt="Honeypot" />
+            <span className="hp-brand-name">Honeypot</span>
+          </a>
+          <nav className="hp-site-nav" aria-label="Fortitude ecosystem">
+            <a href="https://fortitude.grexie.com/">Fortitude</a>
+            <a href="https://fortscan.grexie.com/">Explorer</a>
+            <a href="https://grants.fortitude.grexie.com/">Grants</a>
+            <a href="https://vesting.fortitude.grexie.com/">Vesting</a>
+          </nav>
+          <button
+            type="button"
+            className="hp-theme-btn"
+            onClick={theme.toggle}
+            title={theme.title}
+            aria-label={theme.title}
+          >
+            {theme.resolved === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+          </button>
+        </div>
+      </header>
+
+      <main className="hp-main">
+      <div className="hp-wallet-card hp-onboard">
         <img src="/logo.png" alt="Honeypot logo" className="hp-onboard-logo" />
-        <h1>Honeypot</h1>
-        <p className="tagline">A pot to store your honey</p>
+        <h1>Honeypot Wallet</h1>
+        <p className="tagline">Self-custodial passkey wallet for Fortitude and EVM networks.</p>
 
         {pendingWcUri && (
           <div className="hp-alert">
@@ -595,19 +610,20 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
           </form>
         )}
       </div>
+      </main>
 
-      <div className="hp-footer">
-        <span>Honeypot by Grexie</span>
-        <a href="/dapp" target="_blank" rel="noopener noreferrer">
-          Open WalletConnect dApp Tester ↗
-        </a>
-        <a href="https://fortitude.grexie.com" target="_blank" rel="noopener noreferrer">
-          Fortitude Testnet ↗
-        </a>
-        <a href="https://grexie.com" target="_blank" rel="noopener noreferrer">
-          grexie.com
-        </a>
-      </div>
+      <footer className="hp-footer">
+        <div className="hp-footer-inner">
+          <span>Honeypot Wallet by Grexie</span>
+          <div className="hp-footer-links">
+            <a href="https://fortitude.grexie.com/">Fortitude</a>
+            <a href="https://fortscan.grexie.com/">Explorer</a>
+            <a href="https://grants.fortitude.grexie.com/">Grants</a>
+            <a href="https://vesting.fortitude.grexie.com/">Vesting</a>
+            <a href="/dapp" target="_blank" rel="noopener noreferrer">WalletConnect Tester</a>
+          </div>
+        </div>
+      </footer>
     </div>
   );
 };

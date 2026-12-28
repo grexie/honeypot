@@ -1,0 +1,1112 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  Eye,
+  KeyRound,
+  Lock,
+  Shield,
+  ShieldCheck,
+  X,
+} from "lucide-react";
+import { bytesToHex, hexToBytes, type DerivedWalletAccount } from "../crypto/bip";
+import {
+  buildFortShieldedContractCall,
+  ensureFortZkReady,
+  FORT_FRC20_GAS_LIMIT,
+  FORT_FRC34_GAS_LIMIT,
+  fortShieldedCallFee,
+  getFortShieldedContractTag,
+  isValidFortAddress,
+} from "../crypto/fortitude";
+import type { NetworkConfig } from "../services/networks";
+import {
+  fetchFortConsistentMerklePaths,
+  getFortitudeFinalityLatest,
+  getFortitudeStatus,
+  getFortitudeUnspentNotes,
+  selectFortNotesForSpend,
+  submitFortitudeTx,
+} from "../services/rpc";
+import {
+  decryptShieldedContractActivity,
+  decryptShieldedNoteViewingOnly,
+  decryptSingleNoteForAudit,
+  DEFAULT_VIEW_TTL_SECONDS,
+  formatFortUnits,
+  FORTSCAN_BRIDGE_PROTOCOL,
+  MAX_NOTES_PER_DECRYPT_REQUEST,
+  MAX_VIEW_TTL_SECONDS,
+  randomSessionId,
+  resolveAllowedParentOrigin,
+  simulateFortitudeWriteCall,
+  type AuditReceiptBundle,
+  type EncryptedNoteWire,
+  type ViewSessionGrant,
+  type WalletBridgeRequest,
+  type WalletBridgeResponse,
+  type WriteCallReceipt,
+  type WriteCallRequest,
+  type WriteSessionGrant,
+} from "../services/oracleBridge";
+
+interface ActiveViewSession {
+  grant: ViewSessionGrant;
+  scope?: { minBlockHeight?: number; maxBlockHeight?: number; contractAddresses?: string[] };
+  decryptedCount: number;
+}
+
+interface ActiveWriteSession {
+  grant: WriteSessionGrant;
+  contractAllowlist?: string[];
+  submittedCount: number;
+}
+
+type PendingConsent =
+  | {
+      kind: "view_session";
+      req: WalletBridgeRequest;
+      chainId: number;
+      ttlSeconds: number;
+      scope?: { minBlockHeight?: number; maxBlockHeight?: number; contractAddresses?: string[] };
+    }
+  | {
+      kind: "write_session";
+      req: WalletBridgeRequest;
+      chainId: number;
+      contractAllowlist?: string[];
+    }
+  | {
+      kind: "write_call";
+      req: WalletBridgeRequest;
+      call: WriteCallRequest;
+      chainId: number;
+      simResult: { ok: boolean; outputHex?: string; error?: string } | null;
+      simLoading: boolean;
+      feeBaseUnits: bigint;
+      attachedBaseUnits: bigint;
+    }
+  | {
+      kind: "audit_receipt";
+      req: WalletBridgeRequest;
+      txHash: string;
+      blockHeight: number;
+      outputIndex: number;
+      note: EncryptedNoteWire;
+      merklePath?: { leafIndex: number; rootHex: string; siblingsHex: string[] };
+    };
+
+export interface OracleBridgePanelProps {
+  unlocked: boolean;
+  activeAccount: DerivedWalletAccount | null;
+  derivedAccounts: DerivedWalletAccount[];
+  onSelectAccount?: (accountId: string) => void;
+  allNetworks: NetworkConfig[];
+  onLock?: () => void;
+  onRecordActivity?: (entry: {
+    chainKey: string;
+    chainName: string;
+    summary: string;
+    amount: string;
+    symbol: string;
+    from: string;
+    txHash?: string;
+  }) => void;
+  children?: React.ReactNode; // Renders Onboarding unlock view while locked
+}
+
+export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
+  unlocked,
+  activeAccount,
+  derivedAccounts,
+  onSelectAccount,
+  allNetworks,
+  onLock,
+  onRecordActivity,
+  children,
+}) => {
+  const [parentOrigin] = useState<string | null>(() =>
+    typeof window !== "undefined" ? resolveAllowedParentOrigin(window.location.search) : null
+  );
+  const [hasOpener] = useState<boolean>(() =>
+    typeof window !== "undefined" ? Boolean(window.opener) : false
+  );
+  const [channelReady, setChannelReady] = useState(false);
+  const [viewSession, setViewSession] = useState<ActiveViewSession | null>(null);
+  const [writeSession, setWriteSession] = useState<ActiveWriteSession | null>(null);
+  const [consentQueue, setConsentQueue] = useState<PendingConsent[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [lastLog, setLastLog] = useState<string | null>(null);
+
+  const portRef = useRef<MessagePort | null>(null);
+  const preUnlockQueueRef = useRef<WalletBridgeRequest[]>([]);
+  const unlockedRef = useRef(unlocked);
+  unlockedRef.current = unlocked;
+  const accountRef = useRef(activeAccount);
+  accountRef.current = activeAccount;
+  const networksRef = useRef(allNetworks);
+  networksRef.current = allNetworks;
+  const viewSessionRef = useRef(viewSession);
+  viewSessionRef.current = viewSession;
+  const writeSessionRef = useRef(writeSession);
+  writeSessionRef.current = writeSession;
+
+  const sendResponse = useCallback((resp: WalletBridgeResponse) => {
+    try {
+      portRef.current?.postMessage(resp);
+    } catch {
+      // ignore if parent closed
+    }
+  }, []);
+
+  const replyOk = useCallback(
+    (id: string, result: unknown) => {
+      sendResponse({ protocol: FORTSCAN_BRIDGE_PROTOCOL, id, ok: true, result });
+    },
+    [sendResponse]
+  );
+
+  const replyErr = useCallback(
+    (id: string, code: string, message: string) => {
+      sendResponse({
+        protocol: FORTSCAN_BRIDGE_PROTOCOL,
+        id,
+        ok: false,
+        error: { code, message },
+      });
+    },
+    [sendResponse]
+  );
+
+  const findFortNetwork = useCallback((chainId: number): NetworkConfig | null => {
+    const net = networksRef.current.find((n) => n.kind === "fortitude" && n.chainId === chainId);
+    return net ?? null;
+  }, []);
+
+  // Process a single bridge JSON-RPC request once wallet is unlocked
+  const dispatchBridgeRequest = useCallback(
+    async (req: WalletBridgeRequest) => {
+      const acct = accountRef.current;
+      if (!unlockedRef.current || !acct) {
+        preUnlockQueueRef.current.push(req);
+        return;
+      }
+      if (!acct.fortitude) {
+        replyErr(
+          req.id,
+          "NO_FORTITUDE_ACCOUNT",
+          "Selected Honeypot account has no Fortitude key. Switch to a Fortitude account."
+        );
+        return;
+      }
+
+      const params = req.params ?? {};
+
+      switch (req.method) {
+        case "fort_connectViewSession": {
+          const chainId = Number(params.chainId ?? 4314);
+          if (chainId !== 4314 && chainId !== 4134) {
+            replyErr(req.id, "UNSUPPORTED_CHAIN", `Unsupported Fortitude chainId ${chainId}`);
+            return;
+          }
+          const rawTtl = Number(params.ttlSeconds ?? DEFAULT_VIEW_TTL_SECONDS);
+          const ttlSeconds = Math.min(MAX_VIEW_TTL_SECONDS, Math.max(60, Math.floor(rawTtl)));
+          setConsentQueue((q) => [
+            ...q,
+            {
+              kind: "view_session",
+              req,
+              chainId,
+              ttlSeconds,
+              scope: params.scope,
+            },
+          ]);
+          return;
+        }
+
+        case "fort_revokeViewSession": {
+          setViewSession(null);
+          setLastLog("Read-only view session revoked by Fortscan.");
+          replyOk(req.id, { revoked: true });
+          return;
+        }
+
+        case "fort_decryptNotes": {
+          const vs = viewSessionRef.current;
+          if (!vs || vs.grant.sessionId !== params.sessionId) {
+            replyErr(req.id, "UNAUTHORIZED", "Invalid or revoked read-only view session.");
+            return;
+          }
+          if (Date.now() >= vs.grant.expiresAtMs) {
+            setViewSession(null);
+            replyErr(req.id, "SESSION_EXPIRED", "Read-only view session expired.");
+            return;
+          }
+          const notes: EncryptedNoteWire[] = Array.isArray(params.notes) ? params.notes : [];
+          if (notes.length === 0 || notes.length > MAX_NOTES_PER_DECRYPT_REQUEST) {
+            replyErr(
+              req.id,
+              "CAP_EXCEEDED",
+              `decryptNotes accepts 1..${MAX_NOTES_PER_DECRYPT_REQUEST} notes per request.`
+            );
+            return;
+          }
+          const h = Number(params.blockHeight ?? 0);
+          if (
+            (vs.scope?.minBlockHeight !== undefined && h < vs.scope.minBlockHeight) ||
+            (vs.scope?.maxBlockHeight !== undefined && h > vs.scope.maxBlockHeight)
+          ) {
+            replyErr(req.id, "OUT_OF_SCOPE", "Block height outside approved view session scope.");
+            return;
+          }
+
+          // Pure viewing_dk ML-KEM-768 decapsulation: ZERO spend_sk access!
+          const results = notes.map((n) =>
+            decryptShieldedNoteViewingOnly(acct.fortitude!.viewingDk, n)
+          );
+          const matched = results.filter((r) => r.matched).length;
+          setViewSession((prev) =>
+            prev ? { ...prev, decryptedCount: prev.decryptedCount + notes.length } : null
+          );
+          setLastLog(
+            `Scanned ${notes.length} note(s) at block #${h.toLocaleString()} (${matched} matched).`
+          );
+          replyOk(req.id, results);
+          return;
+        }
+
+        case "fort_decryptContractActivity": {
+          const vs = viewSessionRef.current;
+          if (!vs || vs.grant.sessionId !== params.sessionId) {
+            replyErr(req.id, "UNAUTHORIZED", "Invalid or revoked read-only view session.");
+            return;
+          }
+          if (Date.now() >= vs.grant.expiresAtMs) {
+            setViewSession(null);
+            replyErr(req.id, "SESSION_EXPIRED", "Read-only view session expired.");
+            return;
+          }
+          const net = findFortNetwork(vs.grant.chainId);
+          if (!net) {
+            replyErr(req.id, "UNSUPPORTED_CHAIN", `Fortitude chain ${vs.grant.chainId} not configured`);
+            return;
+          }
+          try {
+            const view = await decryptShieldedContractActivity({
+              network: net,
+              account: acct.fortitude,
+              contractAddress: String(params.contractAddress || ""),
+              standard: params.standard,
+              logs: Array.isArray(params.logs) ? params.logs : [],
+            });
+            setLastLog(
+              `Decrypted ${params.standard} activity (${view.matchedNotesCount} owned note(s)).`
+            );
+            replyOk(req.id, view);
+          } catch (err: any) {
+            replyErr(req.id, "DECRYPT_FAILED", err?.message || "Failed to decrypt contract activity");
+          }
+          return;
+        }
+
+        case "fort_exportAuditReceipt": {
+          const vs = viewSessionRef.current;
+          if (!vs || vs.grant.sessionId !== params.sessionId) {
+            replyErr(req.id, "UNAUTHORIZED", "Invalid or revoked read-only view session.");
+            return;
+          }
+          if (Date.now() >= vs.grant.expiresAtMs) {
+            setViewSession(null);
+            replyErr(req.id, "SESSION_EXPIRED", "Read-only view session expired.");
+            return;
+          }
+          setConsentQueue((q) => [
+            ...q,
+            {
+              kind: "audit_receipt",
+              req,
+              txHash: String(params.txHash || ""),
+              blockHeight: Number(params.blockHeight ?? 0),
+              outputIndex: Number(params.outputIndex ?? 0),
+              note: params.note,
+              merklePath: params.merklePath,
+            },
+          ]);
+          return;
+        }
+
+        case "fort_connectWriteSession": {
+          const chainId = Number(params.chainId ?? 4314);
+          if (chainId !== 4314 && chainId !== 4134) {
+            replyErr(req.id, "UNSUPPORTED_CHAIN", `Unsupported Fortitude chainId ${chainId}`);
+            return;
+          }
+          const allowlist: string[] | undefined = Array.isArray(params.contractAllowlist)
+            ? params.contractAllowlist
+                .map((s: unknown) => String(s).trim().toLowerCase())
+                .filter((s: string) => isValidFortAddress(s))
+            : undefined;
+          setConsentQueue((q) => [
+            ...q,
+            {
+              kind: "write_session",
+              req,
+              chainId,
+              contractAllowlist: allowlist && allowlist.length > 0 ? allowlist : undefined,
+            },
+          ]);
+          return;
+        }
+
+        case "fort_revokeWriteSession": {
+          setWriteSession(null);
+          setLastLog("Contract write bridge session revoked.");
+          replyOk(req.id, { revoked: true });
+          return;
+        }
+
+        case "fort_requestWriteCall": {
+          const ws = writeSessionRef.current;
+          if (!ws || ws.grant.writeSessionId !== params.writeSessionId) {
+            replyErr(req.id, "UNAUTHORIZED", "Invalid or revoked write session.");
+            return;
+          }
+          const contractAddress = String(params.contractAddress || "").trim().toLowerCase();
+          if (!isValidFortAddress(contractAddress)) {
+            replyErr(req.id, "INVALID_ADDRESS", "Invalid Fortitude contract address.");
+            return;
+          }
+          if (
+            ws.contractAllowlist &&
+            ws.contractAllowlist.length > 0 &&
+            !ws.contractAllowlist.includes(contractAddress)
+          ) {
+            replyErr(
+              req.id,
+              "CONTRACT_NOT_ALLOWLISTED",
+              `Contract ${contractAddress} is outside this write session's allowlist.`
+            );
+            return;
+          }
+
+          const call: WriteCallRequest = {
+            writeSessionId: String(params.writeSessionId),
+            contractAddress,
+            methodSignature: String(params.methodSignature || "call()"),
+            selectorHex: String(params.selectorHex || "0x00000000"),
+            calldataHex: String(params.calldataHex || ""),
+            attachedFortBaseUnits: params.attachedFortBaseUnits
+              ? String(params.attachedFortBaseUnits)
+              : undefined,
+            l2CircuitId: params.l2CircuitId ? String(params.l2CircuitId) : undefined,
+            privateWitnessHint: params.privateWitnessHint,
+          };
+          const gasLimit = call.l2CircuitId ? FORT_FRC34_GAS_LIMIT : FORT_FRC20_GAS_LIMIT;
+          const feeBaseUnits = fortShieldedCallFee(gasLimit);
+          const attachedBaseUnits = call.attachedFortBaseUnits
+            ? BigInt(call.attachedFortBaseUnits)
+            : 0n;
+
+          setConsentQueue((q) => [
+            ...q,
+            {
+              kind: "write_call",
+              req,
+              call,
+              chainId: ws.grant.chainId,
+              simResult: null,
+              simLoading: true,
+              feeBaseUnits,
+              attachedBaseUnits,
+            },
+          ]);
+
+          // Kick off live dry-run simulation immediately so user sees result before clicking Confirm
+          const net = findFortNetwork(ws.grant.chainId);
+          if (net) {
+            void (async () => {
+              let callerTagHex = "0".repeat(64);
+              try {
+                const tag = await getFortShieldedContractTag(acct.fortitude!, contractAddress);
+                callerTagHex = bytesToHex(tag);
+              } catch {
+                // fallback to zero tag for simulation
+              }
+              const sim = await simulateFortitudeWriteCall({
+                network: net,
+                contractAddress,
+                calldataHex: call.calldataHex,
+                callerTagHex,
+              });
+              setConsentQueue((q) =>
+                q.map((item) =>
+                  item.kind === "write_call" && item.req.id === req.id
+                    ? { ...item, simResult: sim, simLoading: false }
+                    : item
+                )
+              );
+            })();
+          }
+          return;
+        }
+
+        default:
+          replyErr(req.id, "METHOD_NOT_FOUND", `Unsupported bridge method: ${req.method}`);
+      }
+    },
+    [findFortNetwork, replyErr, replyOk]
+  );
+
+  // Establish origin-isolated MessageChannel handshake immediately on mount (even before Passkey unlock!)
+  useEffect(() => {
+    if (!parentOrigin || typeof window === "undefined" || !window.opener) return;
+
+    let initialized = false;
+    const onMessage = (ev: MessageEvent) => {
+      if (ev.origin !== parentOrigin) return;
+      if (
+        ev.data?.protocol !== FORTSCAN_BRIDGE_PROTOCOL ||
+        ev.data?.type !== "bridge_init" ||
+        !ev.ports?.[0]
+      ) {
+        return;
+      }
+      initialized = true;
+      const port = ev.ports[0];
+      portRef.current = port;
+      setChannelReady(true);
+
+      port.onmessage = (msgEv: MessageEvent<WalletBridgeRequest>) => {
+        const req = msgEv.data;
+        if (!req || req.protocol !== FORTSCAN_BRIDGE_PROTOCOL || typeof req.id !== "string") {
+          return;
+        }
+        void dispatchBridgeRequest(req);
+      };
+      port.start?.();
+    };
+
+    window.addEventListener("message", onMessage);
+
+    const announceReady = () => {
+      if (initialized || !window.opener) return;
+      try {
+        window.opener.postMessage(
+          { protocol: FORTSCAN_BRIDGE_PROTOCOL, type: "bridge_ready" },
+          parentOrigin
+        );
+      } catch {
+        // ignore
+      }
+    };
+
+    announceReady();
+    const retry = window.setInterval(() => {
+      if (initialized) {
+        clearInterval(retry);
+      } else {
+        announceReady();
+      }
+    }, 400);
+
+    return () => {
+      clearInterval(retry);
+      window.removeEventListener("message", onMessage);
+      if (portRef.current) {
+        portRef.current.close();
+        portRef.current = null;
+      }
+    };
+  }, [parentOrigin, dispatchBridgeRequest]);
+
+  // Drain any requests that arrived while the user was completing Passkey/passphrase unlock
+  useEffect(() => {
+    if (!unlocked || !activeAccount) return;
+    if (preUnlockQueueRef.current.length === 0) return;
+    const queued = preUnlockQueueRef.current.splice(0);
+    for (const req of queued) {
+      void dispatchBridgeRequest(req);
+    }
+  }, [unlocked, activeAccount, dispatchBridgeRequest]);
+
+  // Auto-expire view session locally
+  useEffect(() => {
+    if (!viewSession) return;
+    const remaining = viewSession.grant.expiresAtMs - Date.now();
+    if (remaining <= 0) {
+      setViewSession(null);
+      return;
+    }
+    const t = window.setTimeout(() => setViewSession(null), remaining);
+    return () => clearTimeout(t);
+  }, [viewSession]);
+
+  const currentConsent = consentQueue[0] ?? null;
+
+  const popConsent = () => setConsentQueue((q) => q.slice(1));
+
+  const handleRejectConsent = () => {
+    if (!currentConsent) return;
+    replyErr(currentConsent.req.id, "USER_REJECTED", "User rejected request in Honeypot.");
+    setStatusError(null);
+    popConsent();
+  };
+
+  const handleApproveConsent = async () => {
+    if (!currentConsent || !activeAccount?.fortitude) return;
+    setBusy(true);
+    setStatusError(null);
+
+    try {
+      if (currentConsent.kind === "view_session") {
+        const grant: ViewSessionGrant = {
+          sessionId: randomSessionId("view"),
+          chainId: currentConsent.chainId,
+          walletLabel: `Honeypot, ${activeAccount.label}`,
+          expiresAtMs: Date.now() + currentConsent.ttlSeconds * 1000,
+          maxNotesPerRequest: MAX_NOTES_PER_DECRYPT_REQUEST,
+          capabilities: ["decrypt_notes", "decrypt_contract_activity", "export_audit_receipt"],
+        };
+        setViewSession({ grant, scope: currentConsent.scope, decryptedCount: 0 });
+        setLastLog(
+          `Approved ${Math.round(currentConsent.ttlSeconds / 60)}m read-only view session (zero spend access).`
+        );
+        replyOk(currentConsent.req.id, grant);
+        popConsent();
+        return;
+      }
+
+      if (currentConsent.kind === "write_session") {
+        let callerTagByContract: Record<string, string> | undefined;
+        if (currentConsent.contractAllowlist?.length) {
+          await ensureFortZkReady();
+          callerTagByContract = {};
+          for (const addr of currentConsent.contractAllowlist.slice(0, 12)) {
+            try {
+              const tag = await getFortShieldedContractTag(activeAccount.fortitude, addr);
+              callerTagByContract[addr] = bytesToHex(tag);
+            } catch {
+              // skip
+            }
+          }
+        }
+        const grant: WriteSessionGrant = {
+          writeSessionId: randomSessionId("write"),
+          chainId: currentConsent.chainId,
+          walletLabel: `Honeypot, ${activeAccount.label}`,
+          ...(callerTagByContract && Object.keys(callerTagByContract).length > 0
+            ? { callerTagByContract }
+            : {}),
+        };
+        setWriteSession({
+          grant,
+          contractAllowlist: currentConsent.contractAllowlist,
+          submittedCount: 0,
+        });
+        setLastLog("Approved contract write bridge (per-tx signing required).");
+        replyOk(currentConsent.req.id, grant);
+        popConsent();
+        return;
+      }
+
+      if (currentConsent.kind === "audit_receipt") {
+        const opened = decryptSingleNoteForAudit(
+          activeAccount.fortitude.viewingDk,
+          currentConsent.note
+        );
+        if (!opened) {
+          throw new Error("This note does not belong to the active Honeypot viewing key.");
+        }
+        const bundle: AuditReceiptBundle = {
+          version: "fort-audit-receipt-v1",
+          chainId: viewSession?.grant.chainId ?? 4314,
+          txHash: currentConsent.txHash.replace(/^0x/i, "").toLowerCase(),
+          blockHeight: currentConsent.blockHeight,
+          commitmentHex: (
+            currentConsent.note.commitmentHex || "0".repeat(64)
+          )
+            .replace(/^0x/i, "")
+            .toLowerCase(),
+          valueBaseUnits: opened.valueBaseUnits,
+          assetIdHex: opened.assetIdHex,
+          memoUtf8: opened.memoUtf8,
+          blindingHex: opened.blindingHex,
+          merklePath: currentConsent.merklePath ?? {
+            leafIndex: currentConsent.outputIndex,
+            rootHex: "0".repeat(64),
+            siblingsHex: [],
+          },
+        };
+        setLastLog(`Exported single-note audit receipt for output #${currentConsent.outputIndex}.`);
+        replyOk(currentConsent.req.id, bundle);
+        popConsent();
+        return;
+      }
+
+      if (currentConsent.kind === "write_call") {
+        const net = findFortNetwork(currentConsent.chainId);
+        if (!net) {
+          throw new Error(`Fortitude chain ${currentConsent.chainId} is not configured in Honeypot.`);
+        }
+        await ensureFortZkReady();
+        const [status, finality] = await Promise.all([
+          getFortitudeStatus(net),
+          getFortitudeFinalityLatest(net),
+        ]);
+        const { notes, commitments } = await getFortitudeUnspentNotes(net, activeAccount.fortitude);
+        const gasLimit = currentConsent.call.l2CircuitId
+          ? FORT_FRC34_GAS_LIMIT
+          : FORT_FRC20_GAS_LIMIT;
+        const totalNeeded = currentConsent.feeBaseUnits + currentConsent.attachedBaseUnits;
+        const chosen = selectFortNotesForSpend(notes, totalNeeded);
+        const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+          net,
+          chosen,
+          finality,
+          commitments
+        );
+        const payloadBytes = hexToBytes(
+          currentConsent.call.calldataHex.trim().replace(/^0x/i, "")
+        );
+        const env = buildFortShieldedContractCall({
+          account: activeAccount.fortitude,
+          spends,
+          contractAddress: currentConsent.call.contractAddress,
+          payload: payloadBytes,
+          attachedValue: currentConsent.attachedBaseUnits,
+          disclosedValue:
+            currentConsent.attachedBaseUnits > 0n ? currentConsent.attachedBaseUnits : null,
+          gasLimit,
+          scoped: !currentConsent.call.l2CircuitId,
+          anchorRoot,
+          chainId: net.chainId,
+          genesisHash: status.genesis_hash || net.genesisHash,
+        });
+        const submitted = await submitFortitudeTx(net, env);
+        const txHashClean = String(submitted.tx_hash || "").replace(/^0x/i, "").toLowerCase();
+        const receipt: WriteCallReceipt = {
+          txHash: txHashClean,
+          submittedHeight: Number(status.height ?? 0),
+          status: "submitted",
+        };
+        setWriteSession((prev) =>
+          prev ? { ...prev, submittedCount: prev.submittedCount + 1 } : null
+        );
+        onRecordActivity?.({
+          chainKey: net.key,
+          chainName: net.shortName,
+          summary: `Fortscan Write: ${currentConsent.call.methodSignature}`,
+          amount:
+            currentConsent.attachedBaseUnits > 0n
+              ? formatFortUnits(currentConsent.attachedBaseUnits, 4)
+              : "",
+          symbol: net.symbol,
+          from: activeAccount.fortitude.address,
+          txHash: txHashClean,
+        });
+        setLastLog(`Submitted shielded contract call (${txHashClean.slice(0, 12)}…).`);
+        replyOk(currentConsent.req.id, receipt);
+        popConsent();
+      }
+    } catch (err: any) {
+      const msg = err?.message || "Failed to execute bridge action.";
+      setStatusError(msg);
+      if (currentConsent.kind === "write_call" || currentConsent.kind === "audit_receipt") {
+        // Keep modal open so user sees the error and can either retry or reject
+      } else {
+        replyErr(currentConsent.req.id, "BRIDGE_ERROR", msg);
+        popConsent();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Unauthorized origin or direct navigation without opener -> fail closed
+  if (!parentOrigin || !hasOpener) {
+    return (
+      <div className="hp-shell" style={{ justifyContent: "center" }}>
+        <div className="hp-card" style={{ maxWidth: 420, padding: 24, textAlign: "center" }}>
+          <AlertTriangle size={32} color="#dc2626" style={{ margin: "0 auto 12px" }} />
+          <h2 style={{ margin: "0 0 8px", fontSize: "1.05rem" }}>
+            {!parentOrigin ? "Origin Not Allowlisted" : "Opener Window Missing"}
+          </h2>
+          <p style={{ margin: 0, fontSize: "0.84rem", color: "var(--muted)", lineHeight: 1.5 }}>
+            {!parentOrigin ? (
+              <>
+                Honeypot&apos;s isolated oracle bridge only accepts connections from{" "}
+                <strong>https://fortscan.grexie.com</strong>.
+              </>
+            ) : (
+              <>
+                Close this tab and click <strong>Connect</strong> inside{" "}
+                <strong>https://fortscan.grexie.com</strong> so the origin-isolated MessageChannel
+                can attach cleanly.
+              </>
+            )}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  // While locked, show a clear bridge banner above Honeypot's normal Passkey/Passphrase unlock UI
+  if (!unlocked || !activeAccount) {
+    return (
+      <div style={{ width: "100%" }}>
+        <div
+          style={{
+            background: "linear-gradient(135deg, rgba(217,147,38,0.16), rgba(217,147,38,0.06))",
+            borderBottom: "1px solid var(--border)",
+            padding: "10px 16px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 8,
+            fontSize: "0.8rem",
+          }}
+        >
+          <ShieldCheck size={15} color="var(--honey)" />
+          <span>
+            <strong>{new URL(parentOrigin).host}</strong> is connecting to Honeypot: unlock to
+            review permissions
+          </span>
+        </div>
+        {children}
+      </div>
+    );
+  }
+
+  const fortAccounts = derivedAccounts.filter((a) => Boolean(a.fortitude));
+
+  return (
+    <div className="hp-shell" style={{ paddingBottom: 24 }}>
+      {/* Top Bar */}
+      <div className="hp-topbar">
+        <div className="hp-brand">
+          <img src="/logo.png" alt="Honeypot logo" />
+          <div>
+            <div className="hp-brand-name">Honeypot Bridge</div>
+            <div className="hp-brand-tag">Origin-Isolated Enclave</div>
+          </div>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <span
+            style={{
+              fontSize: "0.72rem",
+              padding: "4px 8px",
+              borderRadius: 999,
+              border: "1px solid var(--border)",
+              color: channelReady ? "var(--success)" : "var(--muted)",
+              fontWeight: 600,
+            }}
+          >
+            {channelReady ? "● Connected" : "○ Handshaking…"}
+          </span>
+          {onLock && (
+            <button
+              className="hp-icon-btn"
+              title="Lock Honeypot & Revoke Sessions"
+              onClick={() => {
+                setViewSession(null);
+                setWriteSession(null);
+                onLock();
+              }}
+            >
+              <Lock size={14} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Persistent Active Session Revoke Banner */}
+      {(viewSession || writeSession) && (
+        <div
+          className="hp-card"
+          style={{
+            width: "100%",
+            maxWidth: 440,
+            padding: "10px 14px",
+            marginBottom: 12,
+            borderColor: "rgba(22, 163, 74, 0.35)",
+            background: "rgba(22, 163, 74, 0.08)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+          }}
+        >
+          <div style={{ fontSize: "0.78rem", lineHeight: 1.4 }}>
+            <div style={{ fontWeight: 700, color: "var(--success)" }}>
+              Active Bridge: {new URL(parentOrigin).host}
+            </div>
+            <div style={{ color: "var(--muted)" }}>
+              {viewSession &&
+                `View Oracle (${Math.max(1, Math.ceil((viewSession.grant.expiresAtMs - Date.now()) / 60_000))}m left, ${viewSession.decryptedCount} notes)`}
+              {viewSession && writeSession ? ", " : ""}
+              {writeSession && `Write Bridge (${writeSession.submittedCount} sent)`}
+            </div>
+          </div>
+          <button
+            className="hp-pill-btn"
+            style={{
+              fontSize: "0.72rem",
+              padding: "5px 10px",
+              color: "#dc2626",
+              borderColor: "rgba(220,38,38,0.35)",
+              flexShrink: 0,
+            }}
+            onClick={() => {
+              setViewSession(null);
+              setWriteSession(null);
+              setLastLog("All Fortscan sessions revoked locally.");
+            }}
+          >
+            Revoke All
+          </button>
+        </div>
+      )}
+
+      {/* Account Selector */}
+      {fortAccounts.length > 1 && onSelectAccount && (
+        <div
+          className="hp-card"
+          style={{
+            width: "100%",
+            maxWidth: 440,
+            padding: "10px 14px",
+            marginBottom: 12,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            fontSize: "0.8rem",
+          }}
+        >
+          <span style={{ color: "var(--muted)" }}>Active Account</span>
+          <select
+            value={activeAccount.id}
+            onChange={(e) => onSelectAccount(e.target.value)}
+            style={{
+              background: "var(--surface-2, var(--bg))",
+              color: "var(--text)",
+              border: "1px solid var(--border)",
+              borderRadius: 8,
+              padding: "4px 8px",
+              fontSize: "0.78rem",
+            }}
+          >
+            {fortAccounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.label} ({a.fortitude!.address.slice(0, 10)}…{a.fortitude!.address.slice(-4)})
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      {/* Active Consent / Per-Tx Confirmation Card */}
+      {currentConsent ? (
+        <div className="hp-card" style={{ width: "100%", maxWidth: 440, padding: 18 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
+            {currentConsent.kind === "view_session" && <Eye size={18} color="var(--honey)" />}
+            {currentConsent.kind === "write_session" && <KeyRound size={18} color="var(--honey)" />}
+            {currentConsent.kind === "write_call" && <Shield size={18} color="var(--honey)" />}
+            {currentConsent.kind === "audit_receipt" && (
+              <ShieldCheck size={18} color="var(--honey)" />
+            )}
+            <div>
+              <div style={{ fontWeight: 700, fontSize: "0.95rem" }}>
+                {currentConsent.kind === "view_session" && "Approve Read-Only View Session"}
+                {currentConsent.kind === "write_session" && "Approve Contract Write Bridge"}
+                {currentConsent.kind === "write_call" && "Confirm Shielded Contract Write"}
+                {currentConsent.kind === "audit_receipt" && "Export Single-Note Audit Receipt"}
+              </div>
+              <div style={{ fontSize: "0.74rem", color: "var(--muted)" }}>
+                Requested by <strong>{parentOrigin}</strong>
+              </div>
+            </div>
+          </div>
+
+          {currentConsent.kind === "view_session" && (
+            <div style={{ fontSize: "0.82rem", lineHeight: 1.55, color: "var(--muted)" }}>
+              <p style={{ margin: "0 0 10px" }}>
+                Allows Fortscan to request local trial-decryption of shielded notes using your{" "}
+                <strong>ML-KEM-768 viewing key only</strong> inside Honeypot.
+              </p>
+              <ul style={{ margin: "0 0 14px", paddingLeft: 18 }}>
+                <li>Zero spend access (<code>spend_sk</code> is never touched)</li>
+                <li>
+                  Auto-expires in{" "}
+                  <strong>{Math.round(currentConsent.ttlSeconds / 60)} minutes</strong>
+                </li>
+                <li>Hard cap of 64 notes per request; blinding factors are stripped</li>
+                <li>Revoke anytime with one click</li>
+              </ul>
+            </div>
+          )}
+
+          {currentConsent.kind === "write_session" && (
+            <div style={{ fontSize: "0.82rem", lineHeight: 1.55, color: "var(--muted)" }}>
+              <p style={{ margin: "0 0 10px" }}>
+                Allows Fortscan to propose smart-contract write calls on Fortitude Chain{" "}
+                <strong>{currentConsent.chainId}</strong>.
+              </p>
+              <ul style={{ margin: "0 0 14px", paddingLeft: 18 }}>
+                <li>Every single transaction requires your explicit review &amp; click here</li>
+                <li>Your <code>spend_sk</code> never leaves Honeypot</li>
+                <li>Dry-run simulation &amp; exact fees shown before proving</li>
+              </ul>
+            </div>
+          )}
+
+          {currentConsent.kind === "audit_receipt" && (
+            <div style={{ fontSize: "0.82rem", lineHeight: 1.55, color: "var(--muted)" }}>
+              <p style={{ margin: "0 0 12px" }}>
+                Export a cryptographic opening for{" "}
+                <strong>
+                  output #{currentConsent.outputIndex} in block #
+                  {currentConsent.blockHeight.toLocaleString()}
+                </strong>
+                ? Only this single note&apos;s blinding factor is exported; your viewing key remains
+                private inside Honeypot.
+              </p>
+            </div>
+          )}
+
+          {currentConsent.kind === "write_call" && (
+            <div style={{ fontSize: "0.8rem", display: "grid", gap: 8, marginBottom: 14 }}>
+              <div
+                style={{
+                  border: "1px solid var(--border)",
+                  borderRadius: 10,
+                  padding: "10px 12px",
+                  display: "grid",
+                  gap: 6,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                  <span style={{ color: "var(--muted)" }}>Contract</span>
+                  <code style={{ fontSize: "0.75rem" }}>
+                    {currentConsent.call.contractAddress.slice(0, 14)}…
+                    {currentConsent.call.contractAddress.slice(-6)}
+                  </code>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                  <span style={{ color: "var(--muted)" }}>Method</span>
+                  <strong style={{ fontFamily: "monospace", fontSize: "0.76rem" }}>
+                    {currentConsent.call.methodSignature}
+                  </strong>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                  <span style={{ color: "var(--muted)" }}>Attached FORT</span>
+                  <span style={{ fontFamily: "monospace" }}>
+                    {formatFortUnits(currentConsent.attachedBaseUnits, 6)} FORT
+                  </span>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                  <span style={{ color: "var(--muted)" }}>Protocol Fee</span>
+                  <span style={{ fontFamily: "monospace" }}>
+                    {formatFortUnits(currentConsent.feeBaseUnits, 6)} FORT
+                  </span>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                  <span style={{ color: "var(--muted)" }}>Dry-Run Simulation</span>
+                  <span
+                    style={{
+                      fontWeight: 600,
+                      color: currentConsent.simLoading
+                        ? "var(--muted)"
+                        : currentConsent.simResult?.ok
+                          ? "var(--success)"
+                          : "#d97706",
+                    }}
+                  >
+                    {currentConsent.simLoading
+                      ? "Simulating…"
+                      : currentConsent.simResult?.ok
+                        ? "✓ Passed"
+                        : `⚠ ${currentConsent.simResult?.error || "Simulation warning"}`}
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {statusError && (
+            <div
+              className="hp-alert"
+              style={{
+                marginBottom: 12,
+                background: "rgba(220,38,38,0.1)",
+                borderColor: "rgba(220,38,38,0.35)",
+                color: "#dc2626",
+                fontSize: "0.78rem",
+              }}
+            >
+              {statusError}
+            </div>
+          )}
+
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <button
+              className="hp-btn secondary"
+              disabled={busy}
+              onClick={handleRejectConsent}
+              style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+            >
+              <X size={15} /> Reject
+            </button>
+            <button
+              className="hp-btn primary"
+              disabled={busy}
+              onClick={() => void handleApproveConsent()}
+              style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+            >
+              <Check size={15} />
+              {busy
+                ? currentConsent.kind === "write_call"
+                  ? "Proving STARK…"
+                  : "Approving…"
+                : currentConsent.kind === "write_call"
+                  ? "Prove & Submit"
+                  : "Approve"}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div
+          className="hp-card"
+          style={{ width: "100%", maxWidth: 440, padding: 18, textAlign: "center" }}
+        >
+          <ShieldCheck size={28} color="var(--success)" style={{ margin: "0 auto 10px" }} />
+          <div style={{ fontWeight: 700, fontSize: "0.94rem", marginBottom: 6 }}>
+            {viewSession || writeSession
+              ? "Honeypot Bridge Active"
+              : "Connected to Fortscan"}
+          </div>
+          <p style={{ margin: "0 0 12px", fontSize: "0.8rem", color: "var(--muted)", lineHeight: 1.5 }}>
+            Keep this window open in the background while using{" "}
+            <strong>{new URL(parentOrigin).host}</strong>. Your viewing key and spend key stay
+            exclusively inside Honeypot.
+          </p>
+          {lastLog && (
+            <div
+              style={{
+                fontSize: "0.75rem",
+                padding: "8px 10px",
+                borderRadius: 8,
+                background: "var(--surface-2, rgba(128,128,128,0.08))",
+                color: "var(--muted)",
+                fontFamily: "monospace",
+              }}
+            >
+              {lastLog}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

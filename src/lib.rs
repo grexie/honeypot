@@ -208,7 +208,8 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
             .get(&"accept-encoding".to_string())
             .iter()
             .any(|v| core::str::from_utf8(v).map(|s| s.contains("gzip")).unwrap_or(false));
-        serve_static(path, is_head, accepts_gzip, response_out);
+        let has_version_query = raw_path.contains("?v=") || raw_path.contains("&v=");
+        serve_static(path, is_head, accepts_gzip, has_version_query, response_out);
     }
 }
 
@@ -277,7 +278,13 @@ fn read_embedded_public_file(rel_path: &str) -> Option<Vec<u8>> {
     None
 }
 
-fn serve_static(path: &str, is_head: bool, accepts_gzip: bool, out: ResponseOutparam) {
+fn serve_static(
+    path: &str,
+    is_head: bool,
+    accepts_gzip: bool,
+    has_version_query: bool,
+    out: ResponseOutparam,
+) {
     if path.contains("..")
         || path.contains('\0')
         || path.contains('\\')
@@ -300,8 +307,10 @@ fn serve_static(path: &str, is_head: bool, accepts_gzip: bool, out: ResponseOutp
         send_bytes(out, 404, "text/plain; charset=utf-8", "no-store", b"Not Found", is_head);
         return;
     }
-    let cc = if trimmed.starts_with("assets/") {
+    let cc = if trimmed.starts_with("assets/") || (trimmed.ends_with(".wasm") && has_version_query) {
         "public, max-age=31536000, immutable"
+    } else if trimmed.ends_with(".wasm") {
+        "no-cache"
     } else {
         "public, max-age=86400"
     };

@@ -22,6 +22,7 @@ import {
   encodeFrc20Transfer,
   encodeShieldedAddressV2,
   fixedResourceBaseFee,
+  FORT_ZK_WASM_SHA256,
   getWalletShieldedAddress,
   getWalletShieldedContractTag,
   hexToBytes as libHexToBytes,
@@ -58,7 +59,7 @@ export type { NoteMerklePath, OwnedShieldedNote, ShieldedNoteRecord, ShieldedTxE
 let fortZkPromise: Promise<void> | null = null;
 export function ensureFortZkReady(): Promise<void> {
   if (!fortZkPromise) {
-    fortZkPromise = initFortZk("/fort_zk.wasm").catch((err) => {
+    fortZkPromise = initFortZk(`/fort_zk.wasm?v=${FORT_ZK_WASM_SHA256.slice(0, 12)}`).catch((err) => {
       fortZkPromise = null;
       throw err;
     });
