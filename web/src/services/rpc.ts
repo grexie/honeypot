@@ -738,6 +738,37 @@ export async function getFortitudeFrc20Balance(
   return 0n;
 }
 
+const GRANTS_DAO_VOTING_POWER_SELECTOR = "22c8724f"; // effectiveVotingPower(tag32) -> uint128 LE
+
+export async function getFortitudeGrantsReputation(
+  network: NetworkConfig,
+  contractAddress: string,
+  account: FortitudeAccount
+): Promise<bigint> {
+  try {
+    const callerTag = await getFortShieldedContractTag(account, contractAddress);
+    const res = await fortitudeApi<{ output_hex?: string }>(network, "/call", {
+      method: "POST",
+      body: {
+        to: contractAddress,
+        data_hex: GRANTS_DAO_VOTING_POWER_SELECTOR + bytesToHex(callerTag),
+      },
+    });
+    if (res?.output_hex) {
+      const bytes = hexToBytes(res.output_hex);
+      const len = Math.min(bytes.length, 16);
+      let v = 0n;
+      for (let i = 0; i < len; i++) {
+        v |= BigInt(bytes[i]) << (8n * BigInt(i));
+      }
+      return v;
+    }
+  } catch {
+    // non-fatal
+  }
+  return 0n;
+}
+
 const frc20IconCache = new Map<string, string | null>();
 
 export async function getFortitudeFrc20IconUrl(
@@ -852,6 +883,12 @@ export async function fetchAllTokenBalances(
           } else if (tok.kind === "frc34") {
             const { totalBalance } = await syncFrc34AccountState(network, tok.address, fortAccount);
             balances[tok.address] = totalBalance;
+          } else if (tok.kind === "reputation") {
+            balances[tok.address] = await getFortitudeGrantsReputation(
+              network,
+              tok.address,
+              fortAccount
+            );
           } else {
             balances[tok.address] = await getFortitudeFrc20Balance(network, tok.address, fortAccount);
           }

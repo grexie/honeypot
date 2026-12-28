@@ -200,6 +200,12 @@ export const App: React.FC = () => {
   const [showSend, setShowSend] = useState(false);
   const [sendInitialToken, setSendInitialToken] = useState<TokenConfig | undefined>(undefined);
   const [showReceive, setShowReceive] = useState(false);
+  const [receiveInitialTab, setReceiveInitialTab] = useState<
+    "evm" | "shielded" | "frc20tag" | undefined
+  >(undefined);
+  const [receiveInitialTargetId, setReceiveInitialTargetId] = useState<string | undefined>(
+    undefined
+  );
   const [showSeedVault, setShowSeedVault] = useState(false);
   const [showWcModal, setShowWcModal] = useState(false);
   const [showAddToken, setShowAddToken] = useState(false);
@@ -1502,7 +1508,14 @@ export const App: React.FC = () => {
             Send
           </button>
 
-          <button className="hp-action-btn" onClick={() => setShowReceive(true)}>
+          <button
+            className="hp-action-btn"
+            onClick={() => {
+              setReceiveInitialTab(undefined);
+              setReceiveInitialTargetId(undefined);
+              setShowReceive(true);
+            }}
+          >
             <span className="hp-action-circle">
               <ArrowDownLeft size={18} />
             </span>
@@ -1694,14 +1707,25 @@ export const App: React.FC = () => {
               <div>
                 {activeTokens.map((tok) => {
                   const raw = balances[tok.address] ?? 0n;
-                  const formatted = formatTokenBalance(raw, tok.decimals, 5);
+                  const isReputation = tok.kind === "reputation" || Boolean(tok.nonTransferable);
+                  const formatted = isReputation
+                    ? raw.toLocaleString("en-US")
+                    : formatTokenBalance(raw, tok.decimals, 5);
                   const spot = tok.llamaPriceKey ? prices[tok.llamaPriceKey] ?? 0 : 0;
-                  const usdVal = Number(formatted) * spot;
+                  const usdVal = isReputation ? 0 : Number(formatted) * spot;
                   return (
                     <div
                       key={tok.address}
                       className="hp-token-row"
                       onClick={() => {
+                        if (isReputation) {
+                          setReceiveInitialTab("frc20tag");
+                          setReceiveInitialTargetId(
+                            activeNetwork.chainId === 4134 ? "dao:mainnet" : "dao:maranaia"
+                          );
+                          setShowReceive(true);
+                          return;
+                        }
                         setSendInitialToken(tok);
                         setShowSend(true);
                       }}
@@ -1709,10 +1733,14 @@ export const App: React.FC = () => {
                       <div style={{ display: "flex", alignItems: "center", gap: 11 }}>
                         <TokenIcon token={tok} network={activeNetwork} size={38} />
                         <div>
-                          <div style={{ fontWeight: 650, fontSize: "0.93rem" }}>{tok.name}</div>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, fontSize: "0.93rem" }}>
+                            <span>{tok.name}</span>
+                            {isReputation && <span className="hp-badge purple">Reputation</span>}
+                          </div>
                           <div className="hp-muted" style={{ fontSize: "0.76rem" }}>
-                            {tok.symbol}
-                            {spot > 0 ? ` ($${spot.toLocaleString(undefined, { maximumFractionDigits: 2 })})` : ""}
+                            {isReputation
+                              ? `${tok.symbol} · Non-transferable`
+                              : `${tok.symbol}${spot > 0 ? ` ($${spot.toLocaleString(undefined, { maximumFractionDigits: 2 })})` : ""}`}
                           </div>
                         </div>
                       </div>
@@ -1721,10 +1749,16 @@ export const App: React.FC = () => {
                         <div className="hp-mono" style={{ fontWeight: 650, fontSize: "0.92rem" }}>
                           {formatted} {tok.symbol}
                         </div>
-                        {spot > 0 && (
+                        {isReputation ? (
                           <div className="hp-muted" style={{ fontSize: "0.75rem" }}>
-                            ${usdVal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            Voting Power
                           </div>
+                        ) : (
+                          spot > 0 && (
+                            <div className="hp-muted" style={{ fontSize: "0.75rem" }}>
+                              ${usdVal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </div>
+                          )
                         )}
                       </div>
                     </div>
@@ -2141,9 +2175,13 @@ export const App: React.FC = () => {
         <SendModal
           network={activeNetwork}
           account={activeAccount}
-          tokens={activeTokens}
+          tokens={activeTokens.filter((t) => t.kind !== "reputation" && !t.nonTransferable)}
           balances={balances}
-          initialToken={sendInitialToken}
+          initialToken={
+            sendInitialToken && sendInitialToken.kind !== "reputation" && !sendInitialToken.nonTransferable
+              ? sendInitialToken
+              : undefined
+          }
           onAuthorizeAction={authorizeDestructiveAction}
           onClose={() => setShowSend(false)}
           onSuccess={async (rec) => {
@@ -2179,7 +2217,13 @@ export const App: React.FC = () => {
           network={activeNetwork}
           account={activeAccount}
           tokens={activeTokens}
-          onClose={() => setShowReceive(false)}
+          initialTab={receiveInitialTab}
+          initialContractTargetId={receiveInitialTargetId}
+          onClose={() => {
+            setShowReceive(false);
+            setReceiveInitialTab(undefined);
+            setReceiveInitialTargetId(undefined);
+          }}
         />
       )}
 

@@ -8,12 +8,21 @@ import {
 } from "../crypto/fortitude";
 import type { NetworkConfig } from "../services/networks";
 import { resolvePinnedFortFrc20Contract } from "../services/rpc";
-import { DEFAULT_FORT_TFRC20_ADDR, type TokenConfig } from "../services/tokens";
+import {
+  DEFAULT_FORT_TFRC20_ADDR,
+  FORT_GRANTS_DAO_MAINNET_ADDR,
+  FORT_GRANTS_DAO_MARANAIA_ADDR,
+  type TokenConfig,
+} from "../services/tokens";
+
+const FORT_ADDR_RE = /^fort1[a-z0-9]{58}$/;
 
 interface ReceiveModalProps {
   network: NetworkConfig;
   account: DerivedWalletAccount;
   tokens?: TokenConfig[];
+  initialTab?: "evm" | "shielded" | "frc20tag";
+  initialContractTargetId?: string;
   onClose: () => void;
 }
 
@@ -21,21 +30,64 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
   network,
   account,
   tokens = [],
+  initialTab: forcedInitialTab,
+  initialContractTargetId,
   onClose,
 }) => {
   const hasEvm = Boolean(account.evmAddress);
   const hasFort = Boolean(account.fortitude);
   const initialTab: "evm" | "shielded" | "frc20tag" =
-    network.kind === "fortitude" && hasFort
+    forcedInitialTab ??
+    (network.kind === "fortitude" && hasFort
       ? "shielded"
       : hasEvm
         ? "evm"
-        : "shielded";
+        : "shielded");
 
   const frc20Tokens = tokens.filter((t) => t.kind === "frc20");
-  const [selectedFrc20Addr, setSelectedFrc20Addr] = useState<string>(
-    frc20Tokens[0]?.address ?? DEFAULT_FORT_TFRC20_ADDR
+  const tagTargets = [
+    ...frc20Tokens.map((t) => ({
+      id: `frc20:${t.address}`,
+      label: `${t.symbol} (${t.address.slice(0, 10)}…${t.address.slice(-6)})`,
+      shortLabel: t.symbol,
+      address: resolvePinnedFortFrc20Contract(network, t.address),
+    })),
+    ...(frc20Tokens.length === 0
+      ? [
+          {
+            id: `frc20:${DEFAULT_FORT_TFRC20_ADDR}`,
+            label: `tFRC20 (${DEFAULT_FORT_TFRC20_ADDR.slice(0, 10)}…${DEFAULT_FORT_TFRC20_ADDR.slice(-6)})`,
+            shortLabel: "tFRC20",
+            address: resolvePinnedFortFrc20Contract(network, DEFAULT_FORT_TFRC20_ADDR),
+          },
+        ]
+      : []),
+    {
+      id: "dao:mainnet",
+      label: "Fortitude Grants · Mainnet 4134",
+      shortLabel: "Fortitude Grants (Mainnet 4134)",
+      address: FORT_GRANTS_DAO_MAINNET_ADDR,
+    },
+    {
+      id: "dao:maranaia",
+      label: "Fortitude Grants · Maranaia 4314",
+      shortLabel: "Fortitude Grants (Maranaia 4314)",
+      address: FORT_GRANTS_DAO_MARANAIA_ADDR,
+    },
+    {
+      id: "custom",
+      label: "Custom Contract (fort1…)",
+      shortLabel: "Custom Contract",
+      address: "",
+    },
+  ];
+
+  const [selectedTargetId, setSelectedTargetId] = useState<string>(
+    initialContractTargetId && tagTargets.some((t) => t.id === initialContractTargetId)
+      ? initialContractTargetId
+      : tagTargets[0].id
   );
+  const [customContractAddr, setCustomContractAddr] = useState<string>("");
   const [addrTab, setAddrTab] = useState<"evm" | "shielded" | "frc20tag">(initialTab);
   const [shieldedStr, setShieldedStr] = useState<string>("");
   const [frc20TagHex, setFrc20TagHex] = useState<string>("");
@@ -43,6 +95,17 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
   const [retrySeq, setRetrySeq] = useState(0);
   const [qrUrl, setQrUrl] = useState<string>("");
   const [copied, setCopied] = useState(false);
+
+  const selectedTarget =
+    tagTargets.find((t) => t.id === selectedTargetId) ?? tagTargets[0];
+  const resolvedContractAddr =
+    selectedTarget.id === "custom"
+      ? customContractAddr.trim().toLowerCase()
+      : selectedTarget.address;
+  const customAddrInvalid =
+    selectedTarget.id === "custom" &&
+    resolvedContractAddr.length > 0 &&
+    !FORT_ADDR_RE.test(resolvedContractAddr);
 
   useEffect(() => {
     if (!account.fortitude) return;
@@ -57,11 +120,13 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
           setZkError(err instanceof Error ? err.message : "Failed to initialize fort_zk.wasm");
         }
       });
-    const pinnedContract = resolvePinnedFortFrc20Contract(
-      network,
-      selectedFrc20Addr || DEFAULT_FORT_TFRC20_ADDR
-    );
-    getFortShieldedContractTag(account.fortitude, pinnedContract)
+    if (!FORT_ADDR_RE.test(resolvedContractAddr)) {
+      setFrc20TagHex("");
+      return () => {
+        cancelled = true;
+      };
+    }
+    getFortShieldedContractTag(account.fortitude, resolvedContractAddr)
       .then((tag) => {
         if (!cancelled) setFrc20TagHex(bytesToHex(tag));
       })
@@ -69,17 +134,16 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
         if (!cancelled) {
           setFrc20TagHex("");
           setZkError((prev) =>
-            prev ?? (err instanceof Error ? err.message : "Failed to derive FRC-20 tag32")
+            prev ?? (err instanceof Error ? err.message : "Failed to derive contract tag32")
           );
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [account.fortitude, network, selectedFrc20Addr, retrySeq]);
+  }, [account.fortitude, resolvedContractAddr, retrySeq]);
 
-  const selectedFrc20Symbol =
-    frc20Tokens.find((t) => t.address === selectedFrc20Addr)?.symbol ?? "tFRC20";
+  const selectedTargetLabel = selectedTarget.shortLabel;
 
   const activeValue =
     addrTab === "evm"
@@ -153,24 +217,39 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
               disabled={!hasFort}
               onClick={() => setAddrTab("frc20tag")}
             >
-              FRC-20 Tag
+              Contract Tag
             </button>
           </div>
 
-          {addrTab === "frc20tag" && frc20Tokens.length > 1 && (
-            <div style={{ marginBottom: 12, textAlign: "left" }}>
+          {addrTab === "frc20tag" && (
+            <div style={{ marginBottom: 12, textAlign: "left", display: "flex", flexDirection: "column", gap: 8 }}>
               <select
-                className="hp-input"
-                aria-label="Select FRC-20 token"
-                value={selectedFrc20Addr}
-                onChange={(e) => setSelectedFrc20Addr(e.target.value)}
+                className="hp-select"
+                aria-label="Select Fortitude contract"
+                value={selectedTargetId}
+                onChange={(e) => setSelectedTargetId(e.target.value)}
               >
-                {frc20Tokens.map((t) => (
-                  <option key={t.address} value={t.address}>
-                    {t.symbol} ({t.address.slice(0, 10)}…{t.address.slice(-6)})
+                {tagTargets.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.label}
                   </option>
                 ))}
               </select>
+              {selectedTarget.id === "custom" && (
+                <input
+                  className="hp-input hp-mono"
+                  placeholder="fort1... contract address"
+                  value={customContractAddr}
+                  onChange={(e) => setCustomContractAddr(e.target.value)}
+                  spellCheck={false}
+                  autoComplete="off"
+                />
+              )}
+              {resolvedContractAddr && !customAddrInvalid && (
+                <div className="hp-mono hp-muted" style={{ fontSize: "0.71rem", wordBreak: "break-all" }}>
+                  Contract: {resolvedContractAddr}
+                </div>
+              )}
             </div>
           )}
 
@@ -196,7 +275,7 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
                   ? `Ethereum / BSC / Base / Polygon (${account.evmPath})`
                   : addrTab === "shielded"
                     ? `Fortitude Shielded Address (Checksummed forts2: + KoalaBear STARK)`
-                    : `Anonymous ${selectedFrc20Symbol} Holder Tag (64-char hex tag32)`}
+                    : `Public ${selectedTargetLabel} Caller Tag (64-char hex tag32)`}
               </span>
             </div>
             <div
@@ -209,7 +288,14 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
                 color: "var(--addr-text)",
               }}
             >
-              {activeValue || (zkError ? `Error: ${zkError}` : "Initializing fort_zk.wasm…")}
+              {activeValue ||
+                (customAddrInvalid
+                  ? "Enter a valid fort1… contract address (63 chars)."
+                  : selectedTarget.id === "custom" && addrTab === "frc20tag" && !resolvedContractAddr
+                    ? "Enter a fort1… contract address above."
+                    : zkError
+                      ? `Error: ${zkError}`
+                      : "Initializing fort_zk.wasm…")}
             </div>
             {zkError && !activeValue && (
               <button
@@ -229,7 +315,7 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
               : addrTab === "shielded"
                 ? "Copy forts2:... Shielded Address"
                 : addrTab === "frc20tag"
-                  ? `Copy Anonymous ${selectedFrc20Symbol} Tag`
+                  ? `Copy ${selectedTargetLabel} Tag`
                   : "Copy Address"}
           </button>
         </div>

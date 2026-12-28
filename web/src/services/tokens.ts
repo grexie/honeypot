@@ -7,11 +7,12 @@ import { getAddress } from "viem";
 
 export interface TokenConfig {
   chainKey: string;
-  address: string; // "native" for native coin, 0x... for ERC-20, fort1... for FRC-20 / FRC-34
+  address: string; // "native" for native coin, 0x... for ERC-20, fort1... for FRC-20 / FRC-34 / Reputation
   symbol: string;
   name: string;
   decimals: number;
-  kind: "native" | "erc20" | "frc20" | "frc34";
+  kind: "native" | "erc20" | "frc20" | "frc34" | "reputation";
+  nonTransferable?: boolean;
   llamaPriceKey?: string;
   color: string;
   iconUrl?: string;
@@ -21,6 +22,10 @@ export interface TokenConfig {
 export const NATIVE_ZERO = "0x0000000000000000000000000000000000000000";
 export const DEFAULT_FORT_TFRC20_ADDR =
   "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9";
+export const FORT_GRANTS_DAO_MARANAIA_ADDR =
+  "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h";
+export const FORT_GRANTS_DAO_MAINNET_ADDR =
+  "fort1sngsy2vfvywy290mjtsdcps6nmatn96hjk8rasw3lj8gfw75vngsxdwlcg";
 
 const TW_BASE = "https://raw.githubusercontent.com/trustwallet/assets/master/blockchains";
 const SMOLDAPP_BASE = "https://raw.githubusercontent.com/SmolDapp/tokenAssets/main/tokens";
@@ -113,6 +118,17 @@ export const DEFAULT_TOKENS: TokenConfig[] = [
     decimals: 18,
     kind: "frc20",
     color: "#c084fc",
+    iconUrl: "https://grexie.com/brands/fortitude.png",
+  },
+  {
+    chainKey: "fortitude-testnet",
+    address: FORT_GRANTS_DAO_MARANAIA_ADDR,
+    symbol: "REP",
+    name: "Fortitude Grants",
+    decimals: 0,
+    kind: "reputation",
+    nonTransferable: true,
+    color: "#4e2a9e",
     iconUrl: "https://grexie.com/brands/fortitude.png",
   },
 
