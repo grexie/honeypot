@@ -1,13 +1,16 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { HDKey } from "@scure/bip32";
-import { Check, KeyRound, Plus, Shield, Trash2, Upload, Users, X } from "lucide-react";
+import { Check, FileUp, KeyRound, Plus, Shield, Trash2, Upload, Users, X } from "lucide-react";
 import {
   isValidMnemonic,
   normalizeEvmPrivateKey,
   normalizeMnemonic,
   type DerivedWalletAccount,
 } from "../crypto/bip";
-import { importFortitudeFromKeyInput } from "../crypto/fortitude";
+import {
+  detectFortitudeKeyInputFormat,
+  importFortitudeFromKeyInput,
+} from "../crypto/fortitude";
 import { IosSwitch } from "./IosSwitch";
 
 interface AccountsModalProps {
@@ -51,6 +54,7 @@ export const AccountsModal: React.FC<AccountsModalProps> = ({
   // Import Fortitude key tab
   const [fortLabel, setFortLabel] = useState("");
   const [fortKeyInput, setFortKeyInput] = useState("");
+  const fortFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Import extra seed phrase wallet tab
   const [seedLabel, setSeedLabel] = useState("");
@@ -58,6 +62,7 @@ export const AccountsModal: React.FC<AccountsModalProps> = ({
 
   const primaryCount = accounts.filter((a) => a.source === "primary24").length;
   const seedCheck = seedInput.trim() ? isValidMnemonic(seedInput) : null;
+  const fortDetectedFormat = fortKeyInput.trim() ? detectFortitudeKeyInputFormat(fortKeyInput) : null;
 
   const canDelete = (acct: DerivedWalletAccount) => {
     if (accounts.length <= 1) return false;
@@ -116,7 +121,11 @@ export const AccountsModal: React.FC<AccountsModalProps> = ({
     e.preventDefault();
     setError(null);
     try {
-      const { normalizedKeyHex } = importFortitudeFromKeyInput(fortKeyInput);
+      const { account, normalizedKeyHex } = importFortitudeFromKeyInput(fortKeyInput);
+      // Zeroize the validation-only temporary key buffers immediately ([HP-09]); App re-hydrates from normalizedKeyHex.
+      account.secretKey.fill(0);
+      account.viewingDk.fill(0);
+      account.spendKey.fill(0);
       const label =
         fortLabel.trim() ||
         `Imported Fortitude #${accounts.filter((a) => a.source === "imported-fort").length + 1}`;
@@ -125,6 +134,33 @@ export const AccountsModal: React.FC<AccountsModalProps> = ({
       setFortKeyInput("");
     } catch (err: any) {
       setError(err?.message || "Invalid Fortitude private key.");
+    }
+  };
+
+  const handleLoadFortKeyFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    setError(null);
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (file.size > 65_536) {
+      setError("Fortitude key or recovery file exceeds 64 KiB.");
+      return;
+    }
+    try {
+      const text = await file.text();
+      setFortKeyInput(text.trim());
+      if (!fortLabel.trim() && text.trim().startsWith("{")) {
+        try {
+          const parsed = JSON.parse(text);
+          if (typeof parsed?.name === "string" && parsed.name.trim()) {
+            setFortLabel(parsed.name.trim().slice(0, 80));
+          }
+        } catch {
+          // ignore non-JSON or malformed JSON until submit
+        }
+      }
+    } catch (err: any) {
+      setError(err?.message || "Could not read Fortitude key file.");
     }
   };
 
@@ -398,24 +434,55 @@ export const AccountsModal: React.FC<AccountsModalProps> = ({
                 <label className="hp-label">Account Name</label>
                 <input
                   className="hp-input"
-                  placeholder="e.g. Fortitude Validator / CLI Key"
+                  placeholder="e.g. Vault Treasury / Validator Key"
                   value={fortLabel}
                   onChange={(e) => setFortLabel(e.target.value)}
                 />
               </div>
               <div className="hp-field">
-                <label className="hp-label">
-                  Fortitude 32-Byte Seed Hex (64 hex chars) or ML-DSA-65 Secret Key
-                </label>
+                <div className="hp-row" style={{ marginBottom: 6, alignItems: "center" }}>
+                  <label className="hp-label" style={{ marginBottom: 0 }}>
+                    Vault Key Token (fortk1:…), Recovery JSON, or 32-Byte Seed Hex
+                  </label>
+                  <button
+                    type="button"
+                    className="hp-pill-btn"
+                    style={{ padding: "4px 10px", fontSize: "0.72rem", flexShrink: 0 }}
+                    onClick={() => fortFileInputRef.current?.click()}
+                  >
+                    <FileUp size={12} />
+                    Load File
+                  </button>
+                  <input
+                    ref={fortFileInputRef}
+                    type="file"
+                    accept="application/json,.json,.txt"
+                    style={{ display: "none" }}
+                    onChange={(e) => void handleLoadFortKeyFile(e)}
+                  />
+                </div>
                 <textarea
                   className="hp-textarea hp-mono"
                   rows={3}
-                  placeholder="64-char hex seed or exported Fortitude key JSON..."
+                  placeholder="Paste fortk1:... token from Vault, Vault/fort-crypto JSON, or 64-char hex seed..."
                   value={fortKeyInput}
                   onChange={(e) => setFortKeyInput(e.target.value)}
                   autoComplete="off"
                   spellCheck={false}
                 />
+                {fortDetectedFormat && (
+                  <div style={{ marginTop: 6 }}>
+                    <span
+                      className={
+                        fortDetectedFormat.includes("unsupported")
+                          ? "hp-badge red"
+                          : "hp-badge green"
+                      }
+                    >
+                      {fortDetectedFormat}
+                    </span>
+                  </div>
+                )}
               </div>
               <button className="hp-btn-primary" type="submit" disabled={!fortKeyInput.trim()}>
                 <Shield size={16} />

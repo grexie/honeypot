@@ -250,6 +250,14 @@ const TX_BODY_V3_DOMAIN = te.encode("fort:tx:body:v3:");
 const DERIV_IDENTITY_DOMAIN = te.encode("fort:wallet:mldsa65:v1:");
 const DERIV_VIEWING_DOMAIN = te.encode("fort:wallet:mlkem768:v1:");
 const DERIV_SPEND_DOMAIN = te.encode("fort:wallet:spend:v1:");
+const FORTK1_PREFIX = "fortk1:";
+const FORTK1_CHECKSUM_DOMAIN = te.encode("fort:fortk1:v1:");
+const FORT_SHIELDED_ID_DOMAIN = te.encode("fort:shielded-id:v1:");
+
+const FORTK1_KIND_SHIELDED_V2 = 0x02; // spendKey(32) || viewingSeed(64) || identitySeed(32)
+const FORTK1_KIND_SHIELDED_V2_NO_ID = 0x03; // spendKey(32) || viewingSeed(64)
+const FORTK1_KIND_LEGACY_SIGNING = 0x11; // identitySeed(32)
+const FORTK1_KIND_LEGACY_WITH_AUX = 0x12; // spendKey(32) || viewingSeed(64) || identitySeed(32)
 
 export interface ShieldedPaymentAddress {
   display_id: string;
@@ -540,11 +548,349 @@ export function decodeFip4String(bytes: Uint8Array): string {
   return td.decode(bytes);
 }
 
+function bytesEqualConstantTime(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+function isAllZeroBytes(bytes: Uint8Array): boolean {
+  let acc = 0;
+  for (let i = 0; i < bytes.length; i++) acc |= bytes[i];
+  return acc === 0;
+}
+
+function toBase64UrlNoPad(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromBase64UrlStrict(encoded: string): Uint8Array {
+  if (!encoded || !/^[A-Za-z0-9_-]+$/.test(encoded)) {
+    throw new Error("Fortitude key token contains invalid characters or padding.");
+  }
+  const padLen = (4 - (encoded.length % 4)) % 4;
+  if (padLen === 3) {
+    throw new Error("Invalid Fortitude key token base64url length.");
+  }
+  const b64 = encoded.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat(padLen);
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  if (toBase64UrlNoPad(out) !== encoded) {
+    out.fill(0);
+    throw new Error("Fortitude key token is not canonical base64url.");
+  }
+  return out;
+}
+
+function fortk1Checksum(payload: Uint8Array): Uint8Array {
+  const input = concatBytes(FORTK1_CHECKSUM_DOMAIN, payload);
+  try {
+    return sha3_256(input).slice(0, 4);
+  } finally {
+    input.fill(0);
+  }
+}
+
+export function encodeFortitudeKeyToken(payload: Uint8Array): string {
+  const cksum = fortk1Checksum(payload);
+  const full = concatBytes(payload, cksum);
+  try {
+    return FORTK1_PREFIX + toBase64UrlNoPad(full);
+  } finally {
+    full.fill(0);
+    cksum.fill(0);
+  }
+}
+
+function decodeFortitudeKeyToken(token: string): { kind: number; body: Uint8Array } {
+  if (!token.startsWith(FORTK1_PREFIX)) {
+    throw new Error("Fortitude key token must start with fortk1:.");
+  }
+  const encoded = token.slice(FORTK1_PREFIX.length);
+  const raw = fromBase64UrlStrict(encoded);
+  try {
+    if (raw.length < 5) {
+      throw new Error("Fortitude key token is too short.");
+    }
+    const payload = raw.subarray(0, raw.length - 4);
+    const cksum = raw.subarray(raw.length - 4);
+    const want = fortk1Checksum(payload);
+    const ok = bytesEqualConstantTime(cksum, want);
+    want.fill(0);
+    if (!ok) {
+      throw new Error("Invalid Fortitude key token checksum — verify no characters were altered or truncated.");
+    }
+    const kind = payload[0];
+    const body = payload.subarray(1);
+    let expectedLen: number;
+    switch (kind) {
+      case FORTK1_KIND_SHIELDED_V2:
+      case FORTK1_KIND_LEGACY_WITH_AUX:
+        expectedLen = 32 + 64 + 32;
+        break;
+      case FORTK1_KIND_SHIELDED_V2_NO_ID:
+        expectedLen = 32 + 64;
+        break;
+      case FORTK1_KIND_LEGACY_SIGNING:
+        expectedLen = 32;
+        break;
+      default:
+        throw new Error("Unsupported Fortitude key token version/kind.");
+    }
+    if (body.length !== expectedLen) {
+      throw new Error("Invalid Fortitude key token payload length.");
+    }
+    return { kind, body: new Uint8Array(body) };
+  } finally {
+    raw.fill(0);
+  }
+}
+
+function hexToExactBytes(value: unknown, wantLen: number, label: string): Uint8Array {
+  if (typeof value !== "string") {
+    throw new Error(`Fortitude ${label} must be a hex string.`);
+  }
+  const trimmed = value.trim();
+  const clean = trimmed.startsWith("0x") || trimmed.startsWith("0X") ? trimmed.slice(2) : trimmed;
+  if (clean.length !== wantLen * 2 || !/^[0-9a-fA-F]+$/.test(clean)) {
+    throw new Error(`Fortitude ${label} must be ${wantLen} bytes (${wantLen * 2} hex chars).`);
+  }
+  return libHexToBytes(clean);
+}
+
+function intsToExactBytes(value: unknown, wantLen: number, label: string): Uint8Array {
+  if (!Array.isArray(value) || value.length !== wantLen) {
+    throw new Error(`Fortitude ${label} must be an array of ${wantLen} bytes.`);
+  }
+  const out = new Uint8Array(wantLen);
+  for (let i = 0; i < wantLen; i++) {
+    const v = value[i];
+    if (!Number.isInteger(v) || v < 0 || v > 255) {
+      out.fill(0);
+      throw new Error(`Fortitude ${label} contains an out-of-range byte value.`);
+    }
+    out[i] = v;
+  }
+  return out;
+}
+
+function buildFortitudeAccountFromSeeds(args: {
+  kind: number;
+  spendKey?: Uint8Array;
+  viewingSeed?: Uint8Array;
+  identitySeed?: Uint8Array;
+  expectedViewingEk?: Uint8Array;
+  expectedIdentityPk?: Uint8Array;
+  expectedReceivingAddress?: string;
+  expectedDisplayId?: string;
+  expectedSpendPk?: Uint8Array;
+}): { account: FortitudeAccount; normalizedKeyHex: string } {
+  const { kind, spendKey, viewingSeed, identitySeed } = args;
+  let derivedIdSeed: Uint8Array | null = null;
+  let idSeedInput: Uint8Array | null = null;
+  let sidecarInput: Uint8Array | null = null;
+  let sidecarSeed: Uint8Array | null = null;
+  let viewInput: Uint8Array | null = null;
+  let spendInput: Uint8Array | null = null;
+  let viewSeedTmp: Uint8Array | null = null;
+  let payload: Uint8Array | null = null;
+
+  try {
+    if (spendKey) {
+      if (spendKey.length !== 32 || isAllZeroBytes(spendKey)) {
+        throw new Error("Fortitude spendKey must be 32 non-zero bytes.");
+      }
+    }
+    if (viewingSeed) {
+      if (viewingSeed.length !== 64 || isAllZeroBytes(viewingSeed)) {
+        throw new Error("Fortitude viewingSeed must be 64 non-zero bytes.");
+      }
+    }
+    if (identitySeed) {
+      if (identitySeed.length !== 32 || isAllZeroBytes(identitySeed)) {
+        throw new Error("Fortitude identity seed must be 32 non-zero bytes.");
+      }
+    }
+
+    let dsa: { publicKey: Uint8Array; secretKey: Uint8Array };
+    let kem: { publicKey: Uint8Array; secretKey: Uint8Array };
+    let finalSpendKey: Uint8Array;
+
+    if (spendKey && viewingSeed) {
+      kem = ml_kem768.keygen(viewingSeed);
+      if (args.expectedViewingEk && !bytesEqualConstantTime(kem.publicKey, args.expectedViewingEk)) {
+        kem.secretKey.fill(0);
+        throw new Error("Fortitude viewing_ek does not match viewingSeed.");
+      }
+      if (args.expectedReceivingAddress) {
+        const recv = args.expectedReceivingAddress.trim();
+        if (recv.startsWith("forts1:")) {
+          kem.secretKey.fill(0);
+          throw new Error(
+            "Legacy pre-KoalaBear Goldilocks (forts1:) Vault wallets are not supported in Honeypot. Create a canonical KoalaBear (forts2:) Fortitude wallet in Vault."
+          );
+        }
+        const decoded = decodeShieldedAddress(recv);
+        const decodedEk = Uint8Array.from(decoded.viewing_ek);
+        if (!bytesEqualConstantTime(kem.publicKey, decodedEk)) {
+          kem.secretKey.fill(0);
+          throw new Error("Fortitude receiving_address viewing key does not match viewingSeed.");
+        }
+        if (args.expectedDisplayId && args.expectedDisplayId.trim() !== decoded.display_id) {
+          kem.secretKey.fill(0);
+          throw new Error("Fortitude display_id does not match receiving_address.");
+        }
+        if (args.expectedSpendPk) {
+          const decodedSpk = Uint8Array.from(decoded.spend_pk);
+          if (!bytesEqualConstantTime(args.expectedSpendPk, decodedSpk)) {
+            kem.secretKey.fill(0);
+            throw new Error("Fortitude spend_pk does not match receiving_address.");
+          }
+        }
+      }
+      if (identitySeed) {
+        dsa = ml_dsa65.keygen(identitySeed);
+      } else {
+        idSeedInput = concatBytes(FORT_SHIELDED_ID_DOMAIN, spendKey, viewingSeed);
+        derivedIdSeed = shake256(idSeedInput, { dkLen: 32 });
+        dsa = ml_dsa65.keygen(derivedIdSeed);
+      }
+      if (args.expectedIdentityPk && !bytesEqualConstantTime(dsa.publicKey, args.expectedIdentityPk)) {
+        dsa.secretKey.fill(0);
+        kem.secretKey.fill(0);
+        throw new Error("Fortitude ML-DSA-65 public key does not match identity seed.");
+      }
+      finalSpendKey = new Uint8Array(spendKey);
+      if (identitySeed) {
+        payload = concatBytes(new Uint8Array([kind]), spendKey, viewingSeed, identitySeed);
+      } else {
+        payload = concatBytes(new Uint8Array([FORTK1_KIND_SHIELDED_V2_NO_ID]), spendKey, viewingSeed);
+      }
+    } else if (identitySeed) {
+      dsa = ml_dsa65.keygen(identitySeed);
+      if (args.expectedIdentityPk && !bytesEqualConstantTime(dsa.publicKey, args.expectedIdentityPk)) {
+        dsa.secretKey.fill(0);
+        throw new Error("Fortitude ML-DSA-65 public key does not match seed.");
+      }
+      const idAddr = encodeFortAddress(deriveFortAddressBytes(dsa.publicKey));
+      if (args.expectedDisplayId && args.expectedDisplayId.trim() !== idAddr) {
+        dsa.secretKey.fill(0);
+        throw new Error("Fortitude display_id does not match ML-DSA-65 seed.");
+      }
+      sidecarInput = concatBytes(te.encode("fort:imported-sk:v1:"), dsa.secretKey);
+      sidecarSeed = sha3_256(sidecarInput);
+      viewInput = concatBytes(DERIV_VIEWING_DOMAIN, sidecarSeed, u32le(0));
+      spendInput = concatBytes(DERIV_SPEND_DOMAIN, sidecarSeed, u32le(0));
+      viewSeedTmp = shake256(viewInput, { dkLen: 64 });
+      finalSpendKey = shake256(spendInput, { dkLen: 32 });
+      kem = ml_kem768.keygen(viewSeedTmp);
+      payload = concatBytes(new Uint8Array([FORTK1_KIND_LEGACY_SIGNING]), identitySeed);
+    } else {
+      throw new Error("Fortitude wallet input is missing required key material.");
+    }
+
+    const addressBytes = deriveFortAddressBytes(dsa.publicKey);
+    const address = encodeFortAddress(addressBytes);
+    const account: FortitudeAccount = {
+      accountIndex: 0,
+      address,
+      addressBytes,
+      publicKey: dsa.publicKey,
+      secretKey: dsa.secretKey,
+      viewingEk: kem.publicKey,
+      viewingDk: kem.secretKey,
+      spendKey: finalSpendKey,
+    };
+    return {
+      account,
+      normalizedKeyHex: encodeFortitudeKeyToken(payload),
+    };
+  } finally {
+    if (derivedIdSeed) derivedIdSeed.fill(0);
+    if (idSeedInput) idSeedInput.fill(0);
+    if (sidecarInput) sidecarInput.fill(0);
+    if (sidecarSeed) sidecarSeed.fill(0);
+    if (viewInput) viewInput.fill(0);
+    if (spendInput) spendInput.fill(0);
+    if (viewSeedTmp) viewSeedTmp.fill(0);
+    if (payload) payload.fill(0);
+  }
+}
+
 /**
- * Imports a standalone Fortitude account from either:
+ * Lightweight format detector for UI hints without expanding any secret keys on keystrokes.
+ */
+export function detectFortitudeKeyInputFormat(rawInput: string): string | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith(FORTK1_PREFIX)) {
+    return "Vault / Honeypot Key Token (fortk1:)";
+  }
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object") return null;
+      if (parsed.format === "fortitude-vault-recovery-v1") {
+        const recv = typeof parsed.receiving_address === "string" ? parsed.receiving_address.trim() : "";
+        if (
+          parsed.walletKind === "shielded-legacy" ||
+          (parsed.walletKind === "shielded" && (parsed.version === 1 || recv.startsWith("forts1:")))
+        ) {
+          return "Legacy Goldilocks Vault Recovery (unsupported)";
+        }
+        return parsed.walletKind === "legacy-signing"
+          ? "Vault Legacy ML-DSA-65 Recovery JSON"
+          : "Vault Shielded Recovery JSON (forts2:)";
+      }
+      if ("spendKey" in parsed || "viewingSeed" in parsed) {
+        if (parsed.version === 1) {
+          return "Legacy Goldilocks Vault Secret (unsupported)";
+        }
+        return "Vault Fortitude Wallet Secret JSON";
+      }
+      if ("spend_key" in parsed || "viewing_key" in parsed) {
+        if (typeof parsed.receiving_address === "string" && parsed.receiving_address.trim().startsWith("forts1:")) {
+          return "Legacy Goldilocks ShieldedWallet JSON (unsupported)";
+        }
+        return "Fortitude Rust ShieldedWallet JSON";
+      }
+      if (Array.isArray(parsed.seed)) {
+        return "Fortitude Rust PqKeypair JSON";
+      }
+      if (typeof parsed.seed === "string") {
+        return "Vault Legacy ML-DSA-65 Seed JSON";
+      }
+      if (parsed.secretKeyHex || parsed.secretKey) {
+        return "Raw ML-DSA-65 Secret Key JSON";
+      }
+      if (parsed.masterSeedHex || parsed.seedHex || parsed.privateKey) {
+        return "Fortitude Master Seed JSON";
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+  const clean = trimmed.startsWith("0x") || trimmed.startsWith("0X") ? trimmed.slice(2) : trimmed;
+  if (/^[0-9a-fA-F]{64}$/.test(clean)) {
+    return "32-Byte Fortitude Master Seed Hex";
+  }
+  return null;
+}
+
+/**
+ * Imports a standalone Fortitude account from any of:
+ * - A compact, checksummed `fortk1:...` private key token exported from Grexie Vault (or Honeypot)
+ * - A Grexie Vault `fortitude-vault-recovery-v1` JSON recovery file (shielded v2 `forts2:` or legacy signing)
+ * - A Grexie Vault `FortitudeWalletSecret` JSON (`{ version, alg, spendKey, viewingSeed, seed }`)
+ * - A Rust `fort-crypto` `ShieldedWallet` JSON (`{ spend_key, viewing_key, identity_key }`) or `PqKeypair` JSON
  * - A 32-byte Fortitude master/seed hex key (64 hex chars, optional `0x` prefix), deriving
- *   ML-DSA-65 + ML-KEM-768 + Shielded Spend keys via Fortitude's canonical KDF.
- * - Or a JSON object `{ secretKeyHex, publicKeyHex }` / `{ masterSeedHex }` exported from another tool.
+ *   ML-DSA-65 + ML-KEM-768 + Shielded Spend keys via Fortitude's canonical KDF
+ * - Or a raw ML-DSA-65 JSON object `{ secretKeyHex, publicKeyHex }`
  */
 export function importFortitudeFromKeyInput(rawInput: string): {
   account: FortitudeAccount;
@@ -552,7 +898,35 @@ export function importFortitudeFromKeyInput(rawInput: string): {
 } {
   const trimmed = rawInput.trim();
   if (!trimmed) {
-    throw new Error("Enter a 32-byte Fortitude private seed key (64 hex chars).");
+    throw new Error("Enter a Vault fortk1:... token, recovery JSON, or 32-byte Fortitude seed hex.");
+  }
+
+  // 1. Compact checksummed Vault/Honeypot private key token (`fortk1:...`)
+  if (trimmed.startsWith(FORTK1_PREFIX)) {
+    const { kind, body } = decodeFortitudeKeyToken(trimmed);
+    try {
+      if (kind === FORTK1_KIND_SHIELDED_V2 || kind === FORTK1_KIND_LEGACY_WITH_AUX) {
+        return buildFortitudeAccountFromSeeds({
+          kind,
+          spendKey: body.subarray(0, 32),
+          viewingSeed: body.subarray(32, 96),
+          identitySeed: body.subarray(96, 128),
+        });
+      }
+      if (kind === FORTK1_KIND_SHIELDED_V2_NO_ID) {
+        return buildFortitudeAccountFromSeeds({
+          kind,
+          spendKey: body.subarray(0, 32),
+          viewingSeed: body.subarray(32, 96),
+        });
+      }
+      return buildFortitudeAccountFromSeeds({
+        kind: FORTK1_KIND_LEGACY_SIGNING,
+        identitySeed: body.subarray(0, 32),
+      });
+    } finally {
+      body.fill(0);
+    }
   }
 
   let hex = trimmed;
@@ -564,6 +938,320 @@ export function importFortitudeFromKeyInput(rawInput: string): {
     } catch {
       throw new Error("Invalid JSON Fortitude key format.");
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Invalid JSON Fortitude key object.");
+    }
+
+    // 2. Grexie Vault recovery export document (`fortitude-vault-recovery-v1`)
+    if (parsed.format !== undefined) {
+      if (parsed.format !== "fortitude-vault-recovery-v1") {
+        throw new Error(`Unsupported Fortitude recovery file format "${String(parsed.format)}".`);
+      }
+      const walletKind = String(parsed.walletKind || "");
+      const recvAddr = typeof parsed.receiving_address === "string" ? parsed.receiving_address.trim() : "";
+      if (
+        walletKind === "shielded-legacy" ||
+        (walletKind === "shielded" && (parsed.version === 1 || recvAddr.startsWith("forts1:")))
+      ) {
+        throw new Error(
+          "Legacy pre-KoalaBear Goldilocks (forts1:) Vault wallets are not supported in Honeypot. Create a canonical KoalaBear (forts2:) Fortitude wallet in Vault."
+        );
+      }
+
+      if (walletKind === "shielded") {
+        const vs = parsed.vaultSecret && typeof parsed.vaultSecret === "object" ? parsed.vaultSecret : null;
+        const rw =
+          parsed.fortCryptoShieldedWallet && typeof parsed.fortCryptoShieldedWallet === "object"
+            ? parsed.fortCryptoShieldedWallet
+            : null;
+        if (!vs && !rw) {
+          throw new Error("Vault recovery file is missing vaultSecret and fortCryptoShieldedWallet.");
+        }
+        if (vs && vs.version === 1) {
+          throw new Error(
+            "Legacy pre-KoalaBear Goldilocks (v1 / forts1:) Vault wallets are not supported in Honeypot."
+          );
+        }
+        let spendKey: Uint8Array | null = null;
+        let viewingSeed: Uint8Array | null = null;
+        let identitySeed: Uint8Array | null = null;
+        let rwSpend: Uint8Array | null = null;
+        let rwView: Uint8Array | null = null;
+        let rwId: Uint8Array | null = null;
+        try {
+          if (vs) {
+            if (vs.alg && vs.alg !== "ml-dsa-65" && vs.alg !== "MlDsa65") {
+              throw new Error("Unsupported Fortitude algorithm (expected ml-dsa-65).");
+            }
+            spendKey = hexToExactBytes(vs.spendKey, 32, "vaultSecret.spendKey");
+            viewingSeed = hexToExactBytes(vs.viewingSeed, 64, "vaultSecret.viewingSeed");
+            if (typeof vs.seed === "string" && vs.seed.trim() !== "") {
+              identitySeed = hexToExactBytes(vs.seed, 32, "vaultSecret.seed");
+            }
+          }
+          let expectedViewingEk: Uint8Array | undefined;
+          let expectedIdentityPk: Uint8Array | undefined;
+          if (rw) {
+            rwSpend = intsToExactBytes(rw.spend_key, 32, "fortCryptoShieldedWallet.spend_key");
+            rwView = intsToExactBytes(rw.viewing_key?.seed, 64, "fortCryptoShieldedWallet.viewing_key.seed");
+            if (spendKey && !bytesEqualConstantTime(spendKey, rwSpend)) {
+              throw new Error("Vault recovery file spendKey mismatch between vaultSecret and fortCryptoShieldedWallet.");
+            }
+            if (viewingSeed && !bytesEqualConstantTime(viewingSeed, rwView)) {
+              throw new Error("Vault recovery file viewingSeed mismatch between vaultSecret and fortCryptoShieldedWallet.");
+            }
+            if (!spendKey) spendKey = new Uint8Array(rwSpend);
+            if (!viewingSeed) viewingSeed = new Uint8Array(rwView);
+            if (Array.isArray(rw.viewing_key?.encapsulation_key) && rw.viewing_key.encapsulation_key.length > 0) {
+              expectedViewingEk = intsToExactBytes(
+                rw.viewing_key.encapsulation_key,
+                1184,
+                "fortCryptoShieldedWallet.viewing_key.encapsulation_key"
+              );
+            }
+            if (rw.identity_key && typeof rw.identity_key === "object") {
+              if (rw.identity_key.alg && rw.identity_key.alg !== "MlDsa65" && rw.identity_key.alg !== "ml-dsa-65") {
+                throw new Error("Unsupported Fortitude identity_key algorithm (expected MlDsa65).");
+              }
+              rwId = intsToExactBytes(rw.identity_key.seed, 32, "fortCryptoShieldedWallet.identity_key.seed");
+              if (identitySeed && !bytesEqualConstantTime(identitySeed, rwId)) {
+                throw new Error("Vault recovery file identity seed mismatch.");
+              }
+              if (!identitySeed) identitySeed = new Uint8Array(rwId);
+              if (Array.isArray(rw.identity_key.pubkey) && rw.identity_key.pubkey.length > 0) {
+                expectedIdentityPk = intsToExactBytes(
+                  rw.identity_key.pubkey,
+                  1952,
+                  "fortCryptoShieldedWallet.identity_key.pubkey"
+                );
+              }
+            }
+          }
+          if (typeof parsed.viewing_ek === "string" && parsed.viewing_ek.trim() !== "") {
+            const topEk = hexToExactBytes(parsed.viewing_ek, 1184, "viewing_ek");
+            if (expectedViewingEk && !bytesEqualConstantTime(topEk, expectedViewingEk)) {
+              throw new Error("Vault recovery file viewing_ek mismatch.");
+            }
+            expectedViewingEk = topEk;
+          }
+          const expectedSpendPk =
+            typeof parsed.spend_pk === "string" && parsed.spend_pk.trim() !== ""
+              ? hexToExactBytes(parsed.spend_pk, 32, "spend_pk")
+              : undefined;
+          return buildFortitudeAccountFromSeeds({
+            kind: identitySeed ? FORTK1_KIND_SHIELDED_V2 : FORTK1_KIND_SHIELDED_V2_NO_ID,
+            spendKey: spendKey!,
+            viewingSeed: viewingSeed!,
+            identitySeed: identitySeed ?? undefined,
+            expectedViewingEk,
+            expectedIdentityPk,
+            expectedReceivingAddress: recvAddr || (typeof rw?.receiving_address === "string" ? rw.receiving_address : undefined),
+            expectedDisplayId: typeof parsed.display_id === "string" ? parsed.display_id : undefined,
+            expectedSpendPk,
+          });
+        } finally {
+          spendKey?.fill(0);
+          viewingSeed?.fill(0);
+          identitySeed?.fill(0);
+          rwSpend?.fill(0);
+          rwView?.fill(0);
+          rwId?.fill(0);
+        }
+      }
+
+      if (walletKind === "legacy-signing") {
+        const vs = parsed.vaultSecret && typeof parsed.vaultSecret === "object" ? parsed.vaultSecret : null;
+        const kp =
+          parsed.fortCryptoKeypair && typeof parsed.fortCryptoKeypair === "object"
+            ? parsed.fortCryptoKeypair
+            : null;
+        if (!vs && !kp) {
+          throw new Error("Legacy Vault recovery file is missing vaultSecret and fortCryptoKeypair.");
+        }
+        let identitySeed: Uint8Array | null = null;
+        let spendKey: Uint8Array | null = null;
+        let viewingSeed: Uint8Array | null = null;
+        let kpSeed: Uint8Array | null = null;
+        try {
+          if (vs) {
+            if (vs.alg && vs.alg !== "ml-dsa-65" && vs.alg !== "MlDsa65") {
+              throw new Error("Unsupported Fortitude algorithm (expected ml-dsa-65).");
+            }
+            identitySeed = hexToExactBytes(vs.seed, 32, "vaultSecret.seed");
+            if (typeof vs.spendKey === "string" && vs.spendKey.trim() !== "") {
+              spendKey = hexToExactBytes(vs.spendKey, 32, "vaultSecret.spendKey");
+            }
+            if (typeof vs.viewingSeed === "string" && vs.viewingSeed.trim() !== "") {
+              viewingSeed = hexToExactBytes(vs.viewingSeed, 64, "vaultSecret.viewingSeed");
+            }
+          }
+          let expectedIdentityPk: Uint8Array | undefined;
+          if (kp) {
+            if (kp.alg && kp.alg !== "MlDsa65" && kp.alg !== "ml-dsa-65") {
+              throw new Error("Unsupported legacy keypair algorithm (expected MlDsa65).");
+            }
+            kpSeed = intsToExactBytes(kp.seed, 32, "fortCryptoKeypair.seed");
+            if (identitySeed && !bytesEqualConstantTime(identitySeed, kpSeed)) {
+              throw new Error("Legacy Vault recovery file seed mismatch.");
+            }
+            if (!identitySeed) identitySeed = new Uint8Array(kpSeed);
+            if (Array.isArray(kp.pubkey) && kp.pubkey.length > 0) {
+              expectedIdentityPk = intsToExactBytes(kp.pubkey, 1952, "fortCryptoKeypair.pubkey");
+            }
+          }
+          if (typeof parsed.public_key_hex === "string" && parsed.public_key_hex.trim() !== "") {
+            const topPk = hexToExactBytes(parsed.public_key_hex, 1952, "public_key_hex");
+            if (expectedIdentityPk && !bytesEqualConstantTime(topPk, expectedIdentityPk)) {
+              throw new Error("Legacy Vault recovery file public_key_hex mismatch.");
+            }
+            expectedIdentityPk = topPk;
+          }
+          const hasAux = Boolean(spendKey && viewingSeed);
+          return buildFortitudeAccountFromSeeds({
+            kind: hasAux ? FORTK1_KIND_LEGACY_WITH_AUX : FORTK1_KIND_LEGACY_SIGNING,
+            spendKey: hasAux ? spendKey! : undefined,
+            viewingSeed: hasAux ? viewingSeed! : undefined,
+            identitySeed: identitySeed!,
+            expectedIdentityPk,
+            expectedDisplayId: typeof parsed.display_id === "string" ? parsed.display_id : undefined,
+          });
+        } finally {
+          identitySeed?.fill(0);
+          spendKey?.fill(0);
+          viewingSeed?.fill(0);
+          kpSeed?.fill(0);
+        }
+      }
+
+      throw new Error(`Unsupported Vault recovery walletKind "${walletKind}".`);
+    }
+
+    // 3. Vault `FortitudeWalletSecret` JSON (`{ version, alg, spendKey, viewingSeed, seed? }`)
+    if ("spendKey" in parsed || "viewingSeed" in parsed) {
+      if (parsed.version === 1) {
+        throw new Error(
+          "Legacy pre-KoalaBear Goldilocks (v1 / forts1:) Vault wallets are not supported in Honeypot. Create a canonical KoalaBear (forts2:) Fortitude wallet in Vault."
+        );
+      }
+      if (parsed.alg && parsed.alg !== "ml-dsa-65" && parsed.alg !== "MlDsa65") {
+        throw new Error("Unsupported Fortitude algorithm (expected ml-dsa-65).");
+      }
+      let spendKey: Uint8Array | null = null;
+      let viewingSeed: Uint8Array | null = null;
+      let identitySeed: Uint8Array | null = null;
+      try {
+        spendKey = hexToExactBytes(parsed.spendKey, 32, "spendKey");
+        viewingSeed = hexToExactBytes(parsed.viewingSeed, 64, "viewingSeed");
+        if (typeof parsed.seed === "string" && parsed.seed.trim() !== "") {
+          identitySeed = hexToExactBytes(parsed.seed, 32, "seed");
+        }
+        return buildFortitudeAccountFromSeeds({
+          kind: identitySeed ? FORTK1_KIND_SHIELDED_V2 : FORTK1_KIND_SHIELDED_V2_NO_ID,
+          spendKey,
+          viewingSeed,
+          identitySeed: identitySeed ?? undefined,
+        });
+      } finally {
+        spendKey?.fill(0);
+        viewingSeed?.fill(0);
+        identitySeed?.fill(0);
+      }
+    }
+
+    // 4. Rust `fort-crypto` `ShieldedWallet` JSON (`{ spend_key, viewing_key, identity_key? }`)
+    if ("spend_key" in parsed || "viewing_key" in parsed) {
+      const recvAddr = typeof parsed.receiving_address === "string" ? parsed.receiving_address.trim() : "";
+      if (recvAddr.startsWith("forts1:")) {
+        throw new Error(
+          "Legacy pre-KoalaBear Goldilocks (forts1:) ShieldedWallet JSON is not supported in Honeypot."
+        );
+      }
+      let spendKey: Uint8Array | null = null;
+      let viewingSeed: Uint8Array | null = null;
+      let identitySeed: Uint8Array | null = null;
+      try {
+        spendKey = intsToExactBytes(parsed.spend_key, 32, "spend_key");
+        viewingSeed = intsToExactBytes(parsed.viewing_key?.seed, 64, "viewing_key.seed");
+        let expectedViewingEk: Uint8Array | undefined;
+        let expectedIdentityPk: Uint8Array | undefined;
+        if (Array.isArray(parsed.viewing_key?.encapsulation_key) && parsed.viewing_key.encapsulation_key.length > 0) {
+          expectedViewingEk = intsToExactBytes(
+            parsed.viewing_key.encapsulation_key,
+            1184,
+            "viewing_key.encapsulation_key"
+          );
+        }
+        if (parsed.identity_key && typeof parsed.identity_key === "object") {
+          if (parsed.identity_key.alg && parsed.identity_key.alg !== "MlDsa65" && parsed.identity_key.alg !== "ml-dsa-65") {
+            throw new Error("Unsupported Fortitude identity_key algorithm (expected MlDsa65).");
+          }
+          identitySeed = intsToExactBytes(parsed.identity_key.seed, 32, "identity_key.seed");
+          if (Array.isArray(parsed.identity_key.pubkey) && parsed.identity_key.pubkey.length > 0) {
+            expectedIdentityPk = intsToExactBytes(parsed.identity_key.pubkey, 1952, "identity_key.pubkey");
+          }
+        }
+        return buildFortitudeAccountFromSeeds({
+          kind: identitySeed ? FORTK1_KIND_SHIELDED_V2 : FORTK1_KIND_SHIELDED_V2_NO_ID,
+          spendKey,
+          viewingSeed,
+          identitySeed: identitySeed ?? undefined,
+          expectedViewingEk,
+          expectedIdentityPk,
+          expectedReceivingAddress: recvAddr || undefined,
+          expectedDisplayId: typeof parsed.display_id === "string" ? parsed.display_id : undefined,
+        });
+      } finally {
+        spendKey?.fill(0);
+        viewingSeed?.fill(0);
+        identitySeed?.fill(0);
+      }
+    }
+
+    // 5. Rust `fort-crypto` `PqKeypair` JSON (`{ alg: "MlDsa65", seed: number[], pubkey?: number[] }`)
+    if (Array.isArray(parsed.seed)) {
+      if (parsed.alg && parsed.alg !== "MlDsa65" && parsed.alg !== "ml-dsa-65") {
+        throw new Error("Unsupported Fortitude keypair algorithm (expected MlDsa65).");
+      }
+      const identitySeed = intsToExactBytes(parsed.seed, 32, "seed");
+      try {
+        const expectedIdentityPk =
+          Array.isArray(parsed.pubkey) && parsed.pubkey.length > 0
+            ? intsToExactBytes(parsed.pubkey, 1952, "pubkey")
+            : undefined;
+        return buildFortitudeAccountFromSeeds({
+          kind: FORTK1_KIND_LEGACY_SIGNING,
+          identitySeed,
+          expectedIdentityPk,
+        });
+      } finally {
+        identitySeed.fill(0);
+      }
+    }
+
+    // 6. Legacy Vault signing-only ML-DSA-65 JSON (`{ alg: "ml-dsa-65", seed: "<64 hex>" }`)
+    if (
+      typeof parsed.seed === "string" &&
+      !parsed.masterSeedHex &&
+      !parsed.seedHex &&
+      !parsed.privateKey &&
+      !parsed.secretKey &&
+      !parsed.secretKeyHex
+    ) {
+      if (parsed.alg && parsed.alg !== "ml-dsa-65" && parsed.alg !== "MlDsa65") {
+        throw new Error("Unsupported Fortitude algorithm (expected ml-dsa-65).");
+      }
+      const identitySeed = hexToExactBytes(parsed.seed, 32, "seed");
+      try {
+        return buildFortitudeAccountFromSeeds({
+          kind: FORTK1_KIND_LEGACY_SIGNING,
+          identitySeed,
+        });
+      } finally {
+        identitySeed.fill(0);
+      }
+    }
+
+    // 7. Existing Honeypot JSON ({ masterSeedHex } / { seedHex } / { secretKeyHex, publicKeyHex })
     hex = String(
       parsed.masterSeedHex || parsed.seedHex || parsed.privateKey || parsed.secretKey || parsed.secretKeyHex || ""
     ).trim();
@@ -574,7 +1262,9 @@ export function importFortitudeFromKeyInput(rawInput: string): {
 
   const clean = hex.startsWith("0x") || hex.startsWith("0X") ? hex.slice(2) : hex;
   if (!/^[0-9a-fA-F]+$/.test(clean) || clean.length % 2 !== 0) {
-    throw new Error("Fortitude private key must be valid hexadecimal (64 hex chars for a 32-byte seed).");
+    throw new Error(
+      "Enter a Vault fortk1:... key token, Vault/fort-crypto JSON, or 64-char hex seed."
+    );
   }
 
   const bytes = new Uint8Array(clean.length / 2);
@@ -584,6 +1274,9 @@ export function importFortitudeFromKeyInput(rawInput: string): {
 
   if (bytes.length === 32) {
     try {
+      if (isAllZeroBytes(bytes)) {
+        throw new Error("Fortitude private seed cannot be all zeros.");
+      }
       const account = deriveFortitudeFromMaster32(bytes, 0);
       return { account, normalizedKeyHex: clean.toLowerCase() };
     } finally {
@@ -636,6 +1329,6 @@ export function importFortitudeFromKeyInput(rawInput: string): {
   }
 
   throw new Error(
-    `Expected a 32-byte Fortitude seed (64 hex chars) or JSON { secretKeyHex, publicKeyHex }; got ${bytes.length} bytes.`
+    `Expected a Vault fortk1:... token, Vault/fort-crypto JSON, 32-byte seed (64 hex chars), or JSON { secretKeyHex, publicKeyHex }; got ${bytes.length} bytes.`
   );
 }
