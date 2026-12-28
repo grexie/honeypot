@@ -213,30 +213,53 @@ export async function fortitudeApi<T = any>(
   path: string,
   options: { method?: "GET" | "POST"; body?: unknown; rawBody?: string } = {}
 ): Promise<T> {
+  const method = options.method ?? "GET";
   const reqBody = options.rawBody
-    ? `{"method":${JSON.stringify(options.method ?? "GET")},"path":${JSON.stringify(path)},"rpcUrl":${JSON.stringify(network.rpcUrl)},"body":${options.rawBody}}`
+    ? `{"method":${JSON.stringify(method)},"path":${JSON.stringify(path)},"rpcUrl":${JSON.stringify(network.rpcUrl)},"body":${options.rawBody}}`
     : JSON.stringify({
-        method: options.method ?? "GET",
+        method,
         path,
         rpcUrl: network.rpcUrl,
         body: options.body,
       });
-  const res = await fetch("/api/fortitude", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: reqBody,
-  });
-  const text = await res.text();
-  let data: any;
-  try {
-    data = parseJsonSafeBigInt(text);
-  } catch {
-    throw new Error(sanitizeHttpError("Fortitude RPC", res.status, text));
+  // `[C2]` Bounded retry with exponential backoff on HTTP 503/429 for idempotent reads & `/call`
+  const retryable = method === "GET" || path === "/call";
+  const maxAttempts = retryable ? 3 : 1;
+  let lastErr: Error | null = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const res = await fetch("/api/fortitude", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: reqBody,
+        signal: typeof AbortSignal !== "undefined" && "timeout" in AbortSignal ? AbortSignal.timeout(12_000) : undefined,
+      });
+      if ((res.status === 503 || res.status === 429) && attempt + 1 < maxAttempts) {
+        const retryAfter = Number(res.headers.get("retry-after") || "0");
+        const delayMs = retryAfter > 0 ? Math.min(retryAfter * 1000, 4000) : 450 * (1 << attempt);
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      const text = await res.text();
+      let data: any;
+      try {
+        data = parseJsonSafeBigInt(text);
+      } catch {
+        throw new Error(sanitizeHttpError("Fortitude RPC", res.status, text));
+      }
+      if (!res.ok) {
+        throw new Error(data?.error || data?.message || `Fortitude RPC HTTP ${res.status}`);
+      }
+      return data as T;
+    } catch (err: any) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+      if (attempt + 1 < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 450 * (1 << attempt)));
+        continue;
+      }
+    }
   }
-  if (!res.ok) {
-    throw new Error(data?.error || data?.message || `Fortitude RPC HTTP ${res.status}`);
-  }
-  return data as T;
+  throw lastErr ?? new Error("Fortitude RPC request failed");
 }
 
 export async function getFortitudeAccountState(
@@ -530,21 +553,31 @@ function bytesEqual32(a: Uint8Array, b: Uint8Array | number[] | string): boolean
 }
 
 function assertVerifiedFinalityCert(network: NetworkConfig, cert: FinalityCertificateJson, label: string): void {
-  if (network.chainId === 4314) {
-    const expectedGenesis = network.genesisHash ? hexToBytes(network.genesisHash) : undefined;
-    const minQuorum = strictBftQuorum(FORTITUDE_TESTNET_ROSTER.length);
-    const valid = verifyFinalityCertificate(
-      cert,
-      network.chainId,
-      Array.from(FORTITUDE_TESTNET_ROSTER),
-      minQuorum,
-      expectedGenesis
+  // `[H4]` Fail closed on ALL Fortitude networks (never silently skip verification on non-4314 chains!).
+  const roster =
+    network.chainId === 4314
+      ? Array.from(FORTITUDE_TESTNET_ROSTER)
+      : (network as NetworkConfig & { trustedValidators?: readonly string[] }).trustedValidators
+      ? Array.from((network as NetworkConfig & { trustedValidators?: readonly string[] }).trustedValidators!)
+      : [];
+  if (roster.length === 0) {
+    throw new Error(
+      `Fortitude ${label} cannot be verified: no pinned validator roster configured for chain ${network.chainId}.`
     );
-    if (!valid) {
-      throw new Error(
-        `Fortitude ${label} failed strict ${minQuorum}-of-${FORTITUDE_TESTNET_ROSTER.length} ML-DSA-65 verification against pinned testnet validator roster.`
-      );
-    }
+  }
+  const expectedGenesis = network.genesisHash ? hexToBytes(network.genesisHash) : undefined;
+  const minQuorum = strictBftQuorum(roster.length);
+  const valid = verifyFinalityCertificate(
+    cert,
+    network.chainId,
+    roster,
+    minQuorum,
+    expectedGenesis
+  );
+  if (!valid) {
+    throw new Error(
+      `Fortitude ${label} failed strict ${minQuorum}-of-${roster.length} ML-DSA-65 verification against pinned validator roster.`
+    );
   }
 }
 
@@ -802,46 +835,47 @@ export async function fetchAllTokenBalances(
   tokens: TokenConfig[],
   evmAddress?: `0x${string}`,
   fortAccount?: FortitudeAccount
-): Promise<Record<string, bigint>> {
-  const out: Record<string, bigint> = {};
+): Promise<{ balances: Record<string, bigint>; errors: Record<string, string> }> {
+  const balances: Record<string, bigint> = {};
+  const errors: Record<string, string> = {};
   await Promise.all(
     tokens.map(async (tok) => {
       try {
         if (network.kind === "fortitude") {
           if (!fortAccount) {
-            out[tok.address] = 0n;
+            balances[tok.address] = 0n;
             return;
           }
           if (tok.kind === "native") {
             const { totalBalance } = await getFortitudeUnspentNotes(network, fortAccount);
-            out[tok.address] = totalBalance;
+            balances[tok.address] = totalBalance;
           } else if (tok.kind === "frc34") {
             const { totalBalance } = await syncFrc34AccountState(network, tok.address, fortAccount);
-            out[tok.address] = totalBalance;
+            balances[tok.address] = totalBalance;
           } else {
-            out[tok.address] = await getFortitudeFrc20Balance(network, tok.address, fortAccount);
+            balances[tok.address] = await getFortitudeFrc20Balance(network, tok.address, fortAccount);
           }
         } else {
           if (!evmAddress) {
-            out[tok.address] = 0n;
+            balances[tok.address] = 0n;
             return;
           }
           if (tok.kind === "native") {
-            out[tok.address] = await getEvmNativeBalance(network, evmAddress);
+            balances[tok.address] = await getEvmNativeBalance(network, evmAddress);
           } else {
-            out[tok.address] = await getErc20Balance(
+            balances[tok.address] = await getErc20Balance(
               network,
               tok.address as `0x${string}`,
               evmAddress
             );
           }
         }
-      } catch {
-        out[tok.address] = 0n;
+      } catch (err: any) {
+        errors[tok.address] = err instanceof Error ? err.message : String(err || "RPC error");
       }
     })
   );
-  return out;
+  return { balances, errors };
 }
 
 export async function fetchSpotUsdPrices(priceKeys: string[]): Promise<Record<string, number>> {

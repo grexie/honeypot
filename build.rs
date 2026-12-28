@@ -46,7 +46,16 @@ fn main() {
         "web/dist/assets/index-*.js missing; run `npm run build` in web/ first"
     );
 
-    let mut code = String::from("fn lookup_embedded_dist(rel_path: &str) -> Option<&'static [u8]> {\n    match rel_path {\n");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let gz_dir = out_dir.join("gz");
+    let _ = fs::create_dir_all(&gz_dir);
+
+    let mut code = String::from(
+        "fn lookup_embedded_dist(rel_path: &str) -> Option<&'static [u8]> {\n    match rel_path {\n",
+    );
+    let mut gz_code = String::from(
+        "fn lookup_embedded_dist_gz(rel_path: &str) -> Option<&'static [u8]> {\n    match rel_path {\n",
+    );
     for rel in &files {
         if rel == "index.html" {
             continue;
@@ -54,9 +63,34 @@ fn main() {
         code.push_str(&format!(
             "        \"{rel}\" => Some(include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/web/dist/{rel}\"))),\n"
         ));
+        if rel.ends_with(".js")
+            || rel.ends_with(".mjs")
+            || rel.ends_with(".css")
+            || rel.ends_with(".wasm")
+            || rel.ends_with(".json")
+        {
+            let src_path = dist_dir.join(rel);
+            let safe_name = rel.replace('/', "__") + ".gz";
+            let dst_path = gz_dir.join(&safe_name);
+            if let Ok(raw) = fs::read(&src_path) {
+                if let Ok(out) = std::process::Command::new("gzip")
+                    .args(["-9", "-n", "-c"])
+                    .arg(&src_path)
+                    .output()
+                {
+                    if out.status.success() && out.stdout.len() * 10 < raw.len() * 9 {
+                        fs::write(&dst_path, &out.stdout).expect("write gz asset");
+                        gz_code.push_str(&format!(
+                            "        \"{rel}\" => Some(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/gz/{safe_name}\"))),\n"
+                        ));
+                    }
+                }
+            }
+        }
     }
-    code.push_str("        _ => None,\n    }\n}\n");
+    code.push_str("        _ => None,\n    }\n}\n\n");
+    gz_code.push_str("        _ => None,\n    }\n}\n");
+    code.push_str(&gz_code);
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     fs::write(out_dir.join("embedded_dist.rs"), code).expect("write embedded_dist.rs");
 }

@@ -8,15 +8,21 @@ import {
 } from "../crypto/fortitude";
 import type { NetworkConfig } from "../services/networks";
 import { resolvePinnedFortFrc20Contract } from "../services/rpc";
-import { DEFAULT_FORT_TFRC20_ADDR } from "../services/tokens";
+import { DEFAULT_FORT_TFRC20_ADDR, type TokenConfig } from "../services/tokens";
 
 interface ReceiveModalProps {
   network: NetworkConfig;
   account: DerivedWalletAccount;
+  tokens?: TokenConfig[];
   onClose: () => void;
 }
 
-export const ReceiveModal: React.FC<ReceiveModalProps> = ({ network, account, onClose }) => {
+export const ReceiveModal: React.FC<ReceiveModalProps> = ({
+  network,
+  account,
+  tokens = [],
+  onClose,
+}) => {
   const hasEvm = Boolean(account.evmAddress);
   const hasFort = Boolean(account.fortitude);
   const initialTab: "evm" | "shielded" | "frc20tag" =
@@ -26,30 +32,54 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({ network, account, on
         ? "evm"
         : "shielded";
 
+  const frc20Tokens = tokens.filter((t) => t.kind === "frc20");
+  const [selectedFrc20Addr, setSelectedFrc20Addr] = useState<string>(
+    frc20Tokens[0]?.address ?? DEFAULT_FORT_TFRC20_ADDR
+  );
   const [addrTab, setAddrTab] = useState<"evm" | "shielded" | "frc20tag">(initialTab);
   const [shieldedStr, setShieldedStr] = useState<string>("");
   const [frc20TagHex, setFrc20TagHex] = useState<string>("");
+  const [zkError, setZkError] = useState<string | null>(null);
+  const [retrySeq, setRetrySeq] = useState(0);
   const [qrUrl, setQrUrl] = useState<string>("");
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     if (!account.fortitude) return;
     let cancelled = false;
+    setZkError(null);
     getFortShieldedAddressString(account.fortitude)
       .then((s) => {
         if (!cancelled) setShieldedStr(s);
       })
-      .catch(() => {});
-    const pinnedContract = resolvePinnedFortFrc20Contract(network, DEFAULT_FORT_TFRC20_ADDR);
+      .catch((err: any) => {
+        if (!cancelled) {
+          setZkError(err instanceof Error ? err.message : "Failed to initialize fort_zk.wasm");
+        }
+      });
+    const pinnedContract = resolvePinnedFortFrc20Contract(
+      network,
+      selectedFrc20Addr || DEFAULT_FORT_TFRC20_ADDR
+    );
     getFortShieldedContractTag(account.fortitude, pinnedContract)
       .then((tag) => {
         if (!cancelled) setFrc20TagHex(bytesToHex(tag));
       })
-      .catch(() => {});
+      .catch((err: any) => {
+        if (!cancelled) {
+          setFrc20TagHex("");
+          setZkError((prev) =>
+            prev ?? (err instanceof Error ? err.message : "Failed to derive FRC-20 tag32")
+          );
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [account.fortitude, network]);
+  }, [account.fortitude, network, selectedFrc20Addr, retrySeq]);
+
+  const selectedFrc20Symbol =
+    frc20Tokens.find((t) => t.address === selectedFrc20Addr)?.symbol ?? "tFRC20";
 
   const activeValue =
     addrTab === "evm"
@@ -77,14 +107,18 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({ network, account, on
 
   const copyAddr = async () => {
     if (!activeValue) return;
-    await navigator.clipboard.writeText(activeValue);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    try {
+      await navigator.clipboard.writeText(activeValue);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setZkError("Clipboard access denied — please copy the value manually.");
+    }
   };
 
   return (
     <div className="hp-modal-backdrop" onClick={onClose}>
-      <div className="hp-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="hp-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="hp-modal-header">
           <div className="hp-modal-title">
             <QrCode size={18} color="var(--honey)" />
@@ -119,9 +153,26 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({ network, account, on
               disabled={!hasFort}
               onClick={() => setAddrTab("frc20tag")}
             >
-              tFRC20 Tag
+              FRC-20 Tag
             </button>
           </div>
+
+          {addrTab === "frc20tag" && frc20Tokens.length > 1 && (
+            <div style={{ marginBottom: 12, textAlign: "left" }}>
+              <select
+                className="hp-input"
+                aria-label="Select FRC-20 token"
+                value={selectedFrc20Addr}
+                onChange={(e) => setSelectedFrc20Addr(e.target.value)}
+              >
+                {frc20Tokens.map((t) => (
+                  <option key={t.address} value={t.address}>
+                    {t.symbol} ({t.address.slice(0, 10)}…{t.address.slice(-6)})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           {qrUrl && (
             <div
@@ -145,7 +196,7 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({ network, account, on
                   ? `Ethereum / BSC / Base / Polygon (${account.evmPath})`
                   : addrTab === "shielded"
                     ? `Fortitude Shielded Address (Checksummed forts2: + KoalaBear STARK)`
-                    : "Anonymous tFRC20 Holder Tag (64-char hex tag32)"}
+                    : `Anonymous ${selectedFrc20Symbol} Holder Tag (64-char hex tag32)`}
               </span>
             </div>
             <div
@@ -158,8 +209,17 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({ network, account, on
                 color: "var(--addr-text)",
               }}
             >
-              {activeValue || "Initializing fort_zk.wasm…"}
+              {activeValue || (zkError ? `Error: ${zkError}` : "Initializing fort_zk.wasm…")}
             </div>
+            {zkError && !activeValue && (
+              <button
+                className="hp-btn-secondary"
+                style={{ marginTop: 10, padding: "6px 12px", fontSize: "0.78rem" }}
+                onClick={() => setRetrySeq((n) => n + 1)}
+              >
+                Retry ZK Prover Load
+              </button>
+            )}
           </div>
 
           <button className="hp-btn-primary" onClick={copyAddr} disabled={!activeValue}>
@@ -169,7 +229,7 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({ network, account, on
               : addrTab === "shielded"
                 ? "Copy forts2:... Shielded Address"
                 : addrTab === "frc20tag"
-                  ? "Copy Anonymous tFRC20 Tag"
+                  ? `Copy Anonymous ${selectedFrc20Symbol} Tag`
                   : "Copy Address"}
           </button>
         </div>

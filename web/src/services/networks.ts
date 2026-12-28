@@ -145,7 +145,7 @@ export const DEFAULT_NETWORKS: NetworkConfig[] = [
   // --- Testnets ---
   {
     key: "fortitude-testnet",
-    name: "Fortitude Maranaia Testnet (v0.7.3 BFT)",
+    name: "Fortitude Maranaia Testnet (v0.8.3 BFT)",
     shortName: "Fortitude",
     chainId: 4314,
     caip2: "fortitude:4314",

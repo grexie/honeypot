@@ -102,7 +102,6 @@ pub unsafe extern "C" fn memcmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
 
 const INDEX_HTML: &[u8] = include_bytes!("../web/dist/index.html");
 include!(concat!(env!("OUT_DIR"), "/embedded_dist.rs"));
-const ASSETS_S3_HOST: &str = "grexie-honeypot-public-013969385921-eu-west-1.s3.eu-west-1.amazonaws.com";
 const FORTITUDE_DEFAULT_RPC: &str = "https://rpc.testnet-maranaia.fortitude.grexie.com";
 const TABLE_VAULTS: &str = "honeypot_vaults";
 const TABLE_WC: &str = "honeypot_wc";
@@ -132,7 +131,7 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 200,
                 "application/json; charset=utf-8",
                 "no-store",
-                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"1.2.6","fortitude_protocol":"v0.7.3-koalabear-v12","closed_source":true,"runtime":"solid-hosted-wasip2"}"#,
+                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"1.3.0","fortitude_protocol":"v0.8.3-koalabear-v14","closed_source":true,"runtime":"solid-hosted-wasip2"}"#,
                 false,
             );
             return;
@@ -204,7 +203,12 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
             send_bytes(response_out, 405, "text/plain; charset=utf-8", "no-store", b"Method Not Allowed", is_head);
             return;
         }
-        serve_static(path, is_head, response_out);
+        let accepts_gzip = request
+            .headers()
+            .get(&"accept-encoding".to_string())
+            .iter()
+            .any(|v| core::str::from_utf8(v).map(|s| s.contains("gzip")).unwrap_or(false));
+        serve_static(path, is_head, accepts_gzip, response_out);
     }
 }
 
@@ -273,7 +277,7 @@ fn read_embedded_public_file(rel_path: &str) -> Option<Vec<u8>> {
     None
 }
 
-fn serve_static(path: &str, is_head: bool, out: ResponseOutparam) {
+fn serve_static(path: &str, is_head: bool, accepts_gzip: bool, out: ResponseOutparam) {
     if path.contains("..")
         || path.contains('\0')
         || path.contains('\\')
@@ -304,6 +308,12 @@ fn serve_static(path: &str, is_head: bool, out: ResponseOutparam) {
 
     // 1. Serve all built frontend dist assets (`assets/*`, `fort_zk.wasm`, `logo.png`, icons, social cards)
     // directly from the immutable `.solid` component (`include_bytes!`) for instant 1ms serving and zero S3 drift.
+    if accepts_gzip {
+        if let Some(gz_bytes) = lookup_embedded_dist_gz(trimmed) {
+            send_bytes_gzip(out, 200, content_type_for(trimmed), cc, gz_bytes, is_head);
+            return;
+        }
+    }
     if let Some(bytes) = lookup_embedded_dist(trimmed) {
         send_bytes(out, 200, content_type_for(trimmed), cc, bytes, is_head);
         return;
@@ -315,18 +325,9 @@ fn serve_static(path: &str, is_head: bool, out: ResponseOutparam) {
         return;
     }
 
-    // 3. Fallback to S3 origin ONLY for allowlisted non-HTML/non-SVG static extensions (e.g. legacy chunk hashes).
-    let mut url = String::from("https://");
-    url.push_str(ASSETS_S3_HOST);
-    url.push('/');
-    url.push_str(trimmed);
-    match forward_http("GET", &url, None, &[], MAX_STATIC_RESP) {
-        Ok((200, bytes)) => {
-            send_bytes(out, 200, content_type_for(trimmed), cc, &bytes, is_head);
-        }
-        Ok((status, _)) => send_bytes(out, status, "text/plain; charset=utf-8", "no-store", b"Not Found", is_head),
-        Err(_) => send_bytes(out, 502, "text/plain; charset=utf-8", "no-store", b"Asset origin unavailable", is_head),
-    }
+    // 3. `[M5]` Strict fail-closed static serving: all verified build assets are embedded at
+    //    compile time via `build.rs`; never proxy unverified remote S3 JS/WASM onto same-origin!
+    send_bytes(out, 404, "text/plain; charset=utf-8", "no-store", b"Not Found", is_head);
 }
 
 fn content_type_for(path: &str) -> &'static str {
@@ -2148,6 +2149,23 @@ fn send_bytes(
 ) {
     let headers = Fields::new();
     let _ = headers.set(&"content-type".to_string(), &[content_type.as_bytes().to_vec()]);
+    let _ = headers.set(&"content-length".to_string(), &[u64_to_bytes(body.len() as u64)]);
+    let _ = headers.set(&"cache-control".to_string(), &[cache_control.as_bytes().to_vec()]);
+    send_raw_with_headers(out, status, headers, body, is_head);
+}
+
+fn send_bytes_gzip(
+    out: ResponseOutparam,
+    status: u16,
+    content_type: &str,
+    cache_control: &str,
+    body: &[u8],
+    is_head: bool,
+) {
+    let headers = Fields::new();
+    let _ = headers.set(&"content-type".to_string(), &[content_type.as_bytes().to_vec()]);
+    let _ = headers.set(&"content-encoding".to_string(), &[b"gzip".to_vec()]);
+    let _ = headers.set(&"vary".to_string(), &[b"Accept-Encoding".to_vec()]);
     let _ = headers.set(&"content-length".to_string(), &[u64_to_bytes(body.len() as u64)]);
     let _ = headers.set(&"cache-control".to_string(), &[cache_control.as_bytes().to_vec()]);
     send_raw_with_headers(out, status, headers, body, is_head);

@@ -100,9 +100,13 @@ export const SendModal: React.FC<SendModalProps> = ({
 
   const handleCopyCallerTag = async () => {
     if (!callerTagHex) return;
-    await navigator.clipboard.writeText(callerTagHex);
-    setCopiedTag(true);
-    setTimeout(() => setCopiedTag(false), 1800);
+    try {
+      await navigator.clipboard.writeText(callerTagHex);
+      setCopiedTag(true);
+      setTimeout(() => setCopiedTag(false), 1800);
+    } catch {
+      setError("Clipboard access denied — copy your tag manually.");
+    }
   };
 
   const handleMaxClick = async () => {
@@ -111,10 +115,22 @@ export const SendModal: React.FC<SendModalProps> = ({
       setAmount(formatTokenBalance(rawBal, token.decimals, 8));
       return;
     }
-    // Subtract protocol fee / estimated native gas on Max send ([HP-12]).
+    // Subtract protocol fee / estimated native gas on Max send ([HP-12], [L3] cap to top 2 notes).
     if (network.kind === "fortitude") {
+      let spendableCap = rawBal;
+      if (account.fortitude) {
+        try {
+          const { notes } = await getFortitudeUnspentNotes(network, account.fortitude);
+          if (notes.length > 2) {
+            const sorted = [...notes].sort((a, b) => (b.value > a.value ? 1 : b.value < a.value ? -1 : 0));
+            spendableCap = sorted[0].value + sorted[1].value;
+          }
+        } catch {
+          // Fall back to cached balance if RPC momentarily unavailable
+        }
+      }
       const maxSendable =
-        rawBal > FORT_SHIELDED_TRANSFER_FEE ? rawBal - FORT_SHIELDED_TRANSFER_FEE : 0n;
+        spendableCap > FORT_SHIELDED_TRANSFER_FEE ? spendableCap - FORT_SHIELDED_TRANSFER_FEE : 0n;
       setAmount(formatTokenBalance(maxSendable, token.decimals, 8));
       return;
     }

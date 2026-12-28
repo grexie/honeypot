@@ -403,7 +403,9 @@ export async function syncFrc34AccountState(
         method: "GET",
       }),
     });
-    if (!res.ok) break;
+    if (!res.ok) {
+      throw new Error(`Fortitude /logs HTTP ${res.status} while syncing FRC-34 state`);
+    }
     const payload = await res.json();
     const logs: any[] = Array.isArray(payload) ? payload : Array.isArray(payload?.logs) ? payload.logs : [];
 

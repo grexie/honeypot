@@ -235,10 +235,28 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("hashchange", onHashChange);
   }, [flash]);
 
-  // Derive all accounts from primary seed, legacy 12w seeds, imported seed wallets, and imported keys
-  const derivedAccounts = useMemo<DerivedWalletAccount[]>(() => {
-    if (!session) return [];
+  // `[C1]` Derive accounts ONLY when key-derivation inputs actually change (NOT on unrelated
+  // session mutations like `cloudSynced`, network switch, or activity log appends!), preventing
+  // mid-flight secret zeroization of active `FortitudeAccount` buffers!
+  const derivationFingerprint = useMemo(() => {
+    if (!session) return "";
     const { payload } = session;
+    return JSON.stringify({
+      m: payload.mnemonic,
+      wc: payload.wordCount,
+      a: payload.accounts,
+      lm: payload.legacyMnemonics,
+      iw: payload.importedWallets ?? [],
+      ik: payload.importedKeys ?? [],
+    });
+  }, [session]);
+
+  const derivationPayloadRef = useRef(session?.payload ?? null);
+  derivationPayloadRef.current = session?.payload ?? null;
+
+  const derivedAccounts = useMemo<DerivedWalletAccount[]>(() => {
+    const payload = derivationPayloadRef.current;
+    if (!derivationFingerprint || !payload) return [];
     const out: DerivedWalletAccount[] = [];
     for (const cfg of payload.accounts) {
       try {
@@ -303,7 +321,7 @@ export const App: React.FC = () => {
     }
 
     return out;
-  }, [session]);
+  }, [derivationFingerprint]);
 
   // Zeroize superseded or unmounted derived account secret buffers ([HP-09]).
   useEffect(() => {
@@ -448,12 +466,13 @@ export const App: React.FC = () => {
     [session]
   );
 
-  // Fetch balances + USD prices when account or network changes
+  // Fetch balances + USD prices when account or network changes (`[C2]` preserves last-known
+  // balance and notifies user on transient RPC 503 instead of silently overwriting with 0!)
   const refreshBalances = useCallback(async () => {
     if (!activeAccount) return;
     setLoadingBal(true);
     try {
-      const [balMap, priceMap] = await Promise.all([
+      const [balRes, priceMap] = await Promise.all([
         fetchAllTokenBalances(
           activeNetwork,
           activeTokens,
@@ -462,12 +481,26 @@ export const App: React.FC = () => {
         ),
         fetchSpotUsdPrices(activeTokens.map((t) => t.llamaPriceKey ?? "")),
       ]);
-      setBalances(balMap);
+      setBalances((prev) => {
+        const next: Record<string, bigint> = {};
+        for (const tok of activeTokens) {
+          if (balRes.errors[tok.address] && tok.address in prev) {
+            next[tok.address] = prev[tok.address];
+          } else {
+            next[tok.address] = balRes.balances[tok.address] ?? 0n;
+          }
+        }
+        return next;
+      });
+      const firstErr = Object.values(balRes.errors)[0];
+      if (firstErr) {
+        flash(`RPC temporarily unavailable (${firstErr}) — showing last-known balance`);
+      }
       setPrices((prev) => ({ ...prev, ...priceMap }));
     } finally {
       setLoadingBal(false);
     }
-  }, [activeAccount, activeNetwork, activeTokens]);
+  }, [activeAccount, activeNetwork, activeTokens, flash]);
 
   useEffect(() => {
     void refreshBalances();
@@ -1766,6 +1799,7 @@ export const App: React.FC = () => {
         <ReceiveModal
           network={activeNetwork}
           account={activeAccount}
+          tokens={activeTokens}
           onClose={() => setShowReceive(false)}
         />
       )}
