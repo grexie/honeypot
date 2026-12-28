@@ -279,21 +279,31 @@ export async function requestFortFeeSponsor(args: {
   genesisHash: string;
   liveHeight?: number;
 }): Promise<FeeSponsorAuth> {
-  const res = await fetch(args.sponsorUrl, {
-    method: "POST",
-    credentials: "omit",
-    cache: "no-store",
-    headers: { "content-type": "application/json" },
-    body: stringifyJsonWithBigInt({ body: args.unsignedBody }),
-  });
-  const text = await res.text();
+  const payloadStr = stringifyJsonWithBigInt({ body: args.unsignedBody });
   let json: any = null;
-  try {
-    json = JSON.parse(text);
-  } catch {}
-  if (!res.ok || !json?.ok || !json?.fee_sponsor) {
+  let lastStatus = 0;
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const res = await fetch(args.sponsorUrl, {
+      method: "POST",
+      credentials: "omit",
+      cache: "no-store",
+      headers: { "content-type": "application/json" },
+      body: payloadStr,
+    });
+    lastStatus = res.status;
+    const text = await res.text();
+    json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {}
+    if (res.ok && json?.retry === true && !json?.ok) {
+      continue;
+    }
+    break;
+  }
+  if (!json?.ok || !json?.fee_sponsor) {
     throw new Error(
-      json?.error || `Gas sponsorship paymaster rejected request (HTTP ${res.status}).`
+      json?.error || `Gas sponsorship paymaster rejected request (HTTP ${lastStatus}).`
     );
   }
   const raw = json.fee_sponsor;
