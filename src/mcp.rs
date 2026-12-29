@@ -15,8 +15,8 @@ use wasi::http::types::{Fields, IncomingRequest, Method, ResponseOutparam};
 use wasi::random::random as wasi_random;
 
 use super::{
-    bytes_to_hex, ct_eq_ascii_hex, db, is_valid_json_object, json_get_raw, json_get_str,
-    json_get_u64, prefixed, push_json_escaped, push_u64, push_url_encoded,
+    bytes_to_hex, ct_eq_ascii_hex, db, forward_http, is_valid_json_object, json_get_raw,
+    json_get_str, json_get_u64, prefixed, push_json_escaped, push_u64, push_url_encoded,
     read_incoming_body_checked, send_bytes, send_err, send_raw_with_headers, server_now_ms,
     sha256_hex, u64_to_bytes, validate_id, verify_vault_auth, INDEX_HTML, TABLE_VAULTS,
 };
@@ -349,18 +349,148 @@ pub fn handle(
     send_err(out, 405, "method not allowed");
 }
 
+fn is_loopback_boundary(rest: &str) -> bool {
+    match rest.as_bytes().first() {
+        None | Some(b'/') | Some(b'?') => true,
+        Some(b':') => {
+            let after_colon = &rest[1..];
+            let port_end = after_colon
+                .find(|c| c == '/' || c == '?')
+                .unwrap_or(after_colon.len());
+            let port = &after_colon[..port_end];
+            !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
 fn is_allowed_redirect_uri(uri: &str) -> bool {
     let t = uri.trim();
-    if t.is_empty() || t.len() > 2048 || t.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+    if t.is_empty()
+        || t.len() > 2048
+        || t.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+        || t.contains('#')
+        || t.contains('\\')
+    {
         return false;
     }
-    t.starts_with("http://127.0.0.1")
-        || t.starts_with("http://localhost")
-        || t.starts_with("http://[::1]")
-        || t.starts_with("https://")
-        || t.starts_with("vscode://")
-        || t.starts_with("antigravity://")
-        || t.starts_with("cursor://")
+    if let Some(rest) = t.strip_prefix("http://127.0.0.1") {
+        return is_loopback_boundary(rest);
+    }
+    if let Some(rest) = t.strip_prefix("http://localhost") {
+        return is_loopback_boundary(rest);
+    }
+    if let Some(rest) = t.strip_prefix("http://[::1]") {
+        return is_loopback_boundary(rest);
+    }
+    if let Some(rest) = t.strip_prefix("https://") {
+        let host_end = rest.find(|c| c == '/' || c == '?' || c == ':').unwrap_or(rest.len());
+        let host = &rest[..host_end];
+        return !host.is_empty()
+            && !host.contains('@')
+            && host.contains('.')
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    }
+    for scheme in ["vscode://", "antigravity://", "cursor://"] {
+        if let Some(rest) = t.strip_prefix(scheme) {
+            return !rest.is_empty();
+        }
+    }
+    false
+}
+
+/// Parses a strict JSON array of strings (e.g. `redirect_uris`), rejecting non-string items
+/// and malformed JSON arrays.
+fn parse_json_string_array(raw: &str, max_items: usize) -> Result<Vec<String>, &'static str> {
+    let bytes = raw.trim().as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'[' || bytes[bytes.len() - 1] != b']' {
+        return Err("expected JSON array");
+    }
+    let mut i = 1usize;
+    let end = bytes.len() - 1;
+    let mut out = Vec::new();
+    while i < end {
+        while i < end && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= end {
+            break;
+        }
+        if bytes[i] != b'"' {
+            return Err("array elements must be strings");
+        }
+        if out.len() >= max_items {
+            return Err("too many redirect_uris");
+        }
+        i += 1;
+        let mut s = String::new();
+        let mut closed = false;
+        while i < end {
+            let b = bytes[i];
+            if b == b'"' {
+                i += 1;
+                closed = true;
+                break;
+            }
+            if b == b'\\' {
+                i += 1;
+                if i >= end {
+                    return Err("unterminated escape");
+                }
+                match bytes[i] {
+                    b'"' => s.push('"'),
+                    b'\\' => s.push('\\'),
+                    b'/' => s.push('/'),
+                    b'n' => s.push('\n'),
+                    b'r' => s.push('\r'),
+                    b't' => s.push('\t'),
+                    _ => return Err("unsupported escape in redirect_uri"),
+                }
+                i += 1;
+                continue;
+            }
+            if b < 0x20 {
+                return Err("control character in string");
+            }
+            s.push(b as char);
+            i += 1;
+        }
+        if !closed {
+            return Err("unterminated string");
+        }
+        out.push(s);
+        while i < end && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < end {
+            if bytes[i] != b',' {
+                return Err("expected comma in array");
+            }
+            i += 1;
+            while i < end && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= end {
+                return Err("trailing comma in array");
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn push_json_string_array(dst: &mut String, items: &[String]) {
+    dst.push('[');
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            dst.push(',');
+        }
+        dst.push('"');
+        push_json_escaped(dst, item);
+        dst.push('"');
+    }
+    dst.push(']');
 }
 
 fn handle_get_oauth_client(client_id: &str, out: ResponseOutparam) {
@@ -400,9 +530,28 @@ fn handle_oauth_register(request: &IncomingRequest, out: ResponseOutparam) {
         .unwrap_or_else(|| String::from("MCP Client"));
     let clean_name: String = client_name.trim().chars().take(64).collect();
     let redirect_uris_raw = json_get_raw(body_str, "redirect_uris").unwrap_or("[]");
-    if !redirect_uris_raw.starts_with('[') {
-        send_cors_json(out, 400, "no-store", br#"{"error":"invalid_redirect_uri"}"#);
-        return;
+    let redirect_uris = match parse_json_string_array(redirect_uris_raw, 16) {
+        Ok(list) => list,
+        Err(_) => {
+            send_cors_json(
+                out,
+                400,
+                "no-store",
+                br#"{"error":"invalid_redirect_uri","error_description":"redirect_uris must be an array of valid URI strings"}"#,
+            );
+            return;
+        }
+    };
+    for uri in &redirect_uris {
+        if !is_allowed_redirect_uri(uri) {
+            send_cors_json(
+                out,
+                400,
+                "no-store",
+                br#"{"error":"invalid_redirect_uri","error_description":"disallowed redirect_uri scheme or host"}"#,
+            );
+            return;
+        }
     }
 
     let id_bytes = wasi_random::get_random_bytes(12);
@@ -418,7 +567,7 @@ fn handle_oauth_register(request: &IncomingRequest, out: ResponseOutparam) {
     doc.push_str(r#"","client_name":""#);
     push_json_escaped(&mut doc, &clean_name);
     doc.push_str(r#"","redirect_uris":"#);
-    doc.push_str(redirect_uris_raw);
+    push_json_string_array(&mut doc, &redirect_uris);
     doc.push_str(r#","created_at_s":"#);
     push_u64(&mut doc, now_s);
     doc.push('}');
@@ -438,7 +587,7 @@ fn handle_oauth_register(request: &IncomingRequest, out: ResponseOutparam) {
     resp.push_str(r#"","client_name":""#);
     push_json_escaped(&mut resp, &clean_name);
     resp.push_str(r#"","redirect_uris":"#);
-    resp.push_str(redirect_uris_raw);
+    push_json_string_array(&mut resp, &redirect_uris);
     resp.push_str(r#","grant_types":["authorization_code"],"response_types":["code"],"token_endpoint_auth_method":"none","client_id_issued_at":"#);
     push_u64(&mut resp, now_s);
     resp.push('}');
@@ -546,6 +695,22 @@ fn handle_oauth_approve(request: &IncomingRequest, out: ResponseOutparam) {
         return;
     };
     let client_id = json_get_str(body_str, "client_id").unwrap_or_default();
+    if validate_id(&client_id, 64) {
+        let ckey = db::KeyValue {
+            pk: prefixed("OAUTH_CLIENT#", &client_id),
+            sk: None,
+        };
+        if let Ok(Some(citem)) = db::get_item(TABLE_MCP, &ckey, true) {
+            if let Some(raw_uris) = json_get_raw(&citem.attributes_json, "redirect_uris") {
+                if let Ok(uris) = parse_json_string_array(raw_uris, 16) {
+                    if !uris.is_empty() && !uris.iter().any(|u| u == &redirect_uri) {
+                        send_err(out, 400, "redirect_uri not registered for this client_id");
+                        return;
+                    }
+                }
+            }
+        }
+    }
     let state = json_get_str(body_str, "state").unwrap_or_default();
     let Some(code_challenge) = json_get_str(body_str, "code_challenge").filter(|s| s.len() >= 32 && s.len() <= 128) else {
         send_err(out, 400, "PKCE S256 code_challenge is required");
@@ -1002,6 +1167,15 @@ fn handle_mcp_endpoint(
             r#"{"resources":[{"uri":"honeypot://skill/SKILL.md","name":"Honeypot Wallet MCP & Deep-Link Skill (SKILL.md)","description":"Zero-custody account lookup and Passkey-gated deep-link workflow for sends, contract calls, and contract deployments.","mimeType":"text/markdown"}]}"#,
         ),
         "resources/read" => {
+            let params_raw = json_get_raw(body_str, "params").unwrap_or("{}");
+            let uri = json_get_str(params_raw, "uri").unwrap_or_default();
+            if uri != "honeypot://skill/SKILL.md" {
+                let mut err_env = String::from(r#"{"jsonrpc":"2.0","id":"#);
+                err_env.push_str(id_raw);
+                err_env.push_str(r#","error":{"code":-32002,"message":"Resource not found"}}"#);
+                send_cors_json(out, 200, "no-store", err_env.as_bytes());
+                return;
+            }
             let mut r = String::from(r#"{"contents":[{"uri":"honeypot://skill/SKILL.md","mimeType":"text/markdown","text":""#);
             push_json_escaped(&mut r, SKILL_MD);
             r.push_str(r#""}]}"#);
@@ -1058,6 +1232,154 @@ fn load_profile_json(vault_id: &str) -> Option<String> {
         .map(|it| it.attributes_json)
 }
 
+fn bech32m_polymod(values: &[u8]) -> u32 {
+    const GEN: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+    let mut chk: u32 = 1;
+    for &v in values {
+        let top = chk >> 25;
+        chk = ((chk & 0x1ffffff) << 5) ^ (v as u32);
+        for (i, &g) in GEN.iter().enumerate() {
+            if (top >> i) & 1 != 0 {
+                chk ^= g;
+            }
+        }
+    }
+    chk
+}
+
+fn is_valid_fort1_bech32m(addr: &str) -> bool {
+    const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    let clean = addr.trim();
+    if !clean.starts_with("fort1") || clean.len() < 40 || clean.len() > 96 {
+        return false;
+    }
+    if clean.bytes().any(|b| b.is_ascii_uppercase()) {
+        return false;
+    }
+    let data_part = &clean[5..];
+    // 32 bytes = 256 bits -> ceil(256/5) = 52 five-bit symbols + 6 checksum chars = 58
+    if data_part.len() != 58 {
+        return false;
+    }
+    let mut values = Vec::with_capacity(4 + 1 + 4 + data_part.len());
+    for &b in b"fort" {
+        values.push(b >> 5);
+    }
+    values.push(0);
+    for &b in b"fort" {
+        values.push(b & 31);
+    }
+    for &ch in data_part.as_bytes() {
+        let Some(pos) = CHARSET.iter().position(|&c| c == ch) else {
+            return false;
+        };
+        values.push(pos as u8);
+    }
+    // Bech32m constant = 0x2bc830a3
+    bech32m_polymod(&values) == 0x2bc830a3
+}
+
+fn is_valid_forts2_addr(addr: &str) -> bool {
+    let clean = addr.trim();
+    let Some(body) = clean.strip_prefix("forts2:") else {
+        return false;
+    };
+    body.len() >= 64
+        && body.len() <= 2048
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'+' || b == b'/' || b == b'=')
+}
+
+fn is_valid_evm_addr(addr: &str) -> bool {
+    let clean = addr.trim();
+    let Some(hex_part) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) else {
+        return false;
+    };
+    hex_part.len() == 40 && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_positive_decimal(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 48 || s.starts_with('-') || s.starts_with('+') {
+        return false;
+    }
+    let (whole, frac) = match s.split_once('.') {
+        Some((w, f)) => {
+            if f.is_empty() || f.len() > 18 || f.contains('.') {
+                return false;
+            }
+            (w, f)
+        }
+        None => (s, ""),
+    };
+    if whole.is_empty() && frac.is_empty() {
+        return false;
+    }
+    if !whole.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    whole.bytes().any(|b| b != b'0') || frac.bytes().any(|b| b != b'0')
+}
+
+fn is_valid_calldata_hex(raw: &str) -> bool {
+    let clean = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim());
+    clean.len() >= 8
+        && clean.len() <= 16_384
+        && clean.len() % 2 == 0
+        && clean.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_strict_chain_id(args: &str, allow_evm: bool) -> Result<u64, &'static str> {
+    let Some(raw) = json_get_raw(args, "chain_id") else {
+        return Ok(4314);
+    };
+    let t = raw.trim();
+    if t == "null" {
+        return Ok(4314);
+    }
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("`chain_id` must be a positive integer.");
+    }
+    let cid = t.parse::<u64>().map_err(|_| "invalid `chain_id`.")?;
+    if cid == 4134 {
+        return Err("Fortitude Mainnet (chain_id 4134) is Coming Soon (expected March–April 2027) and is not live yet. Use chain_id 4314 (Maranaia Testnet).");
+    }
+    if cid == 4314 {
+        return Ok(cid);
+    }
+    if allow_evm && matches!(cid, 1 | 8453 | 11155111 | 84532) {
+        return Ok(cid);
+    }
+    if allow_evm {
+        Err("Unsupported `chain_id`. Supported live chains: 4314 (Fortitude Maranaia), 1 (Ethereum), 8453 (Base), 11155111 (Sepolia), 84532 (Base Sepolia).")
+    } else {
+        Err("Unsupported `chain_id` for Fortitude contract call (only 4314 Maranaia Testnet is live).")
+    }
+}
+
+fn parse_optional_u64_strict(args: &str, key: &str, min: u64, max: u64, default: u64) -> Result<u64, &'static str> {
+    let Some(raw) = json_get_raw(args, key) else {
+        return Ok(default);
+    };
+    let t = raw.trim();
+    if t == "null" {
+        return Ok(default);
+    }
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("numeric parameter must be a non-negative integer within valid bounds");
+    }
+    let v = t.parse::<u64>().map_err(|_| "numeric parameter out of range")?;
+    if v < min || v > max {
+        return Err("numeric parameter out of allowed range");
+    }
+    Ok(v)
+}
+
 fn execute_honeypot_tool(name: &str, args: &str, vault_id: &str, origin: &str) -> String {
     match name {
         "honeypot_list_accounts" => match load_profile_json(vault_id) {
@@ -1087,10 +1409,47 @@ fn execute_honeypot_tool(name: &str, args: &str, vault_id: &str, origin: &str) -
         ),
         "honeypot_create_deploy_link" => {
             let Some(intent_id) = json_get_str(args, "intent_id")
-                .filter(|s| s.starts_with("dep_") && validate_id(s, 64))
+                .filter(|s| {
+                    s.starts_with("dep_")
+                        && s.len() >= 20
+                        && s.len() <= 52
+                        && s[4..].bytes().all(|b| b.is_ascii_hexdigit())
+                })
             else {
-                return wrap_tool_err("Provide a valid Fortscan `intent_id` (`dep_...`) created via Fortscan MCP `fortscan_create_deploy_intent`.");
+                return wrap_tool_err("Provide a valid Fortscan `intent_id` (`dep_...` hex ID) created via Fortscan MCP `fortscan_create_deploy_intent`.");
             };
+            // Verify deploy intent exists, is pending, and targets a live chain on Fortscan
+            let mut check_url = String::from("https://fortscan.grexie.com/api/v1/deploy-intents/");
+            check_url.push_str(&intent_id);
+            check_url.push_str("?meta=1");
+            match forward_http("GET", &check_url, None, &[("accept", "application/json")], 512 * 1024) {
+                Ok((404, _)) => {
+                    return wrap_tool_err("Deploy intent not found on Fortscan — stage a contract first via `fortscan_create_deploy_intent`.");
+                }
+                Ok((410, _)) => {
+                    return wrap_tool_err("Deploy intent has expired on Fortscan — stage a fresh deploy intent.");
+                }
+                Ok((st, bytes)) if (200..300).contains(&st) => {
+                    let body_s = core::str::from_utf8(&bytes).unwrap_or("");
+                    if let Some(status) = json_get_str(body_s, "status") {
+                        if status == "expired" {
+                            return wrap_tool_err("Deploy intent has expired on Fortscan.");
+                        }
+                        if status == "deployed" {
+                            return wrap_tool_err("Deploy intent has already been deployed.");
+                        }
+                    }
+                    if json_get_u64(body_s, "chain_id") == Some(4134) {
+                        return wrap_tool_err("Deploy intent targets Fortitude Mainnet (chain_id 4134), which is Coming Soon and not yet live.");
+                    }
+                }
+                Ok(_) => {
+                    return wrap_tool_err("Fortscan rejected deploy intent lookup — check `intent_id`.");
+                }
+                Err(_) => {
+                    return wrap_tool_err("Unable to verify deploy intent on Fortscan right now; please retry.");
+                }
+            }
             let mut url = String::from(origin);
             url.push_str("/deploy?intent=");
             url.push_str(&intent_id);
@@ -1102,15 +1461,35 @@ fn execute_honeypot_tool(name: &str, args: &str, vault_id: &str, origin: &str) -
             wrap_tool_ok(&res)
         }
         "honeypot_create_send_link" => {
-            let Some(to) = json_get_str(args, "to").filter(|s| !s.trim().is_empty() && s.len() <= 2048) else {
+            let chain_id = match parse_strict_chain_id(args, true) {
+                Ok(c) => c,
+                Err(msg) => return wrap_tool_err(msg),
+            };
+            let Some(to) = json_get_str(args, "to").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
                 return wrap_tool_err("Missing required `to` recipient address (`forts2:...`, `fort1...`, or `0x...`).");
             };
-            let Some(amount) = json_get_str(args, "amount").filter(|s| !s.trim().is_empty() && s.len() <= 64) else {
-                return wrap_tool_err("Missing required `amount` (decimal token units, e.g. '1.5').");
+            let valid_to = if chain_id == 4314 {
+                is_valid_forts2_addr(&to) || is_valid_fort1_bech32m(&to)
+            } else {
+                is_valid_evm_addr(&to)
             };
-            let chain_id = json_get_u64(args, "chain_id").unwrap_or(4314);
+            if !valid_to {
+                return wrap_tool_err(if chain_id == 4314 {
+                    "Invalid Fortitude recipient `to`: expected a valid Bech32m `fort1...` or shielded `forts2:...` address."
+                } else {
+                    "Invalid EVM recipient `to`: expected a 0x-prefixed 40-hex-character Ethereum address."
+                });
+            }
+            let amount_opt = json_get_str(args, "amount").or_else(|| {
+                json_get_raw(args, "amount")
+                    .map(|r| r.trim().to_string())
+                    .filter(|s| !s.is_empty() && !s.starts_with('"') && s != "null")
+            });
+            let Some(amount) = amount_opt.filter(|s| is_valid_positive_decimal(s)) else {
+                return wrap_tool_err("Invalid `amount`: must be a strictly positive decimal number (e.g. '1.5', > 0, up to 18 decimals).");
+            };
             let symbol = json_get_str(args, "symbol").unwrap_or_else(|| {
-                if chain_id == 4314 || chain_id == 4134 {
+                if chain_id == 4314 {
                     String::from("FORT")
                 } else {
                     String::from("ETH")
@@ -1140,24 +1519,43 @@ fn execute_honeypot_tool(name: &str, args: &str, vault_id: &str, origin: &str) -
             )
         }
         "honeypot_create_contract_call_link" => {
+            let chain_id = match parse_strict_chain_id(args, false) {
+                Ok(c) => c,
+                Err(msg) => return wrap_tool_err(msg),
+            };
             let Some(contract) = json_get_str(args, "contract_address")
-                .filter(|s| s.starts_with("fort1") && s.len() >= 40 && s.len() <= 96)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| is_valid_fort1_bech32m(s))
             else {
-                return wrap_tool_err("Missing valid Fortitude Bech32m `contract_address` (`fort1...`).");
+                return wrap_tool_err("Invalid `contract_address`: expected a valid Bech32m `fort1...` contract address.");
             };
             let Some(calldata_hex) = json_get_str(args, "calldata_hex")
-                .filter(|s| !s.trim().is_empty() && s.len() <= 16_384)
+                .filter(|s| is_valid_calldata_hex(s))
             else {
-                return wrap_tool_err("Missing `calldata_hex` (FIP-4 4-byte selector + encoded args).");
+                return wrap_tool_err("Invalid `calldata_hex`: expected valid even-length hex bytes (>= 4 bytes FIP-4 selector, <= 8 KiB).");
             };
-            let chain_id = json_get_u64(args, "chain_id").unwrap_or(4314);
+            let gas_limit = match parse_optional_u64_strict(args, "gas_limit", 100_000, 50_000_000, 2_000_000) {
+                Ok(g) => g,
+                Err(_) => return wrap_tool_err("Invalid `gas_limit`: must be an integer between 100000 and 50000000."),
+            };
+            let attached = match json_get_raw(args, "attached_value_base_units") {
+                None => None,
+                Some(raw) if raw.trim() == "null" => None,
+                Some(_) => {
+                    let Some(val) = json_get_str(args, "attached_value_base_units")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u128>().is_ok())
+                    else {
+                        return wrap_tool_err("Invalid `attached_value_base_units`: must be a non-negative integer string in 10^-18 base units.");
+                    };
+                    Some(val)
+                }
+            };
             let label = json_get_str(args, "label").unwrap_or_else(|| String::from("Execute Contract Call"));
             let description = json_get_str(args, "description").unwrap_or_default();
-            let gas_limit = json_get_u64(args, "gas_limit").unwrap_or(2_000_000);
             let sponsored = json_get_raw(args, "sponsored")
                 .map(|r| r.trim() == "true")
                 .unwrap_or(false);
-            let attached = json_get_str(args, "attached_value_base_units");
             create_action_record(
                 vault_id,
                 origin,
