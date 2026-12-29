@@ -878,7 +878,7 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                 wordBreak: "break-all",
                 maxHeight: 200,
                 overflowY: "auto",
-                color: "#f6e5c4",
+                color: "var(--text)",
               }}
             >
               {JSON.stringify(request.params, null, 2)}

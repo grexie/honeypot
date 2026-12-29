@@ -1,0 +1,1273 @@
+//! Honeypot MCP Server (`POST /mcp`), Passkey OAuth 2.1 + PKCE Ceremony,
+//! Read-Only Account Directory Lookup, and Passkey-Gated Action Deep Links.
+//!
+//! Zero-custody guarantee:
+//! - Private keys, mnemonics, spend keys, and viewing keys NEVER leave the browser.
+//! - MCP agents can ONLY inspect the user's explicitly approved public account directory
+//!   (labels, active account, `fort1...`, `forts2:...`, `0x...`, networks, tokens).
+//! - EVERY destructive action (sending funds, calling contracts, deploying contracts,
+//!   voting or submitting grants) is strictly deferred to a Passkey-gated Honeypot deep link
+//!   (`https://honeypot.grexie.com/action?id=...` or `https://honeypot.grexie.com/deploy?intent=...`).
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use wasi::http::types::{Fields, IncomingRequest, Method, ResponseOutparam};
+use wasi::random::random as wasi_random;
+
+use super::{
+    bytes_to_hex, ct_eq_ascii_hex, db, is_valid_json_object, json_get_raw, json_get_str,
+    json_get_u64, prefixed, push_json_escaped, push_u64, push_url_encoded,
+    read_incoming_body_checked, send_bytes, send_err, send_raw_with_headers, server_now_ms,
+    sha256_hex, u64_to_bytes, validate_id, verify_vault_auth, INDEX_HTML, TABLE_VAULTS,
+};
+
+const TABLE_MCP: &str = "honeypot_mcp";
+const AUTH_CODE_TTL_MS: u64 = 300_000; // 5 minutes
+const MCP_TOKEN_TTL_MS: u64 = 30 * 86_400 * 1000; // 30 days
+const ACTION_TTL_MS: u64 = 1_800_000; // 30 minutes
+const MAX_MCP_BODY: usize = 64 * 1024;
+const MAX_PROFILE_BYTES: usize = 16 * 1024;
+
+pub const SKILL_MD: &str = r#"---
+name: honeypot
+description: Look up the user's configured Honeypot wallet accounts (labels, active account, Fortitude `fort1...` & shielded `forts2:...` receiving addresses, EVM `0x...` addresses, configured networks & tokens) via Honeypot MCP (`https://honeypot.grexie.com/mcp`) and defer ALL destructive actions (sends, contract calls, contract deployments, grant submissions/votes) to Passkey-gated Honeypot deep links.
+---
+
+# Honeypot Wallet — Read-Only MCP & Deep-Link Action Skill
+
+- **Wallet UI:** https://honeypot.grexie.com
+- **Streamable HTTP MCP Endpoint (Passkey OAuth 2.1):** `https://honeypot.grexie.com/mcp`
+- **This Skill URL:** `https://honeypot.grexie.com/skill/SKILL.md` (also exposed as MCP resource `honeypot://skill/SKILL.md`)
+- **Companion Explorer & Contract MCP:** `https://fortscan.grexie.com/mcp` (`https://fortscan.grexie.com/skill/SKILL.md`)
+- **Companion Grants DAO MCP:** `https://grants.fortitude.grexie.com/mcp` (`https://grants.fortitude.grexie.com/skill/SKILL.md`)
+
+---
+
+## 1. Zero-Custody Security Model
+
+Honeypot is a **zero-knowledge, Passkey-protected post-quantum wallet**:
+- Private keys (`spend_sk`, `viewing_dk`, ML-DSA-65 `secretKey`, EVM private keys, 24-word BIP-39 seeds) **NEVER** leave the user's browser and are **NEVER** accessible via MCP.
+- Connecting to `https://honeypot.grexie.com/mcp` triggers a standard **MCP OAuth 2.1 + PKCE S256 Passkey ceremony** (`/oauth/authorize`). The user unlocks Honeypot with their Passkey and explicitly approves sharing their **read-only public account directory**.
+- **NEVER ask the user to paste a private key or seed phrase into chat.**
+
+## 2. MCP Tools (`POST https://honeypot.grexie.com/mcp`)
+
+| Tool | Purpose |
+|---|---|
+| `honeypot_list_accounts` | List configured accounts (labels, active account ID, `fort1...`, `forts2:...`, `0x...`, custom tokens) |
+| `honeypot_get_active_account` | Get the currently selected account and active network |
+| `honeypot_list_networks` | List supported networks (`Fortitude` Mainnet Coming Soon, `Fortitude Maranaia` 4314, Ethereum, Base, etc.) |
+| `honeypot_create_send_link` | Create a 30-min Passkey-gated deep link (`https://honeypot.grexie.com/action?id=act_...`) to send FORT or EVM tokens |
+| `honeypot_create_contract_call_link` | Create a 30-min Passkey-gated deep link (`https://honeypot.grexie.com/action?id=act_...`) for any Fortitude FIP-4 contract call (including Grants DAO proposals & votes) |
+| `honeypot_create_deploy_link` | Convert a Fortscan staged deploy intent (`dep_...`) into a Passkey-gated Honeypot link (`https://honeypot.grexie.com/deploy?intent=dep_...`) |
+| `honeypot_get_action_status` | Poll whether the user authorized & broadcast an `act_...` deep link -> returns `status`, `tx_hash`, and Fortscan URL |
+
+## 3. Mandatory Workflow for Destructive Actions
+
+For **any** transfer, contract call, contract deployment, or governance vote:
+1. Inspect account addresses first with `honeypot_list_accounts` / `honeypot_get_active_account`.
+2. Build a deep link via `honeypot_create_send_link`, `honeypot_create_contract_call_link`, or `fortscan_create_deploy_intent` -> `https://honeypot.grexie.com/deploy?intent=...`.
+3. Hand the clickable Honeypot URL to the user so they review exact parameters and confirm with their **WebAuthn Passkey** inside Honeypot.
+4. Once completed, poll `honeypot_get_action_status` (or `fortscan_get_deploy_intent`) and **ALWAYS** give the user clickable explorer links (`https://fortscan.grexie.com/tx/<tx_hash>` and `https://fortscan.grexie.com/contract/<address>`).
+"#;
+
+pub fn resolve_origin(request: &IncomingRequest) -> String {
+    let candidates = [
+        first_header(request, "x-forwarded-host"),
+        first_header(request, "host"),
+        request.authority().filter(|s| !s.trim().is_empty()),
+    ];
+    for cand in candidates.iter().flatten() {
+        let lower = cand
+            .split(',')
+            .next()
+            .unwrap_or(cand)
+            .trim()
+            .to_ascii_lowercase();
+        let host_only = lower.split_once(':').map(|(h, _)| h).unwrap_or(&lower);
+        if matches!(
+            host_only,
+            "honeypot.grexie.com" | "honeypot.grexie.dev" | "honeypot.solid.grexie.com"
+        ) {
+            let mut out = String::from("https://");
+            out.push_str(host_only);
+            return out;
+        }
+    }
+    let is_proxied_https = first_header(request, "x-forwarded-proto")
+        .map(|p| p.eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+        || first_header(request, "cf-ray").is_some();
+    if !is_proxied_https {
+        for cand in candidates.iter().flatten() {
+            let lower = cand
+                .split(',')
+                .next()
+                .unwrap_or(cand)
+                .trim()
+                .to_ascii_lowercase();
+            if let Some((host_only, port)) = lower.split_once(':') {
+                if (host_only == "localhost" || host_only == "127.0.0.1")
+                    && !port.is_empty()
+                    && port.bytes().all(|b| b.is_ascii_digit())
+                {
+                    let mut out = String::from("http://");
+                    out.push_str(host_only);
+                    out.push(':');
+                    out.push_str(port);
+                    return out;
+                }
+            }
+        }
+    }
+    String::from("https://honeypot.grexie.com")
+}
+
+fn first_header(request: &IncomingRequest, name: &str) -> Option<String> {
+    let hdrs = request.headers();
+    let vals = hdrs.get(&name.to_string());
+    vals.first()
+        .and_then(|b| core::str::from_utf8(b).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_bearer(request: &IncomingRequest) -> Option<String> {
+    let auth = first_header(request, "authorization")?;
+    let tok = auth
+        .strip_prefix("Bearer ")
+        .or_else(|| auth.strip_prefix("bearer "))?
+        .trim();
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok.to_string())
+    }
+}
+
+fn send_cors_json(out: ResponseOutparam, status: u16, cache_control: &str, body: &[u8]) {
+    let headers = Fields::new();
+    let _ = headers.set(&"content-type".to_string(), &[b"application/json; charset=utf-8".to_vec()]);
+    let _ = headers.set(&"content-length".to_string(), &[u64_to_bytes(body.len() as u64)]);
+    let _ = headers.set(&"cache-control".to_string(), &[cache_control.as_bytes().to_vec()]);
+    let _ = headers.set(&"access-control-allow-origin".to_string(), &[b"*".to_vec()]);
+    let _ = headers.set(
+        &"access-control-allow-methods".to_string(),
+        &[b"GET, POST, OPTIONS".to_vec()],
+    );
+    let _ = headers.set(
+        &"access-control-allow-headers".to_string(),
+        &[b"Content-Type, Authorization, Mcp-Session-Id".to_vec()],
+    );
+    let _ = headers.set(
+        &"access-control-expose-headers".to_string(),
+        &[b"WWW-Authenticate".to_vec()],
+    );
+    send_raw_with_headers(out, status, headers, body, false);
+}
+
+fn send_unauthorized_mcp(out: ResponseOutparam, origin: &str) {
+    let mut www = String::from(r#"Bearer realm="honeypot", resource_metadata=""#);
+    www.push_str(origin);
+    www.push_str(r#"/.well-known/oauth-protected-resource""#);
+    let body = br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"Unauthorized: sign in via Honeypot Passkey OAuth 2.1 ceremony to connect MCP"}}"#;
+    let headers = Fields::new();
+    let _ = headers.set(&"content-type".to_string(), &[b"application/json; charset=utf-8".to_vec()]);
+    let _ = headers.set(&"content-length".to_string(), &[u64_to_bytes(body.len() as u64)]);
+    let _ = headers.set(&"cache-control".to_string(), &[b"no-store".to_vec()]);
+    let _ = headers.set(&"www-authenticate".to_string(), &[www.into_bytes()]);
+    let _ = headers.set(&"access-control-allow-origin".to_string(), &[b"*".to_vec()]);
+    let _ = headers.set(
+        &"access-control-expose-headers".to_string(),
+        &[b"WWW-Authenticate".to_vec()],
+    );
+    send_raw_with_headers(out, 401, headers, body, false);
+}
+
+pub fn is_mcp_route(path: &str) -> bool {
+    path == "/mcp"
+        || path == "/skill/SKILL.md"
+        || path == "/SKILL.md"
+        || path == "/.well-known/skill.md"
+        || path == "/.well-known/oauth-protected-resource"
+        || path == "/.well-known/oauth-protected-resource/mcp"
+        || path == "/.well-known/oauth-authorization-server"
+        || path == "/.well-known/openid-configuration"
+        || path == "/oauth/register"
+        || path == "/oauth/authorize"
+        || path == "/oauth/approve"
+        || path == "/oauth/token"
+        || path == "/api/mcp/profile"
+        || path.starts_with("/api/mcp/action/")
+        || path.starts_with("/api/oauth/client/")
+}
+
+pub fn handle(
+    method: &Method,
+    path: &str,
+    raw_path: &str,
+    request: &IncomingRequest,
+    out: ResponseOutparam,
+) {
+    let origin = resolve_origin(request);
+
+    if matches!(method, Method::Options)
+        && (path == "/mcp"
+            || path.starts_with("/.well-known/")
+            || path.starts_with("/oauth/")
+            || path.starts_with("/api/mcp/")
+            || path.starts_with("/api/oauth/")
+            || path == "/skill/SKILL.md"
+            || path == "/SKILL.md")
+    {
+        send_cors_json(out, 204, "no-store", b"");
+        return;
+    }
+
+    // 1. Agent Skill in obvious locations
+    if matches!(method, Method::Get | Method::Head)
+        && (path == "/skill/SKILL.md" || path == "/SKILL.md" || path == "/.well-known/skill.md")
+    {
+        let headers = Fields::new();
+        let _ = headers.set(&"content-type".to_string(), &[b"text/markdown; charset=utf-8".to_vec()]);
+        let _ = headers.set(&"content-length".to_string(), &[u64_to_bytes(SKILL_MD.len() as u64)]);
+        let _ = headers.set(&"cache-control".to_string(), &[b"public, max-age=300".to_vec()]);
+        let _ = headers.set(&"access-control-allow-origin".to_string(), &[b"*".to_vec()]);
+        send_raw_with_headers(
+            out,
+            200,
+            headers,
+            SKILL_MD.as_bytes(),
+            matches!(method, Method::Head),
+        );
+        return;
+    }
+
+    // 2. OAuth 2.1 Discovery (RFC 9728 + RFC 8414)
+    if matches!(method, Method::Get | Method::Head)
+        && (path == "/.well-known/oauth-protected-resource"
+            || path == "/.well-known/oauth-protected-resource/mcp")
+    {
+        let mut doc = String::from(r#"{"resource":""#);
+        push_json_escaped(&mut doc, &origin);
+        doc.push_str(r#"/mcp","authorization_servers":[""#);
+        push_json_escaped(&mut doc, &origin);
+        doc.push_str(r#""],"bearer_methods_supported":["header"],"scopes_supported":["accounts:read","actions:link"],"resource_documentation":""#);
+        push_json_escaped(&mut doc, &origin);
+        doc.push_str(r#"/skill/SKILL.md"}"#);
+        send_cors_json(out, 200, "public, max-age=300", doc.as_bytes());
+        return;
+    }
+
+    if matches!(method, Method::Get | Method::Head)
+        && (path == "/.well-known/oauth-authorization-server"
+            || path == "/.well-known/openid-configuration")
+    {
+        let mut doc = String::from(r#"{"issuer":""#);
+        push_json_escaped(&mut doc, &origin);
+        doc.push_str(r#"","authorization_endpoint":""#);
+        push_json_escaped(&mut doc, &origin);
+        doc.push_str(r#"/oauth/authorize","token_endpoint":""#);
+        push_json_escaped(&mut doc, &origin);
+        doc.push_str(r#"/oauth/token","registration_endpoint":""#);
+        push_json_escaped(&mut doc, &origin);
+        doc.push_str(r#"/oauth/register","response_types_supported":["code"],"response_modes_supported":["query"],"grant_types_supported":["authorization_code"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none","client_secret_post"],"scopes_supported":["accounts:read","actions:link"],"service_documentation":""#);
+        push_json_escaped(&mut doc, &origin);
+        doc.push_str(r#"/skill/SKILL.md"}"#);
+        send_cors_json(out, 200, "public, max-age=300", doc.as_bytes());
+        return;
+    }
+
+    // 3. OAuth Authorize Page -> serve Honeypot React SPA (`McpAuthorizePanel`)
+    if path == "/oauth/authorize" && matches!(method, Method::Get | Method::Head) {
+        let query = raw_path.split_once('?').map(|(_, q)| q).unwrap_or("");
+        if let Some(redir) = get_query_param(query, "redirect_uri") {
+            if !is_allowed_redirect_uri(&redir) {
+                send_err(out, 400, "disallowed redirect_uri");
+                return;
+            }
+        }
+        send_bytes(
+            out,
+            200,
+            "text/html; charset=utf-8",
+            "no-store",
+            INDEX_HTML,
+            matches!(method, Method::Head),
+        );
+        return;
+    }
+
+    if let Some(client_id) = path.strip_prefix("/api/oauth/client/") {
+        if matches!(method, Method::Get) {
+            handle_get_oauth_client(client_id, out);
+            return;
+        }
+    }
+
+    if path == "/oauth/register" && matches!(method, Method::Post) {
+        handle_oauth_register(request, out);
+        return;
+    }
+
+    if path == "/oauth/approve" && matches!(method, Method::Post) {
+        handle_oauth_approve(request, out);
+        return;
+    }
+
+    if path == "/oauth/token" && matches!(method, Method::Post) {
+        handle_oauth_token(request, out);
+        return;
+    }
+
+    // 4. Honeypot Public Profile Sync (called from browser when accounts/labels change)
+    if path == "/api/mcp/profile" && matches!(method, Method::Post) {
+        handle_profile_sync(request, out);
+        return;
+    }
+
+    // 5. Action Intent Read & Completion Callback (used by Honeypot `/action?id=act_...`)
+    if let Some(rest) = path.strip_prefix("/api/mcp/action/") {
+        if matches!(method, Method::Get) && !rest.contains('/') {
+            handle_get_action(rest, &origin, out);
+            return;
+        }
+        if let Some(act_id) = rest.strip_suffix("/complete") {
+            if matches!(method, Method::Post) && !act_id.contains('/') {
+                handle_complete_action(act_id, request, out);
+                return;
+            }
+        }
+    }
+
+    // 6. Protected Streamable HTTP MCP Endpoint (`POST /mcp` & `GET /mcp`)
+    if path == "/mcp" {
+        handle_mcp_endpoint(method, request, &origin, out);
+        return;
+    }
+
+    send_err(out, 405, "method not allowed");
+}
+
+fn is_allowed_redirect_uri(uri: &str) -> bool {
+    let t = uri.trim();
+    if t.is_empty() || t.len() > 2048 || t.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return false;
+    }
+    t.starts_with("http://127.0.0.1")
+        || t.starts_with("http://localhost")
+        || t.starts_with("http://[::1]")
+        || t.starts_with("https://")
+        || t.starts_with("vscode://")
+        || t.starts_with("antigravity://")
+        || t.starts_with("cursor://")
+}
+
+fn handle_get_oauth_client(client_id: &str, out: ResponseOutparam) {
+    let cid = client_id.trim();
+    let mut name = String::from("MCP Client");
+    let mut found = false;
+    if validate_id(cid, 64) {
+        let key = db::KeyValue {
+            pk: prefixed("OAUTH_CLIENT#", cid),
+            sk: None,
+        };
+        if let Ok(Some(item)) = db::get_item(TABLE_MCP, &key, true) {
+            found = true;
+            if let Some(n) = json_get_str(&item.attributes_json, "client_name") {
+                name = n;
+            }
+        }
+    }
+    let mut resp = String::from(r#"{"found":"#);
+    resp.push_str(if found { "true" } else { "false" });
+    resp.push_str(r#","client_id":""#);
+    push_json_escaped(&mut resp, cid);
+    resp.push_str(r#"","client_name":""#);
+    push_json_escaped(&mut resp, &name);
+    resp.push_str(r#""}"#);
+    send_bytes(out, 200, "application/json; charset=utf-8", "no-store", resp.as_bytes(), false);
+}
+
+fn handle_oauth_register(request: &IncomingRequest, out: ResponseOutparam) {
+    let Ok(body) = read_incoming_body_checked(request, MAX_MCP_BODY) else {
+        send_cors_json(out, 413, "no-store", br#"{"error":"payload too large"}"#);
+        return;
+    };
+    let body_str = core::str::from_utf8(&body).unwrap_or("{}");
+    let client_name = json_get_str(body_str, "client_name")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| String::from("MCP Client"));
+    let clean_name: String = client_name.trim().chars().take(64).collect();
+    let redirect_uris_raw = json_get_raw(body_str, "redirect_uris").unwrap_or("[]");
+    if !redirect_uris_raw.starts_with('[') {
+        send_cors_json(out, 400, "no-store", br#"{"error":"invalid_redirect_uri"}"#);
+        return;
+    }
+
+    let id_bytes = wasi_random::get_random_bytes(12);
+    if id_bytes.len() != 12 {
+        send_cors_json(out, 500, "no-store", br#"{"error":"server_error"}"#);
+        return;
+    }
+    let client_id = prefixed("hcid_", &bytes_to_hex(&id_bytes));
+    let now_s = server_now_ms() / 1000;
+
+    let mut doc = String::from(r#"{"client_id":""#);
+    doc.push_str(&client_id);
+    doc.push_str(r#"","client_name":""#);
+    push_json_escaped(&mut doc, &clean_name);
+    doc.push_str(r#"","redirect_uris":"#);
+    doc.push_str(redirect_uris_raw);
+    doc.push_str(r#","created_at_s":"#);
+    push_u64(&mut doc, now_s);
+    doc.push('}');
+
+    let item = db::Item {
+        pk: prefixed("OAUTH_CLIENT#", &client_id),
+        sk: None,
+        attributes_json: doc,
+    };
+    if db::put_item(TABLE_MCP, &item).is_err() {
+        send_cors_json(out, 500, "no-store", br#"{"error":"server_error"}"#);
+        return;
+    }
+
+    let mut resp = String::from(r#"{"client_id":""#);
+    resp.push_str(&client_id);
+    resp.push_str(r#"","client_name":""#);
+    push_json_escaped(&mut resp, &clean_name);
+    resp.push_str(r#"","redirect_uris":"#);
+    resp.push_str(redirect_uris_raw);
+    resp.push_str(r#","grant_types":["authorization_code"],"response_types":["code"],"token_endpoint_auth_method":"none","client_id_issued_at":"#);
+    push_u64(&mut resp, now_s);
+    resp.push('}');
+    send_cors_json(out, 201, "no-store", resp.as_bytes());
+}
+
+fn verify_vault_caller(body_str: &str) -> Result<String, (u16, &'static str)> {
+    let Some(vault_id) = json_get_str(body_str, "vaultId").filter(|s| validate_id(s, 128)) else {
+        return Err((400, "missing or invalid vaultId"));
+    };
+    let Some(auth_token) = json_get_str(body_str, "authToken").filter(|t| !t.is_empty()) else {
+        return Err((401, "missing vault authToken"));
+    };
+    let key = db::KeyValue {
+        pk: prefixed("VAULT#", &vault_id),
+        sk: Some("LATEST".to_string()),
+    };
+    let existing = match db::get_item(TABLE_VAULTS, &key, true) {
+        Ok(Some(it)) => it,
+        Ok(None) => return Err((403, "vault not found — unlock & sync Honeypot first")),
+        Err(_) => return Err((500, "vault storage error")),
+    };
+    match verify_vault_auth(&existing.attributes_json, Some(&auth_token)) {
+        Ok(true) => Ok(vault_id),
+        _ => Err((403, "Passkey vault authentication failed")),
+    }
+}
+
+fn save_public_profile(vault_id: &str, profile_raw: &str) -> Result<(), (u16, &'static str)> {
+    if profile_raw.len() > MAX_PROFILE_BYTES || !is_valid_json_object(profile_raw) {
+        return Err((400, "invalid publicProfile JSON"));
+    }
+    // Defense-in-depth: refuse any profile payload that looks like secret key fields
+    if profile_raw.contains("\"mnemonic\"")
+        || profile_raw.contains("\"privateKey")
+        || profile_raw.contains("\"spendKey\"")
+        || profile_raw.contains("\"viewingDk\"")
+        || profile_raw.contains("\"secretKey\"")
+        || profile_raw.contains("fortk1:")
+    {
+        return Err((400, "secret key material is strictly prohibited in MCP public profile"));
+    }
+    let item = db::Item {
+        pk: prefixed("MCP_PROFILE#", vault_id),
+        sk: None,
+        attributes_json: profile_raw.to_string(),
+    };
+    db::put_item(TABLE_MCP, &item).map_err(|_| (500, "failed to save public profile"))
+}
+
+fn handle_profile_sync(request: &IncomingRequest, out: ResponseOutparam) {
+    let Ok(body) = read_incoming_body_checked(request, MAX_MCP_BODY) else {
+        send_err(out, 413, "payload too large");
+        return;
+    };
+    let Ok(body_str) = core::str::from_utf8(&body) else {
+        send_err(out, 400, "invalid utf-8");
+        return;
+    };
+    let vault_id = match verify_vault_caller(body_str) {
+        Ok(v) => v,
+        Err((st, msg)) => {
+            send_err(out, st, msg);
+            return;
+        }
+    };
+    let Some(profile_raw) = json_get_raw(body_str, "publicProfile") else {
+        send_err(out, 400, "missing publicProfile");
+        return;
+    };
+    if let Err((st, msg)) = save_public_profile(&vault_id, profile_raw) {
+        send_err(out, st, msg);
+        return;
+    }
+    send_bytes(
+        out,
+        200,
+        "application/json; charset=utf-8",
+        "no-store",
+        br#"{"ok":true}"#,
+        false,
+    );
+}
+
+fn handle_oauth_approve(request: &IncomingRequest, out: ResponseOutparam) {
+    let Ok(body) = read_incoming_body_checked(request, MAX_MCP_BODY) else {
+        send_err(out, 413, "payload too large");
+        return;
+    };
+    let Ok(body_str) = core::str::from_utf8(&body) else {
+        send_err(out, 400, "invalid utf-8");
+        return;
+    };
+
+    let vault_id = match verify_vault_caller(body_str) {
+        Ok(v) => v,
+        Err((st, msg)) => {
+            send_err(out, st, msg);
+            return;
+        }
+    };
+
+    let Some(redirect_uri) = json_get_str(body_str, "redirect_uri").filter(|u| is_allowed_redirect_uri(u)) else {
+        send_err(out, 400, "invalid or disallowed redirect_uri");
+        return;
+    };
+    let client_id = json_get_str(body_str, "client_id").unwrap_or_default();
+    let state = json_get_str(body_str, "state").unwrap_or_default();
+    let Some(code_challenge) = json_get_str(body_str, "code_challenge").filter(|s| s.len() >= 32 && s.len() <= 128) else {
+        send_err(out, 400, "PKCE S256 code_challenge is required");
+        return;
+    };
+    let method = json_get_str(body_str, "code_challenge_method").unwrap_or_else(|| String::from("S256"));
+    if !method.eq_ignore_ascii_case("S256") {
+        send_err(out, 400, "only PKCE S256 is supported");
+        return;
+    }
+
+    if let Some(profile_raw) = json_get_raw(body_str, "publicProfile") {
+        if let Err((st, msg)) = save_public_profile(&vault_id, profile_raw) {
+            send_err(out, st, msg);
+            return;
+        }
+    }
+
+    let code_bytes = wasi_random::get_random_bytes(24);
+    if code_bytes.len() != 24 {
+        send_err(out, 500, "entropy unavailable");
+        return;
+    }
+    let raw_code = prefixed("hac_", &bytes_to_hex(&code_bytes));
+    let code_sha256 = sha256_hex(raw_code.as_bytes());
+    let exp_ms = server_now_ms().saturating_add(AUTH_CODE_TTL_MS);
+
+    let mut doc = String::from(r#"{"vaultId":""#);
+    push_json_escaped(&mut doc, &vault_id);
+    doc.push_str(r#"","client_id":""#);
+    push_json_escaped(&mut doc, &client_id);
+    doc.push_str(r#"","redirect_uri":""#);
+    push_json_escaped(&mut doc, &redirect_uri);
+    doc.push_str(r#"","code_challenge":""#);
+    push_json_escaped(&mut doc, &code_challenge);
+    doc.push_str(r#"","expiresAtMs":"#);
+    push_u64(&mut doc, exp_ms);
+    doc.push('}');
+
+    let item = db::Item {
+        pk: prefixed("OAUTH_CODE#", &code_sha256),
+        sk: None,
+        attributes_json: doc,
+    };
+    if db::put_item(TABLE_MCP, &item).is_err() {
+        send_err(out, 500, "failed to store authorization code");
+        return;
+    }
+
+    let mut redir = redirect_uri.clone();
+    redir.push(if redir.contains('?') { '&' } else { '?' });
+    redir.push_str("code=");
+    redir.push_str(&raw_code);
+    if !state.is_empty() {
+        redir.push_str("&state=");
+        push_url_encoded(&mut redir, &state);
+    }
+
+    let mut resp = String::from(r#"{"ok":true,"redirect_to":""#);
+    push_json_escaped(&mut resp, &redir);
+    resp.push_str(r#""}"#);
+    send_bytes(out, 200, "application/json; charset=utf-8", "no-store", resp.as_bytes(), false);
+}
+
+fn handle_oauth_token(request: &IncomingRequest, out: ResponseOutparam) {
+    let Ok(body) = read_incoming_body_checked(request, MAX_MCP_BODY) else {
+        send_cors_json(out, 413, "no-store", br#"{"error":"invalid_request"}"#);
+        return;
+    };
+    let Ok(body_str) = core::str::from_utf8(&body) else {
+        send_cors_json(out, 400, "no-store", br#"{"error":"invalid_request"}"#);
+        return;
+    };
+    let trimmed = body_str.trim();
+    let is_json = trimmed.starts_with('{');
+
+    let grant_type = if is_json {
+        json_get_str(trimmed, "grant_type")
+    } else {
+        get_query_param(trimmed, "grant_type")
+    }
+    .unwrap_or_default();
+    if grant_type != "authorization_code" {
+        send_cors_json(out, 400, "no-store", br#"{"error":"unsupported_grant_type"}"#);
+        return;
+    }
+
+    let code = if is_json {
+        json_get_str(trimmed, "code")
+    } else {
+        get_query_param(trimmed, "code")
+    }
+    .unwrap_or_default();
+    let redirect_uri = if is_json {
+        json_get_str(trimmed, "redirect_uri")
+    } else {
+        get_query_param(trimmed, "redirect_uri")
+    }
+    .unwrap_or_default();
+    let verifier = if is_json {
+        json_get_str(trimmed, "code_verifier")
+    } else {
+        get_query_param(trimmed, "code_verifier")
+    }
+    .unwrap_or_default();
+
+    if code.is_empty() {
+        send_cors_json(out, 400, "no-store", br#"{"error":"invalid_grant","error_description":"missing code"}"#);
+        return;
+    }
+
+    let code_sha256 = sha256_hex(code.as_bytes());
+    let key = db::KeyValue {
+        pk: prefixed("OAUTH_CODE#", &code_sha256),
+        sk: None,
+    };
+    let Ok(Some(item)) = db::get_item(TABLE_MCP, &key, true) else {
+        send_cors_json(out, 400, "no-store", br#"{"error":"invalid_grant","error_description":"invalid or consumed code"}"#);
+        return;
+    };
+    // Single-use code: delete immediately
+    let _ = db::delete_item(TABLE_MCP, &key);
+
+    let doc = &item.attributes_json;
+    let exp_ms = json_get_u64(doc, "expiresAtMs").unwrap_or(0);
+    if server_now_ms() > exp_ms {
+        send_cors_json(out, 400, "no-store", br#"{"error":"invalid_grant","error_description":"authorization code expired"}"#);
+        return;
+    }
+    let stored_redir = json_get_str(doc, "redirect_uri").unwrap_or_default();
+    if !redirect_uri.is_empty() && redirect_uri != stored_redir {
+        send_cors_json(out, 400, "no-store", br#"{"error":"invalid_grant","error_description":"redirect_uri mismatch"}"#);
+        return;
+    }
+    let stored_challenge = json_get_str(doc, "code_challenge").unwrap_or_default();
+    if !verify_pkce_s256(&verifier, &stored_challenge) {
+        send_cors_json(out, 400, "no-store", br#"{"error":"invalid_grant","error_description":"PKCE S256 verification failed"}"#);
+        return;
+    }
+    let Some(vault_id) = json_get_str(doc, "vaultId") else {
+        send_cors_json(out, 400, "no-store", br#"{"error":"invalid_grant"}"#);
+        return;
+    };
+    let client_id = json_get_str(doc, "client_id").unwrap_or_default();
+
+    let tok_bytes = wasi_random::get_random_bytes(24);
+    if tok_bytes.len() != 24 {
+        send_cors_json(out, 500, "no-store", br#"{"error":"server_error"}"#);
+        return;
+    }
+    let raw_token = prefixed("hp_mcp_", &bytes_to_hex(&tok_bytes));
+    let tok_hash = sha256_hex(raw_token.as_bytes());
+    let now_ms = server_now_ms();
+    let tok_exp_ms = now_ms.saturating_add(MCP_TOKEN_TTL_MS);
+
+    let mut tdoc = String::from(r#"{"vaultId":""#);
+    push_json_escaped(&mut tdoc, &vault_id);
+    tdoc.push_str(r#"","client_id":""#);
+    push_json_escaped(&mut tdoc, &client_id);
+    tdoc.push_str(r#"","expiresAtMs":"#);
+    push_u64(&mut tdoc, tok_exp_ms);
+    tdoc.push('}');
+
+    let titem = db::Item {
+        pk: prefixed("MCPTOK#", &tok_hash),
+        sk: None,
+        attributes_json: tdoc,
+    };
+    if db::put_item(TABLE_MCP, &titem).is_err() {
+        send_cors_json(out, 500, "no-store", br#"{"error":"server_error"}"#);
+        return;
+    }
+
+    let mut resp = String::from(r#"{"access_token":""#);
+    resp.push_str(&raw_token);
+    resp.push_str(r#"","token_type":"Bearer","expires_in":2592000,"scope":"accounts:read actions:link"}"#);
+    send_cors_json(out, 200, "no-store", resp.as_bytes());
+}
+
+fn verify_pkce_s256(verifier: &str, expected_challenge: &str) -> bool {
+    if verifier.len() < 43 || verifier.len() > 128 {
+        return false;
+    }
+    let digest_hex = sha256_hex(verifier.as_bytes());
+    let mut raw = [0u8; 32];
+    let hb = digest_hex.as_bytes();
+    for i in 0..32 {
+        let hi = hex_val(hb[i * 2]);
+        let lo = hex_val(hb[i * 2 + 1]);
+        raw[i] = (hi << 4) | lo;
+    }
+    let computed = b64u_encode(&raw);
+    ct_eq_ascii_hex(&computed, expected_challenge)
+}
+
+fn hex_val(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 0,
+    }
+}
+
+fn b64u_encode(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((bytes.len() * 4 + 2) / 3);
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(T[((n >> 6) & 63) as usize] as char);
+        out.push(T[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let n = (bytes[i] as u32) << 16;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+    } else if rem == 2 {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(T[((n >> 6) & 63) as usize] as char);
+    }
+    out
+}
+
+fn get_query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(url_decode(v));
+            }
+        }
+    }
+    None
+}
+
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if b[i] == b'%' && i + 2 < b.len() {
+            let hi = b[i + 1];
+            let lo = b[i + 2];
+            if hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit() {
+                out.push((hex_val(hi) << 4) | hex_val(lo));
+                i += 3;
+                continue;
+            }
+            out.push(b'%');
+            i += 1;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn resolve_mcp_vault(request: &IncomingRequest) -> Option<String> {
+    let tok = extract_bearer(request)?;
+    if !tok.starts_with("hp_mcp_") {
+        return None;
+    }
+    let hash = sha256_hex(tok.as_bytes());
+    let key = db::KeyValue {
+        pk: prefixed("MCPTOK#", &hash),
+        sk: None,
+    };
+    let item = db::get_item(TABLE_MCP, &key, true).ok()??;
+    let exp_ms = json_get_u64(&item.attributes_json, "expiresAtMs").unwrap_or(0);
+    if server_now_ms() > exp_ms {
+        let _ = db::delete_item(TABLE_MCP, &key);
+        return None;
+    }
+    json_get_str(&item.attributes_json, "vaultId")
+}
+
+fn handle_get_action(act_id: &str, origin: &str, out: ResponseOutparam) {
+    let id = act_id.trim();
+    if !id.starts_with("act_") || !validate_id(id, 64) {
+        send_err(out, 400, "invalid action ID");
+        return;
+    }
+    let key = db::KeyValue {
+        pk: prefixed("ACTION#", id),
+        sk: None,
+    };
+    let Ok(Some(item)) = db::get_item(TABLE_MCP, &key, true) else {
+        send_err(out, 404, "action link not found");
+        return;
+    };
+    let doc = &item.attributes_json;
+    let status = json_get_str(doc, "status").unwrap_or_else(|| String::from("pending"));
+    let exp_ms = json_get_u64(doc, "expiresAtMs").unwrap_or(0);
+    if status == "pending" && server_now_ms() > exp_ms {
+        send_err(out, 410, "action link expired");
+        return;
+    }
+    let _ = origin;
+    send_bytes(
+        out,
+        200,
+        "application/json; charset=utf-8",
+        "no-store",
+        doc.as_bytes(),
+        false,
+    );
+}
+
+fn handle_complete_action(act_id: &str, request: &IncomingRequest, out: ResponseOutparam) {
+    let id = act_id.trim();
+    if !id.starts_with("act_") || !validate_id(id, 64) {
+        send_err(out, 400, "invalid action ID");
+        return;
+    }
+    let Ok(body) = read_incoming_body_checked(request, 8 * 1024) else {
+        send_err(out, 413, "payload too large");
+        return;
+    };
+    let Ok(body_str) = core::str::from_utf8(&body) else {
+        send_err(out, 400, "invalid utf-8");
+        return;
+    };
+    let Some(tx_hash) = json_get_str(body_str, "tx_hash").filter(|h| h.len() >= 64 && h.len() <= 70) else {
+        send_err(out, 400, "missing valid tx_hash");
+        return;
+    };
+    let contract_addr = json_get_str(body_str, "contract_address");
+    let key = db::KeyValue {
+        pk: prefixed("ACTION#", id),
+        sk: None,
+    };
+    let Ok(Some(existing)) = db::get_item(TABLE_MCP, &key, true) else {
+        send_err(out, 404, "action not found");
+        return;
+    };
+    let old = &existing.attributes_json;
+    let kind = json_get_str(old, "kind").unwrap_or_else(|| String::from("contract_call"));
+    let chain_id = json_get_u64(old, "chain_id").unwrap_or(4314);
+    let label = json_get_str(old, "label").unwrap_or_default();
+    let exp_ms = json_get_u64(old, "expiresAtMs").unwrap_or(0);
+    let clean_tx = tx_hash.trim().trim_start_matches("0x").to_ascii_lowercase();
+
+    let mut next = String::from(r#"{"action_id":""#);
+    push_json_escaped(&mut next, id);
+    next.push_str(r#"","kind":""#);
+    push_json_escaped(&mut next, &kind);
+    next.push_str(r#"","chain_id":"#);
+    push_u64(&mut next, chain_id);
+    next.push_str(r#","label":""#);
+    push_json_escaped(&mut next, &label);
+    next.push_str(r#"","status":"completed","tx_hash":""#);
+    push_json_escaped(&mut next, &clean_tx);
+    next.push_str(r#"","tx_url":"https://fortscan.grexie.com/tx/"#);
+    push_json_escaped(&mut next, &clean_tx);
+    next.push('"');
+    if let Some(ref addr) = contract_addr {
+        next.push_str(r#","contract_address":""#);
+        push_json_escaped(&mut next, addr);
+        next.push_str(r#"","contract_url":"https://fortscan.grexie.com/contract/"#);
+        push_json_escaped(&mut next, addr);
+        next.push('"');
+    }
+    next.push_str(r#","expiresAtMs":"#);
+    push_u64(&mut next, exp_ms);
+    next.push('}');
+
+    let item = db::Item {
+        pk: prefixed("ACTION#", id),
+        sk: None,
+        attributes_json: next.clone(),
+    };
+    if db::put_item(TABLE_MCP, &item).is_err() {
+        send_err(out, 500, "failed to update action");
+        return;
+    }
+    send_bytes(
+        out,
+        200,
+        "application/json; charset=utf-8",
+        "no-store",
+        next.as_bytes(),
+        false,
+    );
+}
+
+fn handle_mcp_endpoint(
+    method: &Method,
+    request: &IncomingRequest,
+    origin: &str,
+    out: ResponseOutparam,
+) {
+    let Some(vault_id) = resolve_mcp_vault(request) else {
+        send_unauthorized_mcp(out, origin);
+        return;
+    };
+
+    if matches!(method, Method::Get) {
+        let mut info = String::from(r#"{"name":"honeypot","version":"1.0.0","transport":"streamable-http","protocolVersion":"2025-03-26","endpoint":""#);
+        push_json_escaped(&mut info, origin);
+        info.push_str(r#"/mcp","skill":""#);
+        push_json_escaped(&mut info, origin);
+        info.push_str(r#"/skill/SKILL.md","authenticated":true,"custody":"zero-knowledge-client-only","tools_count":7}"#);
+        send_cors_json(out, 200, "no-store", info.as_bytes());
+        return;
+    }
+
+    if !matches!(method, Method::Post) {
+        send_cors_json(out, 405, "no-store", br#"{"error":"use POST /mcp"}"#);
+        return;
+    }
+
+    let Ok(body) = read_incoming_body_checked(request, MAX_MCP_BODY) else {
+        send_cors_json(out, 413, "no-store", br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"payload too large"}}"#);
+        return;
+    };
+    let Ok(body_str) = core::str::from_utf8(&body) else {
+        send_cors_json(out, 400, "no-store", br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"invalid utf-8"}}"#);
+        return;
+    };
+
+    let Some(id_raw) = json_get_raw(body_str, "id") else {
+        send_cors_json(out, 202, "no-store", b"");
+        return;
+    };
+    let rpc_method = json_get_str(body_str, "method").unwrap_or_default();
+    if rpc_method.starts_with("notifications/") {
+        send_cors_json(out, 202, "no-store", b"");
+        return;
+    }
+
+    let result_json = match rpc_method.as_str() {
+        "initialize" => {
+            let mut r = String::from(r#"{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":false,"listChanged":false}},"serverInfo":{"name":"honeypot","version":"1.0.0"},"instructions":"Honeypot Wallet MCP (zero-custody). Use `honeypot_list_accounts` and `honeypot_get_active_account` to look up the user's configured public addresses (`fort1...`, `forts2:...`, `0x...`). NEVER ask for private keys or seed phrases. For ANY destructive action (sending funds, calling contracts, deploying contracts, submitting/voting on grants), ALWAYS create a Passkey-gated deep link via `honeypot_create_send_link`, `honeypot_create_contract_call_link`, or `honeypot_create_deploy_link` and present the clickable link to the user. Read resource `honeypot://skill/SKILL.md` for full guidance."}"#);
+            let _ = &mut r;
+            r
+        }
+        "ping" => String::from("{}"),
+        "resources/list" => String::from(
+            r#"{"resources":[{"uri":"honeypot://skill/SKILL.md","name":"Honeypot Wallet MCP & Deep-Link Skill (SKILL.md)","description":"Zero-custody account lookup and Passkey-gated deep-link workflow for sends, contract calls, and contract deployments.","mimeType":"text/markdown"}]}"#,
+        ),
+        "resources/read" => {
+            let mut r = String::from(r#"{"contents":[{"uri":"honeypot://skill/SKILL.md","mimeType":"text/markdown","text":""#);
+            push_json_escaped(&mut r, SKILL_MD);
+            r.push_str(r#""}]}"#);
+            r
+        }
+        "tools/list" => String::from(MCP_TOOLS_JSON),
+        "tools/call" => {
+            let params_raw = json_get_raw(body_str, "params").unwrap_or("{}");
+            let tool_name = json_get_str(params_raw, "name").unwrap_or_default();
+            let args_raw = json_get_raw(params_raw, "arguments").unwrap_or("{}");
+            execute_honeypot_tool(&tool_name, args_raw, &vault_id, origin)
+        }
+        _ => {
+            let mut err_env = String::from(r#"{"jsonrpc":"2.0","id":"#);
+            err_env.push_str(id_raw);
+            err_env.push_str(r#","error":{"code":-32601,"message":"Method not found"}}"#);
+            send_cors_json(out, 200, "no-store", err_env.as_bytes());
+            return;
+        }
+    };
+
+    let mut env = String::from(r#"{"jsonrpc":"2.0","id":"#);
+    env.push_str(id_raw);
+    env.push_str(r#","result":"#);
+    env.push_str(&result_json);
+    env.push('}');
+    send_cors_json(out, 200, "no-store", env.as_bytes());
+}
+
+fn wrap_tool_ok(structured_json: &str) -> String {
+    let mut out = String::from(r#"{"content":[{"type":"text","text":""#);
+    push_json_escaped(&mut out, structured_json);
+    out.push_str(r#""}],"structuredContent":"#);
+    out.push_str(structured_json);
+    out.push_str(r#","isError":false}"#);
+    out
+}
+
+fn wrap_tool_err(msg: &str) -> String {
+    let mut out = String::from(r#"{"content":[{"type":"text","text":""#);
+    push_json_escaped(&mut out, msg);
+    out.push_str(r#""}],"isError":true}"#);
+    out
+}
+
+fn load_profile_json(vault_id: &str) -> Option<String> {
+    let key = db::KeyValue {
+        pk: prefixed("MCP_PROFILE#", vault_id),
+        sk: None,
+    };
+    db::get_item(TABLE_MCP, &key, true)
+        .ok()
+        .flatten()
+        .map(|it| it.attributes_json)
+}
+
+fn execute_honeypot_tool(name: &str, args: &str, vault_id: &str, origin: &str) -> String {
+    match name {
+        "honeypot_list_accounts" => match load_profile_json(vault_id) {
+            Some(prof) => wrap_tool_ok(&prof),
+            None => wrap_tool_ok(
+                r#"{"accounts":[],"note":"Open https://honeypot.grexie.com and unlock your Passkey vault to sync your public account directory."}"#,
+            ),
+        },
+        "honeypot_get_active_account" => match load_profile_json(vault_id) {
+            Some(prof) => {
+                let active_id = json_get_str(&prof, "activeAccountId").unwrap_or_default();
+                let active_net = json_get_str(&prof, "activeChainKey").unwrap_or_else(|| String::from("fortitude-testnet"));
+                let active_obj = json_get_raw(&prof, "activeAccount").unwrap_or("null");
+                let mut res = String::from(r#"{"activeAccountId":""#);
+                push_json_escaped(&mut res, &active_id);
+                res.push_str(r#"","activeChainKey":""#);
+                push_json_escaped(&mut res, &active_net);
+                res.push_str(r#"","activeAccount":"#);
+                res.push_str(active_obj);
+                res.push('}');
+                wrap_tool_ok(&res)
+            }
+            None => wrap_tool_err("No synced Honeypot profile yet — unlock Honeypot in your browser."),
+        },
+        "honeypot_list_networks" => wrap_tool_ok(
+            r#"{"networks":[{"key":"fortitude-mainnet","name":"Fortitude","chainId":4134,"kind":"fortitude","isTestnet":false,"isComingSoon":true,"rpcUrl":"https://rpc.mainnet.fortitude.grexie.com"},{"key":"fortitude-testnet","name":"Fortitude Maranaia","chainId":4314,"kind":"fortitude","isTestnet":true,"rpcUrl":"https://rpc.testnet-maranaia.fortitude.grexie.com"},{"key":"eth-mainnet","name":"Ethereum Mainnet","chainId":1,"kind":"evm","isTestnet":false},{"key":"base-mainnet","name":"Base","chainId":8453,"kind":"evm","isTestnet":false},{"key":"eth-sepolia","name":"Ethereum Sepolia","chainId":11155111,"kind":"evm","isTestnet":true},{"key":"base-sepolia","name":"Base Sepolia","chainId":84532,"kind":"evm","isTestnet":true}]}"#,
+        ),
+        "honeypot_create_deploy_link" => {
+            let Some(intent_id) = json_get_str(args, "intent_id")
+                .filter(|s| s.starts_with("dep_") && validate_id(s, 64))
+            else {
+                return wrap_tool_err("Provide a valid Fortscan `intent_id` (`dep_...`) created via Fortscan MCP `fortscan_create_deploy_intent`.");
+            };
+            let mut url = String::from(origin);
+            url.push_str("/deploy?intent=");
+            url.push_str(&intent_id);
+            let mut res = String::from(r#"{"intent_id":""#);
+            push_json_escaped(&mut res, &intent_id);
+            res.push_str(r#"","authorize_url":""#);
+            push_json_escaped(&mut res, &url);
+            res.push_str(r#"","instructions":"Present authorize_url to the user so they can inspect the SHA3-256 code hash and authorize the shielded deployment with their Honeypot Passkey."}"#);
+            wrap_tool_ok(&res)
+        }
+        "honeypot_create_send_link" => {
+            let Some(to) = json_get_str(args, "to").filter(|s| !s.trim().is_empty() && s.len() <= 2048) else {
+                return wrap_tool_err("Missing required `to` recipient address (`forts2:...`, `fort1...`, or `0x...`).");
+            };
+            let Some(amount) = json_get_str(args, "amount").filter(|s| !s.trim().is_empty() && s.len() <= 64) else {
+                return wrap_tool_err("Missing required `amount` (decimal token units, e.g. '1.5').");
+            };
+            let chain_id = json_get_u64(args, "chain_id").unwrap_or(4314);
+            let symbol = json_get_str(args, "symbol").unwrap_or_else(|| {
+                if chain_id == 4314 || chain_id == 4134 {
+                    String::from("FORT")
+                } else {
+                    String::from("ETH")
+                }
+            });
+            let memo = json_get_str(args, "memo").unwrap_or_default();
+            let label = json_get_str(args, "label").unwrap_or_else(|| {
+                let mut l = String::from("Send ");
+                l.push_str(&amount);
+                l.push(' ');
+                l.push_str(&symbol);
+                l
+            });
+            create_action_record(
+                vault_id,
+                origin,
+                "send",
+                chain_id,
+                &label,
+                &to,
+                Some(&amount),
+                Some(&symbol),
+                None,
+                None,
+                false,
+                Some(&memo),
+            )
+        }
+        "honeypot_create_contract_call_link" => {
+            let Some(contract) = json_get_str(args, "contract_address")
+                .filter(|s| s.starts_with("fort1") && s.len() >= 40 && s.len() <= 96)
+            else {
+                return wrap_tool_err("Missing valid Fortitude Bech32m `contract_address` (`fort1...`).");
+            };
+            let Some(calldata_hex) = json_get_str(args, "calldata_hex")
+                .filter(|s| !s.trim().is_empty() && s.len() <= 16_384)
+            else {
+                return wrap_tool_err("Missing `calldata_hex` (FIP-4 4-byte selector + encoded args).");
+            };
+            let chain_id = json_get_u64(args, "chain_id").unwrap_or(4314);
+            let label = json_get_str(args, "label").unwrap_or_else(|| String::from("Execute Contract Call"));
+            let description = json_get_str(args, "description").unwrap_or_default();
+            let gas_limit = json_get_u64(args, "gas_limit").unwrap_or(2_000_000);
+            let sponsored = json_get_raw(args, "sponsored")
+                .map(|r| r.trim() == "true")
+                .unwrap_or(false);
+            let attached = json_get_str(args, "attached_value_base_units");
+            create_action_record(
+                vault_id,
+                origin,
+                "contract_call",
+                chain_id,
+                &label,
+                &contract,
+                attached.as_deref(),
+                Some("FORT"),
+                Some(&calldata_hex),
+                Some(gas_limit),
+                sponsored,
+                Some(&description),
+            )
+        }
+        "honeypot_get_action_status" => {
+            let Some(act_id) = json_get_str(args, "action_id")
+                .filter(|s| s.starts_with("act_") && validate_id(s, 64))
+            else {
+                return wrap_tool_err("Missing valid `action_id` (`act_...`).");
+            };
+            let key = db::KeyValue {
+                pk: prefixed("ACTION#", &act_id),
+                sk: None,
+            };
+            match db::get_item(TABLE_MCP, &key, true) {
+                Ok(Some(it)) => wrap_tool_ok(&it.attributes_json),
+                Ok(None) => wrap_tool_err("Action intent not found."),
+                Err(_) => wrap_tool_err("Action storage error."),
+            }
+        }
+        _ => wrap_tool_err("Unknown Honeypot MCP tool"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_action_record(
+    vault_id: &str,
+    origin: &str,
+    kind: &str,
+    chain_id: u64,
+    label: &str,
+    target: &str,
+    amount: Option<&str>,
+    symbol: Option<&str>,
+    calldata_hex: Option<&str>,
+    gas_limit: Option<u64>,
+    sponsored: bool,
+    description: Option<&str>,
+) -> String {
+    let rnd = wasi_random::get_random_bytes(12);
+    if rnd.len() != 12 {
+        return wrap_tool_err("entropy unavailable");
+    }
+    let act_id = prefixed("act_", &bytes_to_hex(&rnd));
+    let exp_ms = server_now_ms().saturating_add(ACTION_TTL_MS);
+
+    let mut url = String::from(origin);
+    url.push_str("/action?id=");
+    url.push_str(&act_id);
+
+    let mut doc = String::from(r#"{"action_id":""#);
+    doc.push_str(&act_id);
+    doc.push_str(r#"","vaultId":""#);
+    push_json_escaped(&mut doc, vault_id);
+    doc.push_str(r#"","kind":""#);
+    push_json_escaped(&mut doc, kind);
+    doc.push_str(r#"","chain_id":"#);
+    push_u64(&mut doc, chain_id);
+    doc.push_str(r#","label":""#);
+    push_json_escaped(&mut doc, label);
+    doc.push_str(r#"","target":""#);
+    push_json_escaped(&mut doc, target);
+    doc.push('"');
+    if let Some(a) = amount {
+        doc.push_str(r#","amount":""#);
+        push_json_escaped(&mut doc, a);
+        doc.push('"');
+    }
+    if let Some(s) = symbol {
+        doc.push_str(r#","symbol":""#);
+        push_json_escaped(&mut doc, s);
+        doc.push('"');
+    }
+    if let Some(cd) = calldata_hex {
+        doc.push_str(r#","calldata_hex":""#);
+        push_json_escaped(&mut doc, cd.trim().trim_start_matches("0x"));
+        doc.push('"');
+    }
+    if let Some(gl) = gas_limit {
+        doc.push_str(r#","gas_limit":"#);
+        push_u64(&mut doc, gl);
+    }
+    doc.push_str(r#","sponsored":"#);
+    doc.push_str(if sponsored { "true" } else { "false" });
+    if let Some(d) = description.filter(|s| !s.is_empty()) {
+        doc.push_str(r#","description":""#);
+        push_json_escaped(&mut doc, d);
+        doc.push('"');
+    }
+    doc.push_str(r#","status":"pending","expiresAtMs":"#);
+    push_u64(&mut doc, exp_ms);
+    doc.push_str(r#","authorize_url":""#);
+    push_json_escaped(&mut doc, &url);
+    doc.push_str(r#""}"#);
+
+    let item = db::Item {
+        pk: prefixed("ACTION#", &act_id),
+        sk: None,
+        attributes_json: doc.clone(),
+    };
+    if db::put_item(TABLE_MCP, &item).is_err() {
+        return wrap_tool_err("failed to persist action deep-link intent");
+    }
+    wrap_tool_ok(&doc)
+}
+
+const MCP_TOOLS_JSON: &str = r#"{"tools":[{"name":"honeypot_list_accounts","description":"List the user's configured Honeypot accounts (labels, active account ID, Fortitude fort1... & shielded forts2:... receiving addresses, EVM 0x... addresses, configured custom tokens). Strictly read-only — never returns private keys.","inputSchema":{"type":"object","properties":{}}},{"name":"honeypot_get_active_account","description":"Return the currently active Honeypot wallet account and active network (public addresses and label only).","inputSchema":{"type":"object","properties":{}}},{"name":"honeypot_list_networks","description":"List networks configured in Honeypot (Fortitude Mainnet Coming Soon, Fortitude Maranaia Testnet 4314, Ethereum, Base, Sepolia, etc.).","inputSchema":{"type":"object","properties":{}}},{"name":"honeypot_create_send_link","description":"Create a 30-minute Passkey-gated Honeypot deep link (`https://honeypot.grexie.com/action?id=act_...`) so the user can review and sign a FORT or EVM transfer inside Honeypot.","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"to":{"type":"string","description":"Recipient address (forts2:... shielded address, fort1..., or 0x... EVM address)"},"amount":{"type":"string","description":"Human-readable decimal token amount (e.g. '2.5')"},"symbol":{"type":"string","default":"FORT"},"label":{"type":"string"},"memo":{"type":"string"}},"required":["to","amount"]}},{"name":"honeypot_create_contract_call_link","description":"Create a 30-minute Passkey-gated Honeypot deep link (`https://honeypot.grexie.com/action?id=act_...`) for executing any Fortitude FIP-4 smart contract call (including Grants DAO proposals or votes).","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"contract_address":{"type":"string","description":"Target Bech32m fort1... contract address"},"calldata_hex":{"type":"string","description":"FIP-4 4-byte selector + encoded arguments hex"},"label":{"type":"string","description":"Short human-readable action title"},"description":{"type":"string","description":"Detailed explanation shown to the user before Passkey signing"},"gas_limit":{"type":"integer","default":2000000},"sponsored":{"type":"boolean","default":false,"description":"Set true for Grants DAO or FIP-103 Mode B0 gas-sponsored calls"},"attached_value_base_units":{"type":"string","description":"Optional attached FORT in 10^-18 base units"}},"required":["contract_address","calldata_hex"]}},{"name":"honeypot_create_deploy_link","description":"Generate a Passkey-gated Honeypot contract deployment link (`https://honeypot.grexie.com/deploy?intent=dep_...`) for a bytecode intent staged on Fortscan via `fortscan_create_deploy_intent`.","inputSchema":{"type":"object","properties":{"intent_id":{"type":"string","description":"Fortscan deploy intent ID (e.g. 'dep_...')"}},"required":["intent_id"]}},{"name":"honeypot_get_action_status","description":"Check whether the user has authorized & broadcast a Honeypot action deep link (`act_...`), returning status, tx_hash, and Fortscan tx_url.","inputSchema":{"type":"object","properties":{"action_id":{"type":"string","description":"Action intent ID (e.g. 'act_...')"}},"required":["action_id"]}}]}"#;

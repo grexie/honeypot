@@ -25,6 +25,7 @@ import { sha256 } from "@noble/hashes/sha256";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   deriveFortitudeFromMaster32,
+  exportFortitudeKeyTokenFromMaster32,
   importFortitudeFromKeyInput,
   FortitudeAccount,
 } from "./fortitude";
@@ -139,6 +140,32 @@ export function computeSeedFingerprint(mnemonic: string, passphrase = ""): strin
  * Inflates BOTH the EVM account (`m/44'/60'/0'/0/{index}`) AND the Post-Quantum Fortitude account
  * (`m/44'/4077'/{index}'/0'/0'`) from a single BIP-39 mnemonic (24-word or 12-word).
  */
+export function exportFortitudeKeyTokenFromMnemonic(
+  mnemonic: string,
+  index: number,
+  passphrase = ""
+): string {
+  const norm = normalizeMnemonic(mnemonic);
+  const seed = mnemonicToSeedSync(norm, passphrase);
+  let root: HDKey | null = null;
+  let fortChild: HDKey | null = null;
+  try {
+    root = HDKey.fromMasterSeed(seed);
+    const fortPath = `${FORTITUDE_BIP44_PREFIX}/${index}'/0'/0'`;
+    fortChild = root.derive(fortPath);
+    if (!fortChild.privateKey) {
+      throw new Error(`Failed to derive Fortitude seed at ${fortPath}`);
+    }
+    return exportFortitudeKeyTokenFromMaster32(fortChild.privateKey, index);
+  } finally {
+    seed.fill(0);
+    root?.privateKey?.fill(0);
+    root?.chainCode?.fill(0);
+    fortChild?.privateKey?.fill(0);
+    fortChild?.chainCode?.fill(0);
+  }
+}
+
 export function deriveAccountAt(
   mnemonic: string,
   index: number,

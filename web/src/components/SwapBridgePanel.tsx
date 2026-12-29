@@ -530,7 +530,7 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
             ) : (
               <div className="hp-row">
                 <span>Price Impact</span>
-                <span className="hp-mono" style={{ color: "#f59e0b", fontWeight: 700 }}>
+                <span className="hp-mono" style={{ color: "var(--honey-bright)", fontWeight: 700 }}>
                   Unavailable
                 </span>
               </div>

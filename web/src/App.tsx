@@ -119,6 +119,9 @@ import { DappPlayground } from "./components/DappPlayground";
 import { IosSwitch } from "./components/IosSwitch";
 import { Onboarding, type UnlockedSession } from "./components/Onboarding";
 import { OracleBridgePanel } from "./components/OracleBridgePanel";
+import { DeployIntentPanel } from "./components/DeployIntentPanel";
+import { ActionIntentPanel } from "./components/ActionIntentPanel";
+import { McpAuthorizePanel, buildPublicMcpProfile } from "./components/McpAuthorizePanel";
 import { ReceiveModal } from "./components/ReceiveModal";
 import { SeedVaultModal } from "./components/SeedVaultModal";
 import { SendModal } from "./components/SendModal";
@@ -191,6 +194,8 @@ export const App: React.FC = () => {
 
   const [mainTab, setMainTab] = useState<MainTab>("tokens");
   const [balances, setBalances] = useState<Record<string, bigint>>({});
+  const [balancesScope, setBalancesScope] = useState<string>("");
+  const balanceFetchSeqRef = useRef(0);
   const [prices, setPrices] = useState<Record<string, number>>({});
   const [loadingBal, setLoadingBal] = useState(false);
   const [copiedAddr, setCopiedAddr] = useState(false);
@@ -618,7 +623,9 @@ export const App: React.FC = () => {
 
   const activeNetwork = useMemo(() => {
     const key = session?.payload.activeChainKey ?? "eth-mainnet";
-    return findNetwork(key, allNetworks) ?? DEFAULT_NETWORKS[0];
+    const found = findNetwork(key, allNetworks);
+    if (found && !found.isComingSoon) return found;
+    return allNetworks.find((n) => !n.isComingSoon) ?? DEFAULT_NETWORKS[1] ?? DEFAULT_NETWORKS[0];
   }, [session, allNetworks]);
 
   const activeTokens = useMemo(
@@ -703,10 +710,26 @@ export const App: React.FC = () => {
     [establishBrowserSession, flash]
   );
 
+  const currentBalanceScope = activeAccount ? `${activeAccount.id}:${activeNetwork.key}` : "";
+  const isInitialScopeLoading =
+    Boolean(activeAccount) && (balancesScope !== currentBalanceScope || loadingBal && Object.keys(balances).length === 0);
+
+  // Immediately clear stale balances when switching accounts or networks so the previous account's
+  // balances are never shown during the fetch delay.
+  useEffect(() => {
+    if (!currentBalanceScope) return;
+    if (balancesScope !== currentBalanceScope) {
+      setBalances({});
+      setLoadingBal(true);
+    }
+  }, [currentBalanceScope, balancesScope]);
+
   // Fetch balances + USD prices when account or network changes (`[C2]` preserves last-known
-  // balance and notifies user on transient RPC 503 instead of silently overwriting with 0!)
+  // balance for the SAME account/network on transient RPC 503 instead of silently overwriting with 0!)
   const refreshBalances = useCallback(async () => {
     if (!activeAccount) return;
+    const scope = `${activeAccount.id}:${activeNetwork.key}`;
+    const seq = ++balanceFetchSeqRef.current;
     setLoadingBal(true);
     try {
       const [balRes, priceMap] = await Promise.all([
@@ -718,10 +741,13 @@ export const App: React.FC = () => {
         ),
         fetchSpotUsdPrices(activeTokens.map((t) => t.llamaPriceKey ?? "")),
       ]);
+      // Ignore stale responses if the user switched accounts or networks mid-flight
+      if (seq !== balanceFetchSeqRef.current) return;
       setBalances((prev) => {
+        const sameScope = balancesScope === scope;
         const next: Record<string, bigint> = {};
         for (const tok of activeTokens) {
-          if (balRes.errors[tok.address] && tok.address in prev) {
+          if (sameScope && balRes.errors[tok.address] && tok.address in prev) {
             next[tok.address] = prev[tok.address];
           } else {
             next[tok.address] = balRes.balances[tok.address] ?? 0n;
@@ -729,19 +755,55 @@ export const App: React.FC = () => {
         }
         return next;
       });
+      setBalancesScope(scope);
       const firstErr = Object.values(balRes.errors)[0];
       if (firstErr) {
         flash(`RPC temporarily unavailable (${firstErr}), showing last-known balance`);
       }
       setPrices((prev) => ({ ...prev, ...priceMap }));
     } finally {
-      setLoadingBal(false);
+      if (seq === balanceFetchSeqRef.current) {
+        setLoadingBal(false);
+      }
     }
-  }, [activeAccount, activeNetwork, activeTokens, flash]);
+  }, [activeAccount, activeNetwork, activeTokens, balancesScope, flash]);
 
   useEffect(() => {
     void refreshBalances();
   }, [refreshBalances]);
+
+  // Keep read-only public MCP account directory synced whenever accounts/network change (only if MCP was authorized).
+  useEffect(() => {
+    if (!session || !activeAccount) return;
+    let linked = false;
+    try {
+      linked = localStorage.getItem("honeypot:mcp_linked") === "1";
+    } catch {}
+    if (!linked) return;
+    let cancelled = false;
+    void buildPublicMcpProfile({
+      payload: session.payload,
+      activeAccount,
+      derivedAccounts,
+      activeNetwork,
+    })
+      .then((publicProfile) => {
+        if (cancelled) return;
+        return fetch("/api/mcp/profile", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            vaultId: session.vaultId,
+            authToken: session.authToken,
+            publicProfile,
+          }),
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [session, activeAccount, derivedAccounts, activeNetwork]);
 
   // Start E2E WalletConnect Engine once unlocked
   useEffect(() => {
@@ -1187,8 +1249,107 @@ export const App: React.FC = () => {
     flash(`Confirmed ${req.method} for ${req.peer.name}`);
   };
 
-  const isOracleBridge =
-    typeof window !== "undefined" && window.location.pathname.startsWith("/oracle-bridge");
+  const pathname = typeof window !== "undefined" ? window.location.pathname : "/";
+  const isOracleBridge = pathname.startsWith("/oracle-bridge");
+  const isDeployRoute = pathname === "/deploy" || pathname.startsWith("/deploy/");
+  const isActionRoute = pathname === "/action" || pathname.startsWith("/action/");
+  const isOAuthAuthorizeRoute = pathname === "/oauth/authorize";
+
+  if (isDeployRoute) {
+    return (
+      <DeployIntentPanel
+        unlocked={Boolean(session && activeAccount)}
+        activeAccount={activeAccount}
+        derivedAccounts={derivedAccounts}
+        allNetworks={allNetworks}
+        onSelectAccount={(accountId) => {
+          void persistPayload((prev) => ({ ...prev, activeAccountId: accountId }));
+        }}
+        onAuthorizeAction={authorizeDestructiveAction}
+        onLock={() => lockWallet("Honeypot locked.")}
+        onRecordActivity={(entry) => {
+          void persistPayload((prev) => ({
+            ...prev,
+            activity: [
+              {
+                id: `deploy_${Date.now()}`,
+                ts: Date.now(),
+                chainKey: entry.chainKey,
+                chainName: entry.chainName,
+                type: "send" as const,
+                summary: entry.summary,
+                amount: entry.amount,
+                symbol: entry.symbol,
+                from: entry.from,
+                txHash: entry.txHash,
+                status: "confirmed" as const,
+              },
+              ...prev.activity,
+            ].slice(0, 60),
+          }));
+        }}
+      >
+        <Onboarding onUnlocked={handleSessionUnlocked} pendingWcUri={pendingWcUri} />
+      </DeployIntentPanel>
+    );
+  }
+
+  if (isActionRoute) {
+    return (
+      <ActionIntentPanel
+        unlocked={Boolean(session && activeAccount)}
+        activeAccount={activeAccount}
+        derivedAccounts={derivedAccounts}
+        allNetworks={allNetworks}
+        onSelectAccount={(accountId) => {
+          void persistPayload((prev) => ({ ...prev, activeAccountId: accountId }));
+        }}
+        onAuthorizeAction={authorizeDestructiveAction}
+        onLock={() => lockWallet("Honeypot locked.")}
+        onRecordActivity={(entry) => {
+          void persistPayload((prev) => ({
+            ...prev,
+            activity: [
+              {
+                id: `act_${Date.now()}`,
+                ts: Date.now(),
+                chainKey: entry.chainKey,
+                chainName: entry.chainName,
+                type: "send" as const,
+                summary: entry.summary,
+                amount: entry.amount,
+                symbol: entry.symbol,
+                from: entry.from,
+                txHash: entry.txHash,
+                status: "confirmed" as const,
+              },
+              ...prev.activity,
+            ].slice(0, 60),
+          }));
+        }}
+      >
+        <Onboarding onUnlocked={handleSessionUnlocked} pendingWcUri={pendingWcUri} />
+      </ActionIntentPanel>
+    );
+  }
+
+  if (isOAuthAuthorizeRoute) {
+    return (
+      <McpAuthorizePanel
+        unlocked={Boolean(session && activeAccount)}
+        vaultId={session?.vaultId ?? ""}
+        authToken={session?.authToken ?? ""}
+        payload={session?.payload ?? null}
+        activeAccount={activeAccount}
+        derivedAccounts={derivedAccounts}
+        activeNetwork={activeNetwork}
+        onAuthorizeAction={authorizeDestructiveAction}
+        onLock={() => lockWallet("Honeypot locked.")}
+      >
+        <Onboarding onUnlocked={handleSessionUnlocked} pendingWcUri={pendingWcUri} />
+      </McpAuthorizePanel>
+    );
+  }
 
   if (isOracleBridge) {
     return (
@@ -1470,44 +1631,62 @@ export const App: React.FC = () => {
 
       {/* Main Wallet Card */}
       <div className="hp-wallet-card">
-        {/* Wallet Header: Network Selector + Account Picker */}
+        {/* Wallet Header: Network Selector (left) + Account Picker & Seed Key (right-aligned) */}
         <div className="hp-wallet-header">
           <button className="hp-pill-btn" onClick={() => setShowNetworks(true)}>
             <span className="hp-dot" style={{ background: activeNetwork.color }} />
             <span>{activeNetwork.shortName}</span>
+            {activeNetwork.isTestnet && <span className="hp-pill-testnet">Testnet</span>}
             <ChevronDown size={14} />
           </button>
 
-          <button className="hp-pill-btn" onClick={() => setShowAccounts(true)}>
-            <Users size={14} />
-            <span>{activeAccount.label}</span>
-            <ChevronDown size={14} />
-          </button>
+          <div className="hp-wallet-header-right">
+            <button className="hp-pill-btn" onClick={() => setShowAccounts(true)}>
+              <Users size={14} />
+              <span>{activeAccount.label}</span>
+              <ChevronDown size={14} />
+            </button>
 
-          <button
-            className="hp-icon-btn"
-            title="24-Word Seed and Cloud Vault"
-            onClick={() => setShowSeedVault(true)}
-          >
-            <KeyRound size={15} />
-          </button>
+            <button
+              className="hp-icon-btn"
+              title="24-Word Seed, Export Key and Cloud Vault"
+              onClick={() => setShowSeedVault(true)}
+            >
+              <KeyRound size={15} />
+            </button>
+          </div>
         </div>
 
         {/* Hero Balance Area */}
         <div className="hp-hero">
           <div className="hp-balance-usd">
-            {activeNetwork.isTestnet
-              ? `${formatTokenBalance(nativeBal, nativeToken.decimals, 4)} ${nativeToken.symbol}`
-              : `$${totalUsd.toLocaleString(undefined, {
-                  minimumFractionDigits: 2,
-                  maximumFractionDigits: 2,
-                })}`}
+            {isInitialScopeLoading ? (
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 10,
+                }}
+              >
+                <span className="hp-skeleton" style={{ width: 190, height: 34 }} />
+                <RefreshCw size={18} className="spin" style={{ color: "var(--text-muted)" }} />
+              </span>
+            ) : activeNetwork.isTestnet ? (
+              `${formatTokenBalance(nativeBal, nativeToken.decimals, 4)} ${nativeToken.symbol}`
+            ) : (
+              `$${totalUsd.toLocaleString(undefined, {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+              })}`
+            )}
           </div>
 
           <div className="hp-balance-native">
-            {activeNetwork.isTestnet
-              ? `${activeNetwork.name}, Chain ID ${activeNetwork.chainId}`
-              : `${formatTokenBalance(nativeBal, nativeToken.decimals, 5)} ${nativeToken.symbol} on ${activeNetwork.shortName}`}
+            {isInitialScopeLoading
+              ? `Loading ${activeAccount.label} balances on ${activeNetwork.name}…`
+              : activeNetwork.isTestnet
+                ? `${activeNetwork.name}, Chain ID ${activeNetwork.chainId}`
+                : `${formatTokenBalance(nativeBal, nativeToken.decimals, 5)} ${nativeToken.symbol} on ${activeNetwork.shortName}`}
           </div>
 
           <div>
@@ -1807,19 +1986,28 @@ export const App: React.FC = () => {
                       </div>
 
                       <div style={{ textAlign: "right" }}>
-                        <div className="hp-mono" style={{ fontWeight: 650, fontSize: "0.92rem" }}>
-                          {formatted} {tok.symbol}
-                        </div>
-                        {isReputation ? (
-                          <div className="hp-muted" style={{ fontSize: "0.75rem" }}>
-                            Voting Power
+                        {isInitialScopeLoading ? (
+                          <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
+                            <span className="hp-skeleton" style={{ width: 92, height: 15 }} />
+                            <span className="hp-skeleton" style={{ width: 56, height: 11 }} />
                           </div>
                         ) : (
-                          spot > 0 && (
-                            <div className="hp-muted" style={{ fontSize: "0.75rem" }}>
-                              ${usdVal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          <>
+                            <div className="hp-mono" style={{ fontWeight: 650, fontSize: "0.92rem" }}>
+                              {formatted} {tok.symbol}
                             </div>
-                          )
+                            {isReputation ? (
+                              <div className="hp-muted" style={{ fontSize: "0.75rem" }}>
+                                Voting Power
+                              </div>
+                            ) : (
+                              spot > 0 && (
+                                <div className="hp-muted" style={{ fontSize: "0.75rem" }}>
+                                  ${usdVal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                </div>
+                              )
+                            )}
+                          </>
                         )}
                       </div>
                     </div>
@@ -2034,18 +2222,22 @@ export const App: React.FC = () => {
               <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
                 {visibleNetworks.map((net) => {
                   const selected = net.key === activeNetwork.key;
+                  const comingSoon = Boolean(net.isComingSoon);
                   return (
                     <button
                       key={net.key}
+                      disabled={comingSoon}
                       className="hp-card-box hp-row"
                       style={{
                         marginBottom: 0,
-                        cursor: "pointer",
+                        cursor: comingSoon ? "not-allowed" : "pointer",
+                        opacity: comingSoon ? 0.65 : 1,
                         width: "100%",
                         borderColor: selected ? "var(--honey)" : "var(--border)",
                         background: selected ? "rgba(245,166,35,0.1)" : "rgba(255,255,255,0.025)",
                       }}
                       onClick={async () => {
+                        if (comingSoon) return;
                         await persistPayload((prev) => ({ ...prev, activeChainKey: net.key }));
                         setShowNetworks(false);
                       }}
@@ -2061,6 +2253,7 @@ export const App: React.FC = () => {
                         </div>
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        {comingSoon && <span className="hp-badge muted">Coming Soon</span>}
                         {net.isTestnet && <span className="hp-badge purple">Testnet</span>}
                         {selected && <Check size={16} color="#f5a623" />}
                       </div>
@@ -2288,12 +2481,13 @@ export const App: React.FC = () => {
         />
       )}
 
-      {/* Seed Vault & 12w -> 24w Upgrade Modal */}
+      {/* Seed Vault, Private Key Export & 12w -> 24w Upgrade Modal */}
       {showSeedVault && (
         <SeedVaultModal
           payload={session.payload}
           cloudSynced={session.cloudSynced}
           activeNetwork={activeNetwork}
+          activeAccount={activeAccount}
           primaryAccount={derivedAccounts[0]}
           sessionPassphrase={session.passphrase}
           credentialId={session.credentialId}

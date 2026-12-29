@@ -12,6 +12,7 @@ export interface NetworkConfig {
   decimals: number;
   kind: "evm" | "fortitude";
   isTestnet: boolean;
+  isComingSoon?: boolean;
   rpcUrl: string;
   explorerUrl: string;
   genesisHash?: string;
@@ -23,6 +24,23 @@ export interface NetworkConfig {
 
 export const DEFAULT_NETWORKS: NetworkConfig[] = [
   // --- Mainnets ---
+  {
+    key: "fortitude-mainnet",
+    name: "Fortitude",
+    shortName: "Fortitude",
+    chainId: 4134,
+    caip2: "fortitude:4134",
+    symbol: "FORT",
+    decimals: 18,
+    kind: "fortitude",
+    isTestnet: false,
+    isComingSoon: true,
+    rpcUrl: "https://rpc.mainnet.fortitude.grexie.com",
+    explorerUrl: "https://fortscan.grexie.com",
+    color: "#9340ff",
+    supportsSwap: false,
+    supportsBridge: false,
+  },
   {
     key: "eth-mainnet",
     name: "Ethereum Mainnet",
@@ -145,7 +163,7 @@ export const DEFAULT_NETWORKS: NetworkConfig[] = [
   // --- Testnets ---
   {
     key: "fortitude-testnet",
-    name: "Fortitude Maranaia Testnet (v0.8.3 BFT)",
+    name: "Fortitude Maranaia",
     shortName: "Fortitude",
     chainId: 4314,
     caip2: "fortitude:4314",
@@ -154,7 +172,7 @@ export const DEFAULT_NETWORKS: NetworkConfig[] = [
     kind: "fortitude",
     isTestnet: true,
     rpcUrl: "https://rpc.testnet-maranaia.fortitude.grexie.com",
-    explorerUrl: "https://fortitude.grexie.com",
+    explorerUrl: "https://fortscan.grexie.com",
     genesisHash: "79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd",
     color: "#9340ff",
     supportsSwap: false,

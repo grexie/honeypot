@@ -4,10 +4,12 @@ import {
   Check,
   Cloud,
   Copy,
+  Download,
   Eye,
   EyeOff,
   Fingerprint,
   KeyRound,
+  Lock,
   RefreshCw,
   ShieldCheck,
   Sparkles,
@@ -15,6 +17,7 @@ import {
 } from "lucide-react";
 import {
   deriveAccountAt,
+  exportFortitudeKeyTokenFromMnemonic,
   isValidMnemonic,
   normalizeMnemonic,
   upgrade12WordTo24Word,
@@ -49,6 +52,7 @@ interface SeedVaultModalProps {
   payload: VaultPayload;
   cloudSynced: boolean;
   activeNetwork: NetworkConfig;
+  activeAccount: DerivedWalletAccount;
   primaryAccount: DerivedWalletAccount;
   sessionPassphrase?: string;
   credentialId?: string;
@@ -56,6 +60,53 @@ interface SeedVaultModalProps {
   onUpdatePayload: (next: VaultPayload | ((prev: VaultPayload) => VaultPayload)) => Promise<void>;
   onRebindPasskey: (passkeyName?: string) => Promise<void>;
   onClose: () => void;
+}
+
+async function encryptExportBundleWithPassword(
+  bundleObj: Record<string, unknown>,
+  password: string
+): Promise<string> {
+  const te = new TextEncoder();
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const baseKey = await crypto.subtle.importKey(
+    "raw",
+    te.encode(password),
+    "PBKDF2",
+    false,
+    ["deriveKey"]
+  );
+  const aesKey = await crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt, iterations: 210_000, hash: "SHA-256" },
+    baseKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt"]
+  );
+  const plaintext = te.encode(JSON.stringify(bundleObj));
+  const ct = new Uint8Array(
+    await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, plaintext)
+  );
+  plaintext.fill(0);
+  const toB64 = (b: Uint8Array) => {
+    let s = "";
+    for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+    return btoa(s);
+  };
+  return JSON.stringify(
+    {
+      format: "honeypot-encrypted-private-key-v1",
+      kdf: "PBKDF2-SHA256",
+      iterations: 210_000,
+      cipher: "AES-256-GCM",
+      salt: toB64(salt),
+      iv: toB64(iv),
+      ciphertext: toB64(ct),
+      createdAt: new Date().toISOString(),
+    },
+    null,
+    2
+  );
 }
 
 function constantTimeStringEqual(a: string, b: string): boolean {
@@ -72,6 +123,7 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
   payload,
   cloudSynced,
   activeNetwork,
+  activeAccount,
   primaryAccount,
   sessionPassphrase,
   credentialId,
@@ -80,13 +132,25 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
   onRebindPasskey,
   onClose,
 }) => {
-  const [tab, setTab] = useState<"seed" | "upgrade12" | "cloud">("seed");
+  const [tab, setTab] = useState<"seed" | "export" | "upgrade12" | "cloud">("seed");
   const [revealed, setRevealed] = useState(false);
   const [copied, setCopied] = useState(false);
   const [passPrompt, setPassPrompt] = useState<"reveal" | "copy" | null>(null);
   const [passInput, setPassInput] = useState("");
   const [passConfirm, setPassConfirm] = useState("");
   const [passBusy, setPassBusy] = useState(false);
+
+  // Password-protected private key export state
+  const [exportAuthPass, setExportAuthPass] = useState("");
+  const [exportAuthConfirm, setExportAuthConfirm] = useState("");
+  const [exportUnlocked, setExportUnlocked] = useState<{
+    fortk1?: string;
+    evmPrivateKey?: string;
+  } | null>(null);
+  const [exportEncryptPass, setExportEncryptPass] = useState("");
+  const [exportEncryptConfirm, setExportEncryptConfirm] = useState("");
+  const [encryptedExportJson, setEncryptedExportJson] = useState<string | null>(null);
+  const [exportCopiedKind, setExportCopiedKind] = useState<string | null>(null);
 
   // 12-word import / convert / upgrade state (never pre-populate plaintext mnemonic before passphrase verification)
   const [import12, setImport12] = useState("");
@@ -136,16 +200,161 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
 
   const handleClose = () => {
     setRevealed(false);
+    setExportUnlocked(null);
+    setEncryptedExportJson(null);
+    setExportAuthPass("");
+    setExportAuthConfirm("");
+    setExportEncryptPass("");
+    setExportEncryptConfirm("");
     clearPassPrompt();
     onClose();
   };
 
-  const handleSwitchTab = (next: "seed" | "upgrade12" | "cloud") => {
+  const handleSwitchTab = (next: "seed" | "export" | "upgrade12" | "cloud") => {
     setTab(next);
+    setError(null);
+    setMessage(null);
     if (next !== "seed") {
       setRevealed(false);
       clearPassPrompt();
     }
+    if (next !== "export") {
+      setExportUnlocked(null);
+      setEncryptedExportJson(null);
+    }
+  };
+
+  const resolveActiveAccountSecrets = (): { fortk1?: string; evmPrivateKey?: string } => {
+    const out: { fortk1?: string; evmPrivateKey?: string } = {};
+    if (activeAccount.evmPrivateKeyHex) {
+      out.evmPrivateKey = activeAccount.evmPrivateKeyHex;
+    }
+    if (activeAccount.source === "imported-fort" && activeAccount.walletId) {
+      const imp = (payload.importedKeys ?? []).find((k) => k.id === activeAccount.walletId);
+      if (imp?.privateKeyHex) out.fortk1 = imp.privateKeyHex;
+    } else if (activeAccount.source === "primary24") {
+      out.fortk1 = exportFortitudeKeyTokenFromMnemonic(payload.mnemonic, activeAccount.index);
+    } else if (activeAccount.source === "legacy12") {
+      const leg = activeAccount.walletId
+        ? payload.legacyMnemonics.find((l) => l.id === activeAccount.walletId)
+        : null;
+      const mn = leg?.mnemonic ?? payload.mnemonic;
+      out.fortk1 = exportFortitudeKeyTokenFromMnemonic(mn, activeAccount.index);
+    } else if (activeAccount.source === "imported-seed" && activeAccount.walletId) {
+      const impW = (payload.importedWallets ?? []).find((w) => w.id === activeAccount.walletId);
+      if (impW?.mnemonic) {
+        out.fortk1 = exportFortitudeKeyTokenFromMnemonic(impW.mnemonic, activeAccount.index);
+      }
+    }
+    return out;
+  };
+
+  const handleUnlockPrivateKeyExport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setMessage(null);
+    setPassBusy(true);
+    try {
+      if (hasExistingPassphrase) {
+        const ok = payload.revealPassphrase
+          ? await verifyRevealPassphrase(exportAuthPass, payload.revealPassphrase)
+          : sessionPassphrase
+            ? constantTimeStringEqual(exportAuthPass, sessionPassphrase)
+            : false;
+        if (!ok) {
+          setError("Incorrect vault password.");
+          return;
+        }
+        if (credentialId) {
+          await onAuthorizeAction(`Export private key for "${activeAccount.label}"`);
+        }
+      } else {
+        if (exportAuthPass.length < 8) {
+          setError("Password must be at least 8 characters long.");
+          return;
+        }
+        if (exportAuthPass !== exportAuthConfirm) {
+          setError("Passwords do not match.");
+          return;
+        }
+        if (credentialId) {
+          await onAuthorizeAction(`Set vault password & export "${activeAccount.label}"`);
+        }
+        const verifier = await createRevealPassphraseVerifier(exportAuthPass);
+        await onUpdatePayload({ ...payload, revealPassphrase: verifier });
+      }
+      const secrets = resolveActiveAccountSecrets();
+      setExportUnlocked(secrets);
+      setExportAuthPass("");
+      setExportAuthConfirm("");
+      setMessage(`Private key unlocked for "${activeAccount.label}".`);
+    } catch (err: any) {
+      setError(err?.message || "Private key export verification failed.");
+    } finally {
+      setPassBusy(false);
+    }
+  };
+
+  const handleBuildEncryptedExport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!exportUnlocked) return;
+    setError(null);
+    if (exportEncryptPass.length < 8) {
+      setError("Encryption password must be at least 8 characters long.");
+      return;
+    }
+    if (exportEncryptPass !== exportEncryptConfirm) {
+      setError("Encryption passwords do not match.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const jsonStr = await encryptExportBundleWithPassword(
+        {
+          label: activeAccount.label,
+          source: activeAccount.source,
+          fortitudeAddress: activeAccount.fortitude?.address,
+          evmAddress: activeAccount.evmAddress,
+          fortk1: exportUnlocked.fortk1,
+          evmPrivateKey: exportUnlocked.evmPrivateKey,
+        },
+        exportEncryptPass
+      );
+      setEncryptedExportJson(jsonStr);
+      setExportEncryptPass("");
+      setExportEncryptConfirm("");
+      setMessage("Created PBKDF2-SHA256 + AES-256-GCM password-encrypted keystore bundle.");
+    } catch (err: any) {
+      setError(err?.message || "Failed to encrypt key bundle.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copySecretTemporarily = async (kind: string, value: string) => {
+    await navigator.clipboard.writeText(value);
+    setExportCopiedKind(kind);
+    setTimeout(() => setExportCopiedKind(null), 2200);
+    setTimeout(() => {
+      void navigator.clipboard
+        .readText()
+        .then((cur) => {
+          if (cur === value) return navigator.clipboard.writeText("");
+        })
+        .catch(() => {});
+    }, 45_000);
+  };
+
+  const downloadEncryptedKeystore = () => {
+    if (!encryptedExportJson) return;
+    const blob = new Blob([encryptedExportJson], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const slug = activeAccount.label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "account";
+    a.href = url;
+    a.download = `honeypot-key-${slug}.encrypted.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const performCopySeed = async () => {
@@ -491,24 +700,30 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
           </button>
         </div>
 
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", borderBottom: "1px solid var(--border)" }}>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", borderBottom: "1px solid var(--border)" }}>
           <button
             className={`hp-tab ${tab === "seed" ? "active" : ""}`}
             onClick={() => handleSwitchTab("seed")}
           >
-            {payload.wordCount}-Word Seed
+            {payload.wordCount}w Seed
+          </button>
+          <button
+            className={`hp-tab ${tab === "export" ? "active" : ""}`}
+            onClick={() => handleSwitchTab("export")}
+          >
+            Export Key
           </button>
           <button
             className={`hp-tab ${tab === "upgrade12" ? "active" : ""}`}
             onClick={() => handleSwitchTab("upgrade12")}
           >
-            12w → 24w Upgrade
+            12w → 24w
           </button>
           <button
             className={`hp-tab ${tab === "cloud" ? "active" : ""}`}
             onClick={() => handleSwitchTab("cloud")}
           >
-            Passkey &amp; Cloud
+            Passkey
           </button>
         </div>
 
@@ -573,22 +788,27 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                       style={{ marginBottom: 8 }}
                     />
                   )}
-                  <div style={{ display: "flex", gap: 8 }}>
-                    <button className="hp-btn-primary" type="submit" disabled={passBusy} style={{ flex: 1, padding: "8px 12px" }}>
+                  <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                    <button
+                      className="hp-btn-primary"
+                      type="submit"
+                      disabled={passBusy}
+                      style={{ flex: "1 1 auto", width: "auto", padding: "9px 14px", whiteSpace: "nowrap" }}
+                    >
                       {passBusy
                         ? "Verifying..."
                         : hasExistingPassphrase
                           ? passPrompt === "copy"
                             ? "Verify & Copy"
                             : "Verify & Reveal"
-                          : "Save Passphrase & Reveal"}
+                          : "Save & Reveal"}
                     </button>
                     <button
                       className="hp-btn-secondary"
                       type="button"
                       disabled={passBusy}
                       onClick={clearPassPrompt}
-                      style={{ padding: "8px 12px" }}
+                      style={{ flex: "0 0 auto", width: "auto", padding: "9px 14px", whiteSpace: "nowrap" }}
                     >
                       Cancel
                     </button>
@@ -611,6 +831,197 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                   ? `Copied ${payload.wordCount}-Word Seed Phrase!`
                   : `Copy ${payload.wordCount}-Word Seed Phrase to Clipboard`}
               </button>
+            </>
+          )}
+
+          {tab === "export" && (
+            <>
+              <div className="hp-alert">
+                <strong>Export Private Key for {activeAccount.label}.</strong> Requires password
+                {credentialId ? " and Passkey" : ""} verification. Supports both Honeypot/Vault
+                <code> fortk1:</code> tokens, EVM hex keys, and password-encrypted AES-256-GCM
+                keystore backups.
+              </div>
+
+              <div className="hp-card-box" style={{ marginBottom: 10 }}>
+                <div style={{ fontWeight: 650, fontSize: "0.86rem" }}>{activeAccount.label}</div>
+                {activeAccount.fortitude && (
+                  <div className="hp-muted hp-mono" style={{ fontSize: "0.72rem", marginTop: 4, wordBreak: "break-all" }}>
+                    Fortitude: {activeAccount.fortitude.address}
+                  </div>
+                )}
+                {activeAccount.evmAddress && (
+                  <div className="hp-muted hp-mono" style={{ fontSize: "0.72rem", marginTop: 2, wordBreak: "break-all" }}>
+                    EVM: {activeAccount.evmAddress}
+                  </div>
+                )}
+              </div>
+
+              {!exportUnlocked ? (
+                <form className="hp-card-box" onSubmit={handleUnlockPrivateKeyExport}>
+                  <div style={{ fontWeight: 650, fontSize: "0.84rem", marginBottom: 6 }}>
+                    {hasExistingPassphrase
+                      ? "Enter vault password to unlock private key export"
+                      : "Set a vault password (min 8 characters) to protect key export"}
+                  </div>
+                  <input
+                    className="hp-input"
+                    type="password"
+                    placeholder={hasExistingPassphrase ? "Vault password" : "New vault password (min 8 chars)"}
+                    value={exportAuthPass}
+                    onChange={(e) => setExportAuthPass(e.target.value)}
+                    autoComplete={hasExistingPassphrase ? "current-password" : "new-password"}
+                    style={{ marginBottom: hasExistingPassphrase ? 8 : 6 }}
+                  />
+                  {!hasExistingPassphrase && (
+                    <input
+                      className="hp-input"
+                      type="password"
+                      placeholder="Confirm password"
+                      value={exportAuthConfirm}
+                      onChange={(e) => setExportAuthConfirm(e.target.value)}
+                      autoComplete="new-password"
+                      style={{ marginBottom: 8 }}
+                    />
+                  )}
+                  <button
+                    className="hp-btn-primary"
+                    type="submit"
+                    disabled={passBusy}
+                    style={{ whiteSpace: "nowrap" }}
+                  >
+                    <Lock size={15} />
+                    {passBusy ? "Verifying..." : "Verify Password & Unlock Export"}
+                  </button>
+                </form>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {/* Option 1: Password-Encrypted AES-256-GCM Keystore File */}
+                  <form className="hp-card-box" onSubmit={handleBuildEncryptedExport}>
+                    <div style={{ fontWeight: 650, fontSize: "0.84rem", marginBottom: 4 }}>
+                      1. Password-Encrypted Backup (Recommended)
+                    </div>
+                    <div className="hp-muted" style={{ fontSize: "0.74rem", marginBottom: 8 }}>
+                      Encrypts this account&apos;s private key(s) with PBKDF2-SHA256 (210k rounds) +
+                      AES-256-GCM using an export password.
+                    </div>
+                    <input
+                      className="hp-input"
+                      type="password"
+                      placeholder="Export encryption password (min 8 chars)"
+                      value={exportEncryptPass}
+                      onChange={(e) => setExportEncryptPass(e.target.value)}
+                      autoComplete="new-password"
+                      style={{ marginBottom: 6 }}
+                    />
+                    <input
+                      className="hp-input"
+                      type="password"
+                      placeholder="Confirm export password"
+                      value={exportEncryptConfirm}
+                      onChange={(e) => setExportEncryptConfirm(e.target.value)}
+                      autoComplete="new-password"
+                      style={{ marginBottom: 8 }}
+                    />
+                    <button
+                      className="hp-btn-primary"
+                      type="submit"
+                      disabled={busy}
+                      style={{ padding: "9px 14px", whiteSpace: "nowrap" }}
+                    >
+                      <Lock size={15} />
+                      {busy ? "Encrypting..." : "Encrypt Private Key with Password"}
+                    </button>
+
+                    {encryptedExportJson && (
+                      <div style={{ marginTop: 10, display: "flex", gap: 8 }}>
+                        <button
+                          type="button"
+                          className="hp-btn-primary"
+                          onClick={downloadEncryptedKeystore}
+                          style={{ flex: "1 1 auto", width: "auto", padding: "8px 12px", whiteSpace: "nowrap" }}
+                        >
+                          <Download size={14} /> Download .json
+                        </button>
+                        <button
+                          type="button"
+                          className="hp-btn-secondary"
+                          onClick={() => void copySecretTemporarily("encrypted", encryptedExportJson)}
+                          style={{ flex: "0 0 auto", width: "auto", padding: "8px 12px", whiteSpace: "nowrap" }}
+                        >
+                          {exportCopiedKind === "encrypted" ? <Check size={14} /> : <Copy size={14} />}
+                          {exportCopiedKind === "encrypted" ? "Copied" : "Copy JSON"}
+                        </button>
+                      </div>
+                    )}
+                  </form>
+
+                  {/* Option 2: Direct Honeypot / Vault Token (`fortk1:...`) & EVM Hex */}
+                  {exportUnlocked.fortk1 && (
+                    <div className="hp-card-box">
+                      <div className="hp-row" style={{ marginBottom: 6 }}>
+                        <span style={{ fontWeight: 650, fontSize: "0.83rem" }}>
+                          Fortitude Private Key Token (<code>fortk1:</code>)
+                        </span>
+                        <button
+                          type="button"
+                          className="hp-pill-btn"
+                          style={{ fontSize: "0.73rem", padding: "4px 9px" }}
+                          onClick={() => void copySecretTemporarily("fortk1", exportUnlocked.fortk1!)}
+                        >
+                          {exportCopiedKind === "fortk1" ? <Check size={13} /> : <Copy size={13} />}
+                          {exportCopiedKind === "fortk1" ? "Copied" : "Copy"}
+                        </button>
+                      </div>
+                      <div
+                        className="hp-mono"
+                        style={{
+                          fontSize: "0.71rem",
+                          wordBreak: "break-all",
+                          padding: 8,
+                          borderRadius: 8,
+                          background: "var(--bg-surface-soft)",
+                          border: "1px solid var(--border)",
+                        }}
+                      >
+                        {exportUnlocked.fortk1}
+                      </div>
+                    </div>
+                  )}
+
+                  {exportUnlocked.evmPrivateKey && (
+                    <div className="hp-card-box">
+                      <div className="hp-row" style={{ marginBottom: 6 }}>
+                        <span style={{ fontWeight: 650, fontSize: "0.83rem" }}>
+                          EVM Private Key (Hex)
+                        </span>
+                        <button
+                          type="button"
+                          className="hp-pill-btn"
+                          style={{ fontSize: "0.73rem", padding: "4px 9px" }}
+                          onClick={() => void copySecretTemporarily("evm", exportUnlocked.evmPrivateKey!)}
+                        >
+                          {exportCopiedKind === "evm" ? <Check size={13} /> : <Copy size={13} />}
+                          {exportCopiedKind === "evm" ? "Copied" : "Copy"}
+                        </button>
+                      </div>
+                      <div
+                        className="hp-mono"
+                        style={{
+                          fontSize: "0.71rem",
+                          wordBreak: "break-all",
+                          padding: 8,
+                          borderRadius: 8,
+                          background: "var(--bg-surface-soft)",
+                          border: "1px solid var(--border)",
+                        }}
+                      >
+                        {exportUnlocked.evmPrivateKey}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </>
           )}
 

@@ -886,3 +886,59 @@ a:hover {
     grid-template-columns: repeat(2, 1fr);
   }
 }
+
+/* Compact Testnet emblem inside top network selector pill */
+.hp-pill-testnet {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  background: rgba(147, 64, 255, 0.12);
+  color: #6d28d9;
+  border: 1px solid rgba(147, 64, 255, 0.25);
+  line-height: 1.4;
+}
+
+.dark .hp-pill-testnet,
+[data-theme="dark"] .hp-pill-testnet {
+  background: rgba(196, 181, 253, 0.14);
+  color: #c4b5fd;
+  border-color: rgba(196, 181, 253, 0.28);
+}
+
+.hp-wallet-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.hp-badge.muted {
+  background: var(--bg-surface-soft);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+
+/* Smooth balance loading skeleton shimmer */
+@keyframes hp-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.hp-skeleton {
+  display: inline-block;
+  border-radius: 6px;
+  background: linear-gradient(
+    90deg,
+    var(--bg-surface-soft) 25%,
+    var(--border) 50%,
+    var(--bg-surface-soft) 75%
+  );
+  background-size: 200% 100%;
+  animation: hp-shimmer 1.35s ease-in-out infinite;
+  vertical-align: middle;
+}

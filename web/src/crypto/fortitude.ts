@@ -16,10 +16,13 @@ import { getMessage } from "@noble/post-quantum/utils";
 import { bech32m } from "@scure/base";
 import {
   buildShieldedContractCallTx,
+  buildShieldedDeployTx,
   buildShieldedTransferTx,
   buildZeroNoteSponsoredContractCallTx,
   decodeFortAddress as libDecodeFortAddress,
   decodeShieldedAddress,
+  deriveContractAddress,
+  encodeFortDeployEnvelope,
   encodeFrc20Transfer,
   encodeShieldedAddressV2,
   fixedResourceBaseFee,
@@ -55,6 +58,94 @@ export const FORT_FRC34_CALL_FEE = fixedResourceBaseFee({
 
 export function fortShieldedCallFee(gasLimit: number = FORT_FRC20_GAS_LIMIT): bigint {
   return fixedResourceBaseFee({ kind: "call", fuelLimit: BigInt(gasLimit) });
+}
+
+export function fortShieldedDeployFee(codeBytes: number): bigint {
+  return fixedResourceBaseFee({ kind: "deploy", codeBytes: BigInt(codeBytes) });
+}
+
+export function buildFortShieldedDeploy(args: {
+  account: FortitudeAccount;
+  spends: Array<{ note: OwnedShieldedNote; merklePath: NoteMerklePath }>;
+  bytecode: Uint8Array;
+  deploySalt?: Uint8Array | string;
+  creatorOnlyInit?: boolean;
+  fee?: bigint;
+  gasLimit?: number;
+  anchorRoot: Uint8Array;
+  chainId: number;
+  genesisHash?: Uint8Array | string;
+}): { tx: ShieldedTxEnvelope; fee: bigint; codeHashHex: string; contractAddress: string } {
+  const chainId = requireExplicitFortChainId(args.chainId);
+  const gasLimit = args.gasLimit ?? 5_000_000;
+  const codeHash = sha3_256(args.bytecode);
+  const codeHashHex = Array.from(codeHash)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+
+  let deploySalt: Uint8Array;
+  if (args.deploySalt === undefined) {
+    deploySalt = new Uint8Array(32);
+    crypto.getRandomValues(deploySalt);
+  } else if (typeof args.deploySalt === "string") {
+    deploySalt = libHexToBytes(args.deploySalt.trim());
+  } else {
+    deploySalt = args.deploySalt.slice();
+  }
+
+  let payload = args.bytecode;
+  if (args.creatorOnlyInit) {
+    // Wrap bytecode with FORTDEP1 creator-locked init envelope once contract address is derived
+    const wallet = toLibFortitudeWallet(args.account);
+    const tagSalt = new Uint8Array(32);
+    crypto.getRandomValues(tagSalt);
+    const fee = args.fee ?? fortShieldedDeployFee(args.bytecode.length);
+    const prelimTx = buildShieldedDeployTx({
+      wallet,
+      spends: args.spends,
+      bytecode: args.bytecode,
+      deploySalt,
+      callerTagSalt: tagSalt,
+      fee,
+      gasLimit,
+      anchorRoot: args.anchorRoot,
+      chainId,
+      genesisHash: toOptionalGenesisBytes(args.genesisHash),
+    });
+    const callerTag = Uint8Array.from((prelimTx.body.kind as any).Shielded.caller_tag);
+    const predictedAddr = deriveContractAddress(callerTag, deploySalt, codeHash);
+    const creatorTag = getWalletShieldedContractTag(wallet, predictedAddr);
+    payload = encodeFortDeployEnvelope(creatorTag, args.bytecode);
+    const tx = buildShieldedDeployTx({
+      wallet,
+      spends: args.spends,
+      bytecode: payload,
+      deploySalt,
+      callerTagSalt: tagSalt,
+      fee,
+      gasLimit,
+      anchorRoot: args.anchorRoot,
+      chainId,
+      genesisHash: toOptionalGenesisBytes(args.genesisHash),
+    });
+    return { tx, fee, codeHashHex, contractAddress: predictedAddr };
+  }
+
+  const fee = args.fee ?? fortShieldedDeployFee(payload.length);
+  const tx = buildShieldedDeployTx({
+    wallet: toLibFortitudeWallet(args.account),
+    spends: args.spends,
+    bytecode: payload,
+    deploySalt,
+    fee,
+    gasLimit,
+    anchorRoot: args.anchorRoot,
+    chainId,
+    genesisHash: toOptionalGenesisBytes(args.genesisHash),
+  });
+  const callerTag = Uint8Array.from((tx.body.kind as any).Shielded.caller_tag);
+  const contractAddress = deriveContractAddress(callerTag, deploySalt, codeHash);
+  return { tx, fee, codeHashHex, contractAddress };
 }
 
 export type { NoteMerklePath, OwnedShieldedNote, ShieldedNoteRecord, ShieldedTxEnvelope };
@@ -513,6 +604,40 @@ export function deriveFortitudeFromMaster32(
     spendInput.fill(0);
     if (idSeed) idSeed.fill(0);
     if (viewSeed) viewSeed.fill(0);
+  }
+}
+
+/**
+ * Exports a canonical checksummed `fortk1:...` private key token from a BIP-44 32-byte
+ * Fortitude master secret and account index so it imports back into Honeypot or Vault
+ * with the exact same `fort1...` and `forts2:...` addresses.
+ */
+export function exportFortitudeKeyTokenFromMaster32(
+  masterSecret32: Uint8Array,
+  accountIndex = 0
+): string {
+  const idx = u32le(accountIndex);
+  const idInput = concatBytes(DERIV_IDENTITY_DOMAIN, masterSecret32, idx);
+  const viewInput = concatBytes(DERIV_VIEWING_DOMAIN, masterSecret32, idx);
+  const spendInput = concatBytes(DERIV_SPEND_DOMAIN, masterSecret32, idx);
+  let idSeed: Uint8Array | null = null;
+  let viewSeed: Uint8Array | null = null;
+  let spendKey: Uint8Array | null = null;
+  let payload: Uint8Array | null = null;
+  try {
+    idSeed = shake256(idInput, { dkLen: 32 });
+    viewSeed = shake256(viewInput, { dkLen: 64 });
+    spendKey = shake256(spendInput, { dkLen: 32 });
+    payload = concatBytes(new Uint8Array([FORTK1_KIND_SHIELDED_V2]), spendKey, viewSeed, idSeed);
+    return encodeFortitudeKeyToken(payload);
+  } finally {
+    idInput.fill(0);
+    viewInput.fill(0);
+    spendInput.fill(0);
+    if (idSeed) idSeed.fill(0);
+    if (viewSeed) viewSeed.fill(0);
+    if (spendKey) spendKey.fill(0);
+    if (payload) payload.fill(0);
   }
 }
 

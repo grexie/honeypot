@@ -20,6 +20,8 @@ use wasi::http::types::{
 use wasi::io::streams::StreamError;
 use wasi::random::random as wasi_random;
 
+mod mcp;
+
 wit_bindgen::generate!({
     path: "wit/db.wit",
     world: "db-host",
@@ -142,6 +144,11 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
 
         if path.starts_with("/_solid/ws/") {
             handle_ws(path, &request, response_out);
+            return;
+        }
+
+        if mcp::is_mcp_route(path) {
+            mcp::handle(&method, path, &raw_path, &request, response_out);
             return;
         }
 
@@ -2487,7 +2494,7 @@ fn send_raw_with_headers(
     if !headers.has(&"content-security-policy".to_string()) {
         let _ = headers.set(
             &"content-security-policy".to_string(),
-            &[b"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss://honeypot.grexie.com https://grants.fortitude.grexie.com https://*.fortitude.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".to_vec()],
+            &[b"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss://honeypot.grexie.com https://fortscan.grexie.com https://fortscan.grexie.dev https://grants.fortitude.grexie.com https://*.fortitude.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".to_vec()],
         );
     }
     if !headers.has(&"x-frame-options".to_string()) {

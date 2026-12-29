@@ -1,0 +1,221 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { CheckCircle2, Fingerprint, Lock, ShieldCheck } from "lucide-react";
+import type { DerivedWalletAccount } from "../crypto/bip";
+import { getFortShieldedAddressString } from "../crypto/fortitude";
+import type { VaultPayload } from "../crypto/passkey";
+import type { NetworkConfig } from "../services/networks";
+
+export interface McpAuthorizePanelProps {
+  unlocked: boolean;
+  vaultId: string;
+  authToken: string;
+  payload: VaultPayload | null;
+  activeAccount: DerivedWalletAccount | null;
+  derivedAccounts: DerivedWalletAccount[];
+  activeNetwork: NetworkConfig;
+  onAuthorizeAction: (actionLabel: string) => Promise<void>;
+  onLock: () => void;
+  children?: React.ReactNode;
+}
+
+export async function buildPublicMcpProfile(params: {
+  payload: VaultPayload;
+  activeAccount: DerivedWalletAccount | null;
+  derivedAccounts: DerivedWalletAccount[];
+  activeNetwork: NetworkConfig;
+}) {
+  const accounts = await Promise.all(
+    params.derivedAccounts.map(async (a) => {
+      let shieldedAddress: string | undefined;
+      if (a.fortitude) {
+        try {
+          shieldedAddress = await getFortShieldedAddressString(a.fortitude);
+        } catch {
+          shieldedAddress = undefined;
+        }
+      }
+      return {
+        id: a.id,
+        label: a.label,
+        source: a.source,
+        fortitudeAddress: a.fortitude?.address,
+        shieldedAddress,
+        evmAddress: a.evmAddress,
+      };
+    })
+  );
+  const activeEntry =
+    accounts.find((a) => a.id === params.activeAccount?.id) ?? accounts[0] ?? null;
+
+  return {
+    activeAccountId: params.payload.activeAccountId,
+    activeChainKey: params.activeNetwork.key,
+    activeChainId: params.activeNetwork.chainId,
+    activeAccount: activeEntry,
+    accounts,
+    customTokens: (params.payload.customTokens ?? []).map((t) => ({
+      chainKey: t.chainKey,
+      address: t.address,
+      symbol: t.symbol,
+      name: t.name,
+      decimals: t.decimals,
+      kind: t.kind,
+    })),
+    updatedAt: Date.now(),
+  };
+}
+
+export const McpAuthorizePanel: React.FC<McpAuthorizePanelProps> = ({
+  unlocked,
+  vaultId,
+  authToken,
+  payload,
+  activeAccount,
+  derivedAccounts,
+  activeNetwork,
+  onAuthorizeAction,
+  onLock,
+  children,
+}) => {
+  const qs = useMemo(() => new URLSearchParams(window.location.search), []);
+  const clientId = qs.get("client_id") || "";
+  const redirectUri = qs.get("redirect_uri") || "";
+  const state = qs.get("state") || "";
+  const codeChallenge = qs.get("code_challenge") || "";
+  const codeChallengeMethod = qs.get("code_challenge_method") || "S256";
+
+  const [clientName, setClientName] = useState("MCP Client");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!clientId) return;
+    fetch(`/api/oauth/client/${encodeURIComponent(clientId)}`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.client_name) setClientName(d.client_name);
+      })
+      .catch(() => {});
+  }, [clientId]);
+
+  if (!unlocked || !payload) {
+    return <>{children}</>;
+  }
+
+  const missingParams = !redirectUri || !codeChallenge;
+
+  const handleApprove = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await onAuthorizeAction(`Authorize MCP client "${clientName}" (read-only public profile)`);
+      const publicProfile = await buildPublicMcpProfile({
+        payload,
+        activeAccount,
+        derivedAccounts,
+        activeNetwork,
+      });
+      const res = await fetch("/oauth/approve", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({
+          vaultId,
+          authToken,
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          state,
+          code_challenge: codeChallenge,
+          code_challenge_method: codeChallengeMethod,
+          publicProfile,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.redirect_to) {
+        throw new Error(data?.error || `OAuth approval failed (HTTP ${res.status})`);
+      }
+      try {
+        localStorage.setItem("honeypot:mcp_linked", "1");
+      } catch {}
+      window.location.assign(data.redirect_to);
+    } catch (err: any) {
+      setError(err?.message || "MCP authorization failed.");
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="hp-shell">
+      <header className="hp-site-header">
+        <div className="hp-site-header-inner">
+          <div className="hp-header-left">
+            <a className="hp-brand" href="/">
+              <img src="/logo.png" alt="Honeypot" />
+              <span className="hp-brand-name">Honeypot</span>
+            </a>
+          </div>
+          <div className="hp-header-right">
+            <button className="hp-icon-btn" title="Lock Honeypot" onClick={onLock}>
+              <Lock size={15} />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="hp-main">
+        <div className="hp-wallet-card" style={{ padding: 22 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: "1.05rem" }}>
+              <ShieldCheck size={18} color="#9340ff" />
+              Connect {clientName} to Honeypot MCP
+            </div>
+            <span className="hp-badge green">Zero Keys Shared</span>
+          </div>
+
+          {error && <div className="hp-alert error" style={{ marginBottom: 12 }}>{error}</div>}
+
+          {missingParams ? (
+            <div className="hp-alert error">
+              Missing OAuth <code>redirect_uri</code> or PKCE <code>code_challenge</code>. Launch
+              authentication from your MCP client.
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div className="hp-alert">
+                <strong>Read-Only Account Lookup + Deep-Link Deferral.</strong>{" "}
+                <strong>{clientName}</strong> will only see your public account labels and
+                receiving addresses ({derivedAccounts.length} configured account
+                {derivedAccounts.length === 1 ? "" : "s"}). Private keys, viewing keys, and spend
+                keys <strong>never</strong> leave Honeypot; every destructive action redirects back
+                to Honeypot for your Passkey confirmation.
+              </div>
+
+              <div className="hp-card-box" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div style={{ fontWeight: 650, fontSize: "0.84rem" }}>Shared Public Capabilities</div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "0.8rem" }}>
+                  <CheckCircle2 size={14} color="var(--success)" />
+                  Look up configured account labels, <code>fort1...</code>, <code>forts2:...</code> &amp; <code>0x...</code> addresses
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "0.8rem" }}>
+                  <CheckCircle2 size={14} color="var(--success)" />
+                  Create Passkey-gated Honeypot deep links for transfers, contract calls &amp; deploys
+                </div>
+                <div className="hp-muted hp-mono" style={{ fontSize: "0.71rem", marginTop: 4, wordBreak: "break-all" }}>
+                  Callback: {redirectUri}
+                </div>
+              </div>
+
+              <button
+                className="hp-btn-primary"
+                disabled={busy}
+                onClick={() => void handleApprove()}
+              >
+                <Fingerprint size={16} />
+                {busy ? "Authorizing..." : "Confirm with Passkey & Authorize MCP"}
+              </button>
+            </div>
+          )}
+        </div>
+      </main>
+    </div>
+  );
+};

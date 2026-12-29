@@ -192,7 +192,7 @@ export const DappPlayground: React.FC = () => {
             <div className="hp-label">E2E Encrypted Relay Event Log</div>
             <div className="hp-mono" style={{ fontSize: "0.73rem", display: "flex", flexDirection: "column", gap: 5 }}>
               {log.map((l, i) => (
-                <div key={i} style={{ color: "#f3e3c3", wordBreak: "break-all" }}>
+                <div key={i} style={{ color: "var(--text)", wordBreak: "break-all" }}>
                   {l}
                 </div>
               ))}
