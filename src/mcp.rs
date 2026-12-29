@@ -170,7 +170,7 @@ fn send_unauthorized_mcp(out: ResponseOutparam, origin: &str) {
     let mut www = String::from(r#"Bearer realm="honeypot", resource_metadata=""#);
     www.push_str(origin);
     www.push_str(r#"/.well-known/oauth-protected-resource""#);
-    let body = br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"Unauthorized: sign in via Honeypot Passkey OAuth 2.1 ceremony to connect MCP"}}"#;
+    let body = br#"{"error":"unauthorized","error_description":"Sign in via Honeypot Passkey OAuth 2.1 ceremony to connect MCP"}"#;
     let headers = Fields::new();
     let _ = headers.set(&"content-type".to_string(), &[b"application/json; charset=utf-8".to_vec()]);
     let _ = headers.set(&"content-length".to_string(), &[u64_to_bytes(body.len() as u64)]);
@@ -524,20 +524,40 @@ fn handle_oauth_register(request: &IncomingRequest, out: ResponseOutparam) {
         send_cors_json(out, 413, "no-store", br#"{"error":"payload too large"}"#);
         return;
     };
-    let body_str = core::str::from_utf8(&body).unwrap_or("{}");
+    let Ok(body_str) = core::str::from_utf8(&body) else {
+        send_cors_json(out, 400, "no-store", br#"{"error":"invalid_client_metadata","error_description":"invalid utf-8"}"#);
+        return;
+    };
+    if !is_valid_json_object(body_str.trim()) {
+        send_cors_json(
+            out,
+            400,
+            "no-store",
+            br#"{"error":"invalid_client_metadata","error_description":"request body must be a valid JSON object"}"#,
+        );
+        return;
+    }
     let client_name = json_get_str(body_str, "client_name")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| String::from("MCP Client"));
     let clean_name: String = client_name.trim().chars().take(64).collect();
-    let redirect_uris_raw = json_get_raw(body_str, "redirect_uris").unwrap_or("[]");
+    let Some(redirect_uris_raw) = json_get_raw(body_str, "redirect_uris") else {
+        send_cors_json(
+            out,
+            400,
+            "no-store",
+            br#"{"error":"invalid_redirect_uri","error_description":"redirect_uris array is required"}"#,
+        );
+        return;
+    };
     let redirect_uris = match parse_json_string_array(redirect_uris_raw, 16) {
-        Ok(list) => list,
-        Err(_) => {
+        Ok(list) if !list.is_empty() => list,
+        _ => {
             send_cors_json(
                 out,
                 400,
                 "no-store",
-                br#"{"error":"invalid_redirect_uri","error_description":"redirect_uris must be an array of valid URI strings"}"#,
+                br#"{"error":"invalid_redirect_uri","error_description":"redirect_uris must be a non-empty array of valid URI strings"}"#,
             );
             return;
         }
