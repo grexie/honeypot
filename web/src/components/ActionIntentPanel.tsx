@@ -258,7 +258,7 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
   const explorerTxUrl =
     txHash && targetNetwork
       ? targetNetwork.kind === "fortitude"
-        ? `https://fortscan.grexie.com/tx/${txHash.replace(/^0x/i, "")}`
+        ? `${targetNetwork.explorerUrl}/tx/${txHash.replace(/^0x/i, "")}`
         : `${targetNetwork.explorerUrl}/tx/${txHash}`
       : null;
 
@@ -329,7 +329,7 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
               {action.kind === "contract_call" && targetNetwork?.kind === "fortitude" && (
                 <a
                   className="hp-btn-secondary"
-                  href={`https://fortscan.grexie.com/contract/${action.target}`}
+                  href={`${targetNetwork.explorerUrl}/contract/${action.target}`}
                   target="_blank"
                   rel="noreferrer"
                   style={{ textDecoration: "none" }}

@@ -68,7 +68,7 @@ For **any** transfer, contract call, contract deployment, or governance vote:
 1. Inspect account addresses first with `honeypot_list_accounts` / `honeypot_get_active_account`.
 2. Build a deep link via `honeypot_create_send_link`, `honeypot_create_contract_call_link`, or `fortscan_create_deploy_intent` -> `https://honeypot.grexie.com/deploy?intent=...`.
 3. Hand the clickable Honeypot URL to the user so they review exact parameters and confirm with their **WebAuthn Passkey** inside Honeypot.
-4. Once completed, poll `honeypot_get_action_status` (or `fortscan_get_deploy_intent`) and **ALWAYS** give the user clickable explorer links (`https://fortscan.grexie.com/tx/<tx_hash>` and `https://fortscan.grexie.com/contract/<address>`).
+4. Once completed, poll `honeypot_get_action_status` (or `fortscan_get_deploy_intent`) and **ALWAYS** give the user clickable network-prefixed explorer links (`https://fortscan.grexie.com/<testnet-maranaia|mainnet>/tx/<tx_hash>` and `https://fortscan.grexie.com/<testnet-maranaia|mainnet>/contract/<address>`).
 "#;
 
 pub fn resolve_origin(request: &IncomingRequest) -> String {
@@ -906,15 +906,20 @@ fn handle_complete_action(act_id: &str, request: &IncomingRequest, out: Response
     push_u64(&mut next, chain_id);
     next.push_str(r#","label":""#);
     push_json_escaped(&mut next, &label);
+    let net_slug = if chain_id == 4134 { "mainnet" } else { "testnet-maranaia" };
     next.push_str(r#"","status":"completed","tx_hash":""#);
     push_json_escaped(&mut next, &clean_tx);
-    next.push_str(r#"","tx_url":"https://fortscan.grexie.com/tx/"#);
+    next.push_str(r#"","tx_url":"https://fortscan.grexie.com/"#);
+    next.push_str(net_slug);
+    next.push_str("/tx/");
     push_json_escaped(&mut next, &clean_tx);
     next.push('"');
     if let Some(ref addr) = contract_addr {
         next.push_str(r#","contract_address":""#);
         push_json_escaped(&mut next, addr);
-        next.push_str(r#"","contract_url":"https://fortscan.grexie.com/contract/"#);
+        next.push_str(r#"","contract_url":"https://fortscan.grexie.com/"#);
+        next.push_str(net_slug);
+        next.push_str("/contract/");
         push_json_escaped(&mut next, addr);
         next.push('"');
     }
