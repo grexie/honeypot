@@ -1849,6 +1849,34 @@ test("M1 & M2 (WALLET-014 / WALLET-015): syncPublicSpentNullifiers exceeds 50k b
     }
   );
 
+  // Adaptive bisection: when a 10-block batch returns HTTP 413 ("response too large"), bisect down to smaller chunks cleanly!
+  const bisectNet = { ...FORT_TESTNET, genesisHash: "0x" + "cc".repeat(32) };
+  const bisectNf = "bb".repeat(32);
+  let sawBisectedChunk = false;
+  await withMockFetch(
+    async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      const u = new URL("http://x" + body.path);
+      const fromH = Number(u.searchParams.get("from"));
+      const toH = Number(u.searchParams.get("to"));
+      const span = toH - fromH + 1;
+      if (span > 2 && fromH <= 15 && toH >= 15) {
+        return jsonResp({ error: "response too large" }, 413);
+      }
+      if (span <= 2 && fromH <= 15 && toH >= 15) sawBisectedChunk = true;
+      const blocks =
+        fromH <= 15 && toH >= 15
+          ? [{ height: 15, txs: [{ body: { kind: { Shielded: { nullifiers: [bisectNf] } } } }] }]
+          : [];
+      return jsonResp({ blocks });
+    },
+    async () => {
+      const nfs = await rpc.syncPublicSpentNullifiers(bisectNet, 25);
+      assert.equal(sawBisectedChunk, true, "syncPublicSpentNullifiers must adaptively bisect HTTP 413 batches");
+      assert.equal(nfs.has(bisectNf), true, "nullifier inside oversized batch range must still be synced");
+    }
+  );
+
   // M2: selectFortNotesForSpend refuses to mix notes from epoch 0 and epoch 1
   const nEp0 = { leaf_index: 0, value: 600n, epoch: 0, commitment: new Uint8Array(32), nullifier_hex: "01".repeat(32) };
   const nEp1 = { leaf_index: 0, value: 600n, epoch: 1, commitment: new Uint8Array(32), nullifier_hex: "02".repeat(32) };

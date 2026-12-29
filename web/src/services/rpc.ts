@@ -268,8 +268,8 @@ export async function fortitudeApi<T = any>(
     } catch (err: any) {
       lastErr = err instanceof Error ? err : new Error(String(err));
       const status = Number(err?.status ?? 0);
-      // Fail fast on deterministic client/policy errors (400/401/403/405) instead of retrying
-      if (status === 400 || status === 401 || status === 403 || status === 405) {
+      // Fail fast on deterministic client/policy/payload-size errors instead of retrying
+      if (status === 400 || status === 401 || status === 403 || status === 405 || status === 413) {
         throw lastErr;
       }
       if (attempt + 1 < maxAttempts) {
@@ -419,7 +419,10 @@ function normalizeNullifierEntry(raw: unknown): string | null {
 
 /**
  * Syncs ALL public spent L1 shielded nullifiers in bulk from finalized blocks
- * (`GET /blocks?from=H&to=H+99&witnesses=false`) and caches them in IndexedDB.
+ * (`GET /blocks?from=H&to=H+N&witnesses=false`) and caches them in IndexedDB.
+ * Uses bounded 10-block batches (~650-900 KB including ML-DSA-87 quorum certs) with
+ * 4-way wave concurrency and adaptive bisection on HTTP 413/502 so large deployment
+ * blocks never exceed the RPC or `/api/fortitude` response limits.
  * Eliminates per-note `/nullifier/<nf>` RPC probes that deanonymize wallet nullifier sets (`WALLET-014`, `Grok WALLET-004`).
  */
 export async function syncPublicSpentNullifiers(
@@ -437,16 +440,13 @@ export async function syncPublicSpentNullifiers(
   let fromH = lastHeight + 1;
   let updated = false;
   let syncedTo = lastHeight;
-  const MAX_BLOCK_BATCH = 100;
+  // Each Fortitude block with ML-DSA-87 BFT quorum cert is ~65 KiB (even with witnesses=false),
+  // so 10-block batches (~650 KiB–1.2 MiB) stay safely under the 3 MiB proxy and 10 MiB RPC caps.
+  const MAX_BLOCK_BATCH = 10;
+  const WAVE_CONCURRENCY = 4;
   let batchesSinceSave = 0;
 
-  // Paginate until fully caught up to `tipHeight` with NO 50k-block truncation (`WALLET-014` M1).
-  while (fromH <= tipHeight) {
-    const toH = Math.min(fromH + MAX_BLOCK_BATCH - 1, tipHeight);
-    const resp = await fortitudeApi<any>(
-      network,
-      `/blocks?from=${fromH}&to=${toH}&witnesses=false`
-    );
+  const ingestBlocksResp = (resp: any, rangeEnd: number) => {
     const blocks: any[] = Array.isArray(resp)
       ? resp
       : Array.isArray(resp?.blocks)
@@ -469,12 +469,77 @@ export async function syncPublicSpentNullifiers(
           }
         }
       }
-      const bh = Number(blk?.height ?? blk?.header?.height ?? toH);
+      const bh = Number(blk?.height ?? blk?.header?.height ?? rangeEnd);
       if (bh > syncedTo) syncedTo = bh;
     }
-    if (toH > syncedTo) syncedTo = toH;
-    fromH = toH + 1;
-    batchesSinceSave++;
+    if (rangeEnd > syncedTo) syncedTo = rangeEnd;
+  };
+
+  const isOversizeError = (err: any): boolean => {
+    const status = Number(err?.status ?? 0);
+    if (status === 413 || status === 502 || status === 504) return true;
+    const msg = String(err?.message ?? err ?? "").toLowerCase();
+    return msg.includes("too large") || msg.includes("502") || msg.includes("413");
+  };
+
+  const fetchRangeAdaptive = async (startH: number, endH: number, initialStep?: number): Promise<void> => {
+    let cur = startH;
+    let step = initialStep ?? (endH - startH + 1);
+    while (cur <= endH) {
+      const to = Math.min(cur + step - 1, endH);
+      try {
+        const resp = await fortitudeApi<any>(
+          network,
+          `/blocks?from=${cur}&to=${to}&witnesses=false`
+        );
+        ingestBlocksResp(resp, to);
+        cur = to + 1;
+        batchesSinceSave++;
+      } catch (err) {
+        if (step > 1 && isOversizeError(err)) {
+          step = Math.max(1, Math.floor(step / 2));
+          continue;
+        }
+        throw err;
+      }
+    }
+  };
+
+  // Paginate until fully caught up to `tipHeight` with NO 50k-block truncation (`WALLET-014` M1).
+  while (fromH <= tipHeight) {
+    const waveRanges: Array<[number, number]> = [];
+    let cursor = fromH;
+    for (let w = 0; w < WAVE_CONCURRENCY && cursor <= tipHeight; w++) {
+      const toH = Math.min(cursor + MAX_BLOCK_BATCH - 1, tipHeight);
+      waveRanges.push([cursor, toH]);
+      cursor = toH + 1;
+    }
+
+    if (waveRanges.length === 1) {
+      const [s, e] = waveRanges[0];
+      await fetchRangeAdaptive(s, e);
+    } else {
+      const settled = await Promise.all(
+        waveRanges.map(([s, e]) =>
+          fortitudeApi<any>(network, `/blocks?from=${s}&to=${e}&witnesses=false`)
+            .then((resp) => ({ ok: true as const, s, e, resp }))
+            .catch((err) => ({ ok: false as const, s, e, err }))
+        )
+      );
+      for (const item of settled) {
+        if (item.ok) {
+          ingestBlocksResp(item.resp, item.e);
+          batchesSinceSave++;
+        } else if (item.e > item.s && isOversizeError(item.err)) {
+          // Bisect just the oversized chunk down to smaller batches (down to 1 block)
+          await fetchRangeAdaptive(item.s, item.e, Math.max(1, Math.floor((item.e - item.s + 1) / 2)));
+        } else {
+          throw item.err;
+        }
+      }
+    }
+
+    fromH = cursor;
     if (batchesSinceSave >= 50) {
       await saveCachedPublicNullifiers(network.chainId, network.genesisHash, syncedTo, nullifiers);
       batchesSinceSave = 0;

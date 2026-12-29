@@ -2368,7 +2368,10 @@ fn handle_fortitude_rpc_bytes(raw: &[u8], out: ResponseOutparam) {
                     Ok((st, bytes)) => {
                         send_bytes(out, st, "application/json; charset=utf-8", "no-store", &bytes, false)
                     }
-                    Err(e) => send_err(out, 502, e),
+                    Err(e) => {
+                        let code = if e == "upstream response too large" { 413 } else { 502 };
+                        send_err(out, code, e);
+                    }
                 }
             }
             Err((st, msg)) => send_err(out, st, msg),
@@ -2413,7 +2416,10 @@ fn handle_fortitude_rpc(body: &str, out: ResponseOutparam) {
     };
     match forward_http(&method, &full, send_payload, hdrs, MAX_RPC_RESP) {
         Ok((st, bytes)) => send_bytes(out, st, "application/json; charset=utf-8", "no-store", &bytes, false),
-        Err(e) => send_err(out, 502, e),
+        Err(e) => {
+            let code = if e == "upstream response too large" { 413 } else { 502 };
+            send_err(out, code, e);
+        }
     }
 }
 
