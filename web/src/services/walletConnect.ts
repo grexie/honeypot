@@ -98,6 +98,8 @@ export const DEFAULT_WC_METHODS = [
   "fort_signMessage",
   "fort_signScopedPermit",
   "fort_proveAndCallL2",
+  "fort_getClaimCommitment",
+  "fort_getShieldedBalance",
 ];
 
 function isFreshTimestamp(ts: unknown): boolean {

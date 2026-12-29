@@ -83,6 +83,7 @@ import {
   resolvePinnedFortFrc20Contract,
   selectFortNotesForSpend,
   submitFortitudeTx,
+  waitForFortitudeTxReceipt,
 } from "./services/rpc";
 import {
   extractWcUriFromLocation,
@@ -96,14 +97,32 @@ import {
 import {
   buildFrc34ClaimFromEscrowEnvelope,
   buildFrc34DepositToEscrowEnvelope,
+  buildFrc34MintEnvelope,
   buildFrc34ShieldedTransferEnvelope,
   clearVolatileFrc34Cache,
   detectFortTokenMetadata,
 } from "./services/frc34";
 import {
+  buildVaultClaimToNoteEnvelope,
+  buildVaultSettleFrc34Envelope,
+  buildVaultWithdrawEnvelope,
+  clearVolatileVaultCache,
+  VAULT_KIND_FRC34_ESCROW,
+} from "./services/fortswapVault";
+import {
   buildFrc2634ScopedPermit,
   buildVerifiedGenericL2CallEnvelope,
+  computeWalletClaimCommitment,
 } from "./services/l2Prover";
+import {
+  evaluateShieldedBalances,
+  executeResumableVaultRedeemClaim,
+  normalizeShieldedBalanceRequests,
+  patchCalldataWithSlots,
+  shieldedBalanceConsentKey,
+  type PendingVaultExitEntry,
+  type SavedClaimEntry,
+} from "./services/shieldedActions";
 import { clearVolatileNoteSyncCache } from "./services/noteSyncCache";
 import { DEFAULT_FORT_TFRC20_ADDR, getTokensForChain, type TokenConfig } from "./services/tokens";
 import {
@@ -248,9 +267,13 @@ export const App: React.FC = () => {
 
   // WalletConnect E2E engine
   const wcRef = useRef<HoneypotWcWalletEngine | null>(null);
+  const balanceConsentRef = useRef<Map<string, { granted: Set<string>; decided: Set<string> }>>(
+    new Map()
+  );
   const [wcSessions, setWcSessions] = useState<WcActiveSession[]>([]);
   const [wcProposal, setWcProposal] = useState<WcSessionProposal | null>(null);
   const [wcRequestQueue, setWcRequestQueue] = useState<WcPendingRequest[]>([]);
+  const [redeemingClaimId, setRedeemingClaimId] = useState<string | null>(null);
   const wcRequest = wcRequestQueue[0] ?? null;
 
   const flash = useCallback((msg: string) => {
@@ -563,6 +586,8 @@ export const App: React.FC = () => {
       zeroizeDerivedAccounts(derivedAccounts);
       clearVolatileNoteSyncCache();
       clearVolatileFrc34Cache();
+      clearVolatileVaultCache();
+      balanceConsentRef.current.clear();
       clearWcSessions();
       setWcSessions([]);
       setWcProposal(null);
@@ -824,10 +849,49 @@ export const App: React.FC = () => {
     const engine = new HoneypotWcWalletEngine();
     wcRef.current = engine;
     setWcSessions(engine.getSessions());
-    engine.onSessionsChanged = (list) => setWcSessions(list);
+    engine.onSessionsChanged = (list) => {
+      setWcSessions(list);
+      const liveTopics = new Set(list.map((s) => s.sessionTopic));
+      for (const topic of Array.from(balanceConsentRef.current.keys())) {
+        if (!liveTopics.has(topic)) balanceConsentRef.current.delete(topic);
+      }
+    };
     engine.onProposal = (p) => setWcProposal(p);
-    engine.onRequest = (r) =>
+    engine.onRequest = (r) => {
+      // B5: If every requested key in `fort_getShieldedBalance` was already decided in this session,
+      // answer using only previously-granted keys without re-prompting.
+      if (r.method === "fort_getShieldedBalance") {
+        const consent = balanceConsentRef.current.get(r.sessionTopic);
+        if (consent && activeAccount?.fortitude) {
+          try {
+            const norm = normalizeShieldedBalanceRequests(r.params[0]);
+            const allDecided = norm.requests.every((it) =>
+              consent.decided.has(shieldedBalanceConsentKey(it))
+            );
+            const targetNet = findNetwork(r.chainId, allNetworks);
+            if (allDecided && targetNet && targetNet.kind === "fortitude" && !targetNet.isComingSoon) {
+              void evaluateShieldedBalances({
+                network: targetNet,
+                account: activeAccount.fortitude,
+                requests: norm.requests,
+                mode: norm.mode,
+                consentedKeys: consent.granted,
+              })
+                .then((balances) => engine.respondToRequest(r, { result: { balances } }))
+                .catch((err: any) =>
+                  engine.respondToRequest(r, {
+                    error: { code: -32603, message: err?.message || "Failed reading shielded balances" },
+                  })
+                );
+              return;
+            }
+          } catch {
+            // Fall through to modal validation
+          }
+        }
+      }
       setWcRequestQueue((prev) => (prev.some((item) => item.id === r.id) ? prev : [...prev, r]));
+    };
     engine.start();
 
     // Auto-pair if this Wallet tab was opened by a dApp via `#wc=...` (or legacy `?wc=...`)
@@ -897,8 +961,210 @@ export const App: React.FC = () => {
     void establishBrowserSession(nextUnlocked);
   };
 
+  const persistSavedClaims = useCallback(
+    async (incoming: SavedClaimEntry[]) => {
+      if (!incoming.length) return;
+      await persistPayload((prev) => {
+        const existing = prev.savedClaims ?? [];
+        const byComm = new Map<string, SavedClaimEntry>();
+        for (const c of existing) byComm.set(c.claimCommitmentHex.toLowerCase(), c);
+        for (const c of incoming) {
+          const k = c.claimCommitmentHex.toLowerCase();
+          const prevEntry = byComm.get(k);
+          byComm.set(k, prevEntry ? { ...prevEntry, ...c } : c);
+        }
+        return {
+          ...prev,
+          savedClaims: Array.from(byComm.values())
+            .sort((a, b) => b.createdAt - a.createdAt)
+            .slice(0, 200),
+        };
+      });
+    },
+    [persistPayload]
+  );
+
+  const markClaimRedeemed = useCallback(
+    async (claimCommitmentHex: string, txHash: string) => {
+      const target = claimCommitmentHex.replace(/^0x/i, "").toLowerCase();
+      await persistPayload((prev) => ({
+        ...prev,
+        savedClaims: (prev.savedClaims ?? []).map((c) =>
+          c.claimCommitmentHex.toLowerCase() === target ? { ...c, redeemedTxHash: txHash } : c
+        ),
+      }));
+    },
+    [persistPayload]
+  );
+
+  const persistPendingVaultExit = useCallback(
+    async (entry: PendingVaultExitEntry) => {
+      await persistPayload((prev) => {
+        const list = prev.pendingVaultExits ?? [];
+        const filtered = list.filter((e) => e.id !== entry.id);
+        return {
+          ...prev,
+          pendingVaultExits: [entry, ...filtered].slice(0, 50),
+        };
+      });
+    },
+    [persistPayload]
+  );
+
+  const autoAddFrc34Token = useCallback(
+    async (net: NetworkConfig, tokenAddr: string) => {
+      if (net.kind !== "fortitude" || !isValidFortAddress(tokenAddr)) return;
+      const cur = latestSessionRef.current;
+      if (!cur) return;
+      const lower = tokenAddr.toLowerCase();
+      if (
+        cur.payload.customTokens.some(
+          (t) => t.chainKey === net.key && t.address.toLowerCase() === lower
+        )
+      ) {
+        return;
+      }
+      try {
+        const meta = await detectFortTokenMetadata(net, tokenAddr);
+        await persistPayload((prev) => {
+          if (
+            prev.customTokens.some(
+              (t) => t.chainKey === net.key && t.address.toLowerCase() === lower
+            )
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            customTokens: [
+              ...prev.customTokens,
+              {
+                chainKey: net.key,
+                address: tokenAddr,
+                symbol: (meta.symbol || "FRC34").slice(0, 16),
+                name: meta.name || meta.symbol || "Private FRC-34 Token",
+                decimals: typeof meta.decimals === "number" ? meta.decimals : 18,
+                kind: meta.kind,
+                ...(meta.iconUrl ? { iconUrl: meta.iconUrl } : {}),
+              },
+            ],
+          };
+        });
+      } catch {
+        // Non-fatal
+      }
+    },
+    [persistPayload]
+  );
+
+  const handleRedeemSavedClaimInWallet = async (claim: SavedClaimEntry) => {
+    if (!activeAccount?.fortitude || activeNetwork.kind !== "fortitude") return;
+    setRedeemingClaimId(claim.id);
+    try {
+      await authorizeDestructiveAction(`Redeem shielded claim "${claim.claimLabel}"`);
+      await ensureFortZkReady();
+      const [status, finality] = await Promise.all([
+        getFortitudeStatus(activeNetwork),
+        getFortitudeFinalityLatest(activeNetwork),
+      ]);
+      const identity = resolveLiveFortitudeIdentity(status, finality);
+      if (!identity.ok) throw new Error(identity.error);
+      try {
+        // Try full Vault resumable exit first
+        const res = await executeResumableVaultRedeemClaim({
+          network: activeNetwork,
+          account: activeAccount.fortitude,
+          accountId: activeAccount.id,
+          chainId: identity.chainId,
+          genesisHash: identity.genesisHash,
+          vaultAddress: claim.contractAddress,
+          claimLabel: claim.scopedLabel,
+          claimNonceHex: claim.claimNonceHex,
+          onStatus: (m) => flash(m),
+          onPersistExit: persistPendingVaultExit,
+          onMarkClaimRedeemed: markClaimRedeemed,
+        });
+        if (res.asset) void autoAddFrc34Token(activeNetwork, res.asset);
+        flash(`Claim "${claim.claimLabel}" redeemed! (${res.tx_hashes.length} tx)`);
+      } catch (vaultErr: any) {
+        // Fallback: token-direct FRC-34 escrow claim (B6 shorter route)
+        const [{ notes, commitments }, fin2] = await Promise.all([
+          getFortitudeUnspentNotes(activeNetwork, activeAccount.fortitude),
+          getFortitudeFinalityLatest(activeNetwork),
+        ]);
+        const chosen = selectFortNotesForSpend(notes, fortShieldedCallFee(5_000_000));
+        const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+          activeNetwork,
+          chosen,
+          fin2,
+          commitments
+        );
+        try {
+          const built = await buildFrc34ClaimFromEscrowEnvelope({
+            network: activeNetwork,
+            account: activeAccount.fortitude,
+            tokenAddress: claim.contractAddress,
+            claimLabel: claim.scopedLabel,
+            claimNonceHex: claim.claimNonceHex,
+            l1Spends: spends,
+            l1AnchorRoot: anchorRoot,
+            chainId: identity.chainId,
+            genesisHash: identity.genesisHash,
+          });
+          const sub = await submitFortitudeTx(activeNetwork, built.envelope);
+          await markClaimRedeemed(claim.claimCommitmentHex, sub.tx_hash);
+          void autoAddFrc34Token(activeNetwork, claim.contractAddress);
+          flash(`FRC-34 escrow claim "${claim.claimLabel}" redeemed! Tx ${sub.tx_hash.slice(0, 10)}…`);
+        } catch {
+          throw vaultErr;
+        }
+      }
+      setTimeout(() => void refreshBalances(), 2500);
+    } catch (err: any) {
+      flash(err?.message || "Failed to redeem claim.");
+    } finally {
+      setRedeemingClaimId(null);
+    }
+  };
+
+  const handleResumePendingExitInWallet = async (exitEntry: PendingVaultExitEntry) => {
+    if (!activeAccount?.fortitude || activeNetwork.kind !== "fortitude") return;
+    setRedeemingClaimId(exitEntry.id);
+    try {
+      await authorizeDestructiveAction(`Resume Vault exit "${exitEntry.claimLabel}" (${exitEntry.step})`);
+      await ensureFortZkReady();
+      const [status, finality] = await Promise.all([
+        getFortitudeStatus(activeNetwork),
+        getFortitudeFinalityLatest(activeNetwork),
+      ]);
+      const identity = resolveLiveFortitudeIdentity(status, finality);
+      if (!identity.ok) throw new Error(identity.error);
+      const res = await executeResumableVaultRedeemClaim({
+        network: activeNetwork,
+        account: activeAccount.fortitude,
+        accountId: activeAccount.id,
+        chainId: identity.chainId,
+        genesisHash: identity.genesisHash,
+        vaultAddress: exitEntry.vaultAddress,
+        claimLabel: exitEntry.claimLabel,
+        claimNonceHex: exitEntry.claimNonceHex,
+        existingExit: exitEntry,
+        onStatus: (m) => flash(m),
+        onPersistExit: persistPendingVaultExit,
+        onMarkClaimRedeemed: markClaimRedeemed,
+      });
+      if (res.asset) void autoAddFrc34Token(activeNetwork, res.asset);
+      flash(`Resumed & completed Vault exit "${exitEntry.claimLabel}"!`);
+      setTimeout(() => void refreshBalances(), 2500);
+    } catch (err: any) {
+      flash(err?.message || "Failed to resume Vault exit.");
+    } finally {
+      setRedeemingClaimId(null);
+    }
+  };
+
   // Handle confirmed E2E WalletConnect request in Wallet tab
-  const handleConfirmWcRequest = async () => {
+  const handleConfirmWcRequest = async (options?: { consentedBalanceKeys?: string[] }) => {
     if (!wcRequest || !wcRef.current || !activeAccount || !session) return;
     const req = wcRequest;
     const popRequest = () => setWcRequestQueue((prev) => prev.filter((item) => item.id !== req.id));
@@ -999,7 +1265,26 @@ export const App: React.FC = () => {
       }
       targetNet = validatedNet;
       await ensureFortZkReady();
-      if (validation.dataBytes.length > 0 && validation.sponsored && validation.sponsorUrl) {
+      let patchedPayload = validation.dataBytes;
+      let derivedClaimsOut: Array<Record<string, any>> = [];
+      if (validation.derivedSlots?.length || validation.payoutSlots?.length) {
+        const patched = await patchCalldataWithSlots({
+          network: validatedNet,
+          account: activeAccount.fortitude,
+          accountId: activeAccount.id,
+          rawPayload: validation.dataBytes,
+          origin: req.peer.url || req.peer.name,
+          derivedSlots: validation.derivedSlots,
+          payoutSlots: validation.payoutSlots,
+        });
+        patchedPayload = patched.payload;
+        derivedClaimsOut = patched.claims;
+        if (patched.savedClaimsToPersist.length > 0) {
+          await persistSavedClaims(patched.savedClaimsToPersist);
+        }
+      }
+      let submittedTxHash = "";
+      if (patchedPayload.length > 0 && validation.sponsored && validation.sponsorUrl) {
         const attachedValue = validation.value;
         const liveHeight = Number((status as any)?.finalized_height ?? (status as any)?.height ?? 0);
         if (attachedValue === 0n) {
@@ -1007,7 +1292,7 @@ export const App: React.FC = () => {
           const env = buildFortZeroNoteSponsoredContractCall({
             account: activeAccount.fortitude,
             contractAddress: validation.to,
-            payload: validation.dataBytes,
+            payload: patchedPayload,
             gasLimit: validation.gasLimit,
             scoped: true,
             chainId: validation.chainId,
@@ -1021,7 +1306,7 @@ export const App: React.FC = () => {
           });
           env.body.kind.Shielded.fee_sponsor = feeSponsor;
           const submitted = await submitFortitudeTx(validatedNet, env);
-          result = submitted.tx_hash;
+          submittedTxHash = submitted.tx_hash;
         } else {
           // Layer 1 FIP-103 Mode B: attached FORT value comes from user notes, 0 FORT network fee paid by sponsor.
           const { notes, commitments } = await getFortitudeUnspentNotes(validatedNet, activeAccount.fortitude);
@@ -1036,7 +1321,7 @@ export const App: React.FC = () => {
             account: activeAccount.fortitude,
             spends,
             contractAddress: validation.to,
-            payload: validation.dataBytes,
+            payload: patchedPayload,
             fee: 0n,
             attachedValue,
             disclosedValue: attachedValue,
@@ -1053,11 +1338,11 @@ export const App: React.FC = () => {
           });
           env.body.kind.Shielded.fee_sponsor = feeSponsor;
           const submitted = await submitFortitudeTx(validatedNet, env);
-          result = submitted.tx_hash;
+          submittedTxHash = submitted.tx_hash;
         }
       } else {
         const { notes, commitments } = await getFortitudeUnspentNotes(validatedNet, activeAccount.fortitude);
-        if (validation.dataBytes.length > 0) {
+        if (patchedPayload.length > 0) {
           const attachedValue = validation.value;
           const callFee = fortShieldedCallFee(validation.gasLimit);
           const chosen = selectFortNotesForSpend(notes, callFee + attachedValue);
@@ -1071,7 +1356,7 @@ export const App: React.FC = () => {
             account: activeAccount.fortitude,
             spends,
             contractAddress: validation.to,
-            payload: validation.dataBytes,
+            payload: patchedPayload,
             attachedValue,
             // FIP-115 (Protocol V11+) supports disclosed_value > 0 when attaching native FORT to custody contracts.
             disclosedValue: attachedValue > 0n ? attachedValue : null,
@@ -1081,7 +1366,7 @@ export const App: React.FC = () => {
             genesisHash: validation.genesisHash,
           });
           const submitted = await submitFortitudeTx(validatedNet, env);
-          result = submitted.tx_hash;
+          submittedTxHash = submitted.tx_hash;
         } else {
           const chosen = selectFortNotesForSpend(notes, validation.value + FORT_SHIELDED_TRANSFER_FEE);
           const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
@@ -1100,9 +1385,13 @@ export const App: React.FC = () => {
             genesisHash: validation.genesisHash,
           });
           const submitted = await submitFortitudeTx(validatedNet, env);
-          result = submitted.tx_hash;
+          submittedTxHash = submitted.tx_hash;
         }
       }
+      result =
+        derivedClaimsOut.length > 0
+          ? { tx_hash: submittedTxHash, claims: derivedClaimsOut }
+          : submittedTxHash;
     } else if (req.method === "personal_sign") {
       targetNet = findNetwork(req.chainId, allNetworks);
       if (!targetNet || targetNet.kind !== "evm") {
@@ -1328,6 +1617,77 @@ export const App: React.FC = () => {
         const { zk_proof_hex: _omitDup, ...compactPermit } = permit;
         result = compactPermit;
       }
+    } else if (req.method === "fort_getClaimCommitment") {
+      targetNet = findNetwork(req.chainId, allNetworks);
+      if (!targetNet || targetNet.kind !== "fortitude" || targetNet.isComingSoon) {
+        throw new Error(`Unsupported live Fortitude chain for fort_getClaimCommitment: ${req.chainId}`);
+      }
+      if (!activeAccount.fortitude) throw new Error("Active account has no Fortitude key.");
+      assertSessionAccountAuthorized(req.chainId, activeAccount.fortitude.address);
+      const p = (req.params[0] ?? {}) as Record<string, any>;
+      const contractAddress = String(p.contract_address ?? p.contractAddress ?? "").trim();
+      const claimLabel = String(p.claim_label ?? p.claimLabel ?? "").trim();
+      if (!isValidFortAddress(contractAddress)) {
+        throw new Error("fort_getClaimCommitment requires a valid fort1... contract_address.");
+      }
+      const computed = await computeWalletClaimCommitment({
+        network: targetNet,
+        account: activeAccount.fortitude,
+        contractAddress,
+        claimLabel,
+        origin: req.peer.url || req.peer.name,
+        claimNonceHex: p.claim_nonce_hex ?? p.claimNonceHex,
+      });
+      await persistSavedClaims([
+        {
+          id: `claim_${targetNet.chainId}_${computed.claimCommitmentHex.slice(0, 16)}`,
+          chainId: targetNet.chainId,
+          accountId: activeAccount.id,
+          contractAddress,
+          kind: "vault",
+          origin: req.peer.url || req.peer.name,
+          claimLabel: computed.claimLabel,
+          scopedLabel: computed.scopedLabel,
+          domainSepHex: computed.domainSepHex,
+          claimNonceHex: computed.claimNonceHex,
+          claimCommitmentHex: computed.claimCommitmentHex,
+          createdAt: Date.now(),
+        },
+      ]);
+      result = {
+        claim_commitment_hex: computed.claimCommitmentHex,
+        claim_nonce_hex: computed.claimNonceHex,
+        claim_label: computed.claimLabel,
+        domain_sep_hex: computed.domainSepHex,
+      };
+    } else if (req.method === "fort_getShieldedBalance") {
+      targetNet = findNetwork(req.chainId, allNetworks);
+      if (!targetNet || targetNet.kind !== "fortitude" || targetNet.isComingSoon) {
+        throw new Error(`Unsupported live Fortitude chain for fort_getShieldedBalance: ${req.chainId}`);
+      }
+      if (!activeAccount.fortitude) throw new Error("Active account has no Fortitude key.");
+      assertSessionAccountAuthorized(req.chainId, activeAccount.fortitude.address);
+      const norm = normalizeShieldedBalanceRequests(req.params[0]);
+      const consentState = balanceConsentRef.current.get(req.sessionTopic) ?? {
+        granted: new Set<string>(),
+        decided: new Set<string>(),
+      };
+      const approvedNow = new Set(options?.consentedBalanceKeys ?? []);
+      for (const it of norm.requests) {
+        const k = shieldedBalanceConsentKey(it);
+        consentState.decided.add(k);
+        if (approvedNow.has(k)) consentState.granted.add(k);
+        else consentState.granted.delete(k);
+      }
+      balanceConsentRef.current.set(req.sessionTopic, consentState);
+      const balancesOut = await evaluateShieldedBalances({
+        network: targetNet,
+        account: activeAccount.fortitude,
+        requests: norm.requests,
+        mode: norm.mode,
+        consentedKeys: consentState.granted,
+      });
+      result = { balances: balancesOut };
     } else if (req.method === "fort_proveAndCallL2") {
       targetNet = findNetwork(req.chainId, allNetworks);
       if (!targetNet || targetNet.kind !== "fortitude" || targetNet.isComingSoon) {
@@ -1349,6 +1709,7 @@ export const App: React.FC = () => {
       const attached = sp.attached_value_base_units
         ? BigInt(String(sp.attached_value_base_units))
         : 0n;
+      const peerOrigin = req.peer.url || req.peer.name;
       await ensureFortZkReady();
       const [{ notes, commitments }, status, finality] = await Promise.all([
         getFortitudeUnspentNotes(targetNet, activeAccount.fortitude),
@@ -1366,101 +1727,244 @@ export const App: React.FC = () => {
           throw new Error("RPC genesis_hash mismatch.");
         }
       }
-      const fee = fortShieldedCallFee(gasLimit);
-      const chosen = selectFortNotesForSpend(notes, attached + fee);
-      const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
-        targetNet,
-        chosen,
-        finality,
-        commitments
-      );
 
-      let env;
-      let verifierIdHex = "";
-      let codeHash = "";
-      if (actionType === "frc34_transfer") {
-        env = await buildFrc34ShieldedTransferEnvelope({
+      if (actionType === "fortswap_redeem_claim") {
+        const redeemRes = await executeResumableVaultRedeemClaim({
           network: targetNet,
           account: activeAccount.fortitude,
-          contractAddress,
-          recipientShieldedAddress: String(sp.recipient),
-          amount: BigInt(String(sp.amount_base_units ?? sp.amount ?? "0")),
-          l1Spends: spends,
-          l1AnchorRoot: anchorRoot,
+          accountId: activeAccount.id,
           chainId: identity.chainId,
           genesisHash: identity.genesisHash,
-        });
-      } else if (actionType === "frc34_deposit_to_escrow") {
-        const built = await buildFrc34DepositToEscrowEnvelope({
-          network: targetNet,
-          account: activeAccount.fortitude,
-          tokenAddress: contractAddress,
-          targetContract: String(sp.target_contract ?? sp.targetContract),
-          depositCommitmentHex: String(sp.deposit_commitment_hex ?? sp.depositCommitmentHex),
-          amount: BigInt(String(sp.amount_base_units ?? sp.amount ?? "0")),
-          l1Spends: spends,
-          l1AnchorRoot: anchorRoot,
-          chainId: identity.chainId,
-          genesisHash: identity.genesisHash,
-          gasLimit,
-        });
-        env = built.envelope;
-        verifierIdHex = built.verifierIdHex;
-        codeHash = built.codeHash;
-      } else if (actionType === "frc34_claim_from_escrow") {
-        const built = await buildFrc34ClaimFromEscrowEnvelope({
-          network: targetNet,
-          account: activeAccount.fortitude,
-          tokenAddress: contractAddress,
-          claimLabel: sp.claim_label ?? sp.claimLabel,
+          vaultAddress: contractAddress,
+          claimLabel: String(sp.claim_label ?? sp.claimLabel ?? ""),
+          origin: peerOrigin,
+          claimNonceHex: sp.claim_nonce_hex ?? sp.claimNonceHex,
           claimSecretHex: sp.claim_secret_hex ?? sp.claimSecretHex,
-          claimNonceHex: String(sp.claim_nonce_hex ?? sp.claimNonceHex),
-          amount: BigInt(String(sp.amount_base_units ?? sp.amount ?? "0")),
-          l1Spends: spends,
-          l1AnchorRoot: anchorRoot,
-          chainId: identity.chainId,
-          genesisHash: identity.genesisHash,
           gasLimit,
+          onStatus: (m) => flash(m),
+          onPersistExit: persistPendingVaultExit,
+          onMarkClaimRedeemed: markClaimRedeemed,
         });
-        env = built.envelope;
-        verifierIdHex = built.verifierIdHex;
-        codeHash = built.codeHash;
-      } else if (actionType === "verified_l2_call") {
-        const built = await buildVerifiedGenericL2CallEnvelope({
-          network: targetNet,
-          account: activeAccount.fortitude,
-          params: {
-            contractAddress,
-            functionName: String(sp.function_name ?? sp.functionName),
-            calldataPrefixHex: String(sp.calldata_prefix_hex ?? sp.calldataPrefixHex),
-            privateDigests: sp.private_digests ?? sp.privateDigests,
-            privateU128s: sp.private_u128s ?? sp.privateU128s,
-            privateBools: sp.private_bools ?? sp.privateBools,
-            privateMerklePaths: sp.private_merkle_paths ?? sp.privateMerklePaths,
-            publicBytes32: sp.public_bytes32 ?? sp.publicBytes32,
-            publicU128s: sp.public_u128s ?? sp.publicU128s,
-            publicU64s: sp.public_u64s ?? sp.publicU64s,
-            gasLimit,
-            scoped: sp.scoped !== false,
-            attachedValue: attached,
-          },
-          l1Spends: spends,
-          l1AnchorRoot: anchorRoot,
-          chainId: identity.chainId,
-          genesisHash: identity.genesisHash,
-        });
-        env = built.envelope;
-        verifierIdHex = built.verifierIdHex;
-        codeHash = built.codeHash;
+        if (redeemRes.asset) void autoAddFrc34Token(targetNet, redeemRes.asset);
+        result = {
+          tx_hashes: redeemRes.tx_hashes,
+          tx_hash: redeemRes.tx_hashes[redeemRes.tx_hashes.length - 1] || "",
+          asset: redeemRes.asset,
+          amount_base_units: redeemRes.amount_base_units,
+        };
       } else {
-        throw new Error(`Unsupported fort_proveAndCallL2 action_type: ${actionType}`);
+        const fee = fortShieldedCallFee(gasLimit);
+        const chosen = selectFortNotesForSpend(notes, attached + fee);
+        const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+          targetNet,
+          chosen,
+          finality,
+          commitments
+        );
+
+        let env;
+        let verifierIdHex = "";
+        let codeHash = "";
+        let extraRes: Record<string, unknown> = {};
+        if (actionType === "frc34_transfer") {
+          env = await buildFrc34ShieldedTransferEnvelope({
+            network: targetNet,
+            account: activeAccount.fortitude,
+            contractAddress,
+            recipientShieldedAddress: String(sp.recipient),
+            amount: BigInt(String(sp.amount_base_units ?? sp.amount ?? "0")),
+            l1Spends: spends,
+            l1AnchorRoot: anchorRoot,
+            chainId: identity.chainId,
+            genesisHash: identity.genesisHash,
+          });
+        } else if (actionType === "frc34_mint") {
+          const built = await buildFrc34MintEnvelope({
+            network: targetNet,
+            account: activeAccount.fortitude,
+            contractAddress,
+            amount: sp.amount_base_units ?? sp.amount ? BigInt(String(sp.amount_base_units ?? sp.amount)) : undefined,
+            testnetMinterSeedHex: sp.testnet_minter_seed_hex ?? sp.testnetMinterSeedHex,
+            recipientShieldedAddress: sp.recipient ? String(sp.recipient) : undefined,
+            l1Spends: spends,
+            l1AnchorRoot: anchorRoot,
+            chainId: identity.chainId,
+            genesisHash: identity.genesisHash,
+            gasLimit,
+          });
+          env = built.envelope;
+          verifierIdHex = built.verifierIdHex;
+          codeHash = built.codeHash;
+          extraRes = { amount_base_units: built.amount.toString() };
+          void autoAddFrc34Token(targetNet, contractAddress);
+        } else if (actionType === "frc34_deposit_to_escrow") {
+          const built = await buildFrc34DepositToEscrowEnvelope({
+            network: targetNet,
+            account: activeAccount.fortitude,
+            tokenAddress: contractAddress,
+            targetContract: String(sp.target_contract ?? sp.targetContract),
+            depositCommitmentHex: String(sp.deposit_commitment_hex ?? sp.depositCommitmentHex),
+            amount: BigInt(String(sp.amount_base_units ?? sp.amount ?? "0")),
+            l1Spends: spends,
+            l1AnchorRoot: anchorRoot,
+            chainId: identity.chainId,
+            genesisHash: identity.genesisHash,
+            gasLimit,
+          });
+          env = built.envelope;
+          verifierIdHex = built.verifierIdHex;
+          codeHash = built.codeHash;
+        } else if (actionType === "frc34_claim_from_escrow") {
+          const built = await buildFrc34ClaimFromEscrowEnvelope({
+            network: targetNet,
+            account: activeAccount.fortitude,
+            tokenAddress: contractAddress,
+            claimLabel: sp.claim_label ?? sp.claimLabel,
+            origin: peerOrigin,
+            claimSecretHex: sp.claim_secret_hex ?? sp.claimSecretHex,
+            claimNonceHex: sp.claim_nonce_hex ?? sp.claimNonceHex,
+            amount:
+              sp.amount_base_units ?? sp.amount
+                ? BigInt(String(sp.amount_base_units ?? sp.amount))
+                : undefined,
+            l1Spends: spends,
+            l1AnchorRoot: anchorRoot,
+            chainId: identity.chainId,
+            genesisHash: identity.genesisHash,
+            gasLimit,
+          });
+          env = built.envelope;
+          verifierIdHex = built.verifierIdHex;
+          codeHash = built.codeHash;
+          extraRes = { amount_base_units: built.amount.toString() };
+          void autoAddFrc34Token(targetNet, contractAddress);
+        } else if (actionType === "fortswap_claim_to_vault_note") {
+          const built = await buildVaultClaimToNoteEnvelope({
+            network: targetNet,
+            account: activeAccount.fortitude,
+            vaultAddress: contractAddress,
+            claimLabel: sp.claim_label ?? sp.claimLabel,
+            origin: peerOrigin,
+            claimSecretHex: sp.claim_secret_hex ?? sp.claimSecretHex,
+            claimNonceHex: sp.claim_nonce_hex ?? sp.claimNonceHex,
+            l1Spends: spends,
+            l1AnchorRoot: anchorRoot,
+            chainId: identity.chainId,
+            genesisHash: identity.genesisHash,
+            gasLimit,
+          });
+          env = built.envelope;
+          verifierIdHex = built.verifierIdHex;
+          codeHash = built.codeHash;
+          extraRes = {
+            asset: built.assetAddress,
+            amount_base_units: built.amount.toString(),
+          };
+        } else if (actionType === "fortswap_vault_withdraw") {
+          const built = await buildVaultWithdrawEnvelope({
+            network: targetNet,
+            account: activeAccount.fortitude,
+            vaultAddress: contractAddress,
+            assetAddress: String(sp.asset),
+            amount: BigInt(String(sp.amount_base_units ?? sp.amount ?? "0")),
+            recipientOrClaimHex: sp.recipient_or_claim_hex ?? sp.recipientOrClaimHex,
+            l1Spends: spends,
+            l1AnchorRoot: anchorRoot,
+            chainId: identity.chainId,
+            genesisHash: identity.genesisHash,
+            gasLimit,
+          });
+          const sub1 = await submitFortitudeTx(targetNet, built.envelope);
+          let settleTxHash: string | undefined;
+          if (
+            sp.settle_to_wallet === true &&
+            built.assetKind === VAULT_KIND_FRC34_ESCROW &&
+            built.tokenClaim
+          ) {
+            await waitForFortitudeTxReceipt(targetNet, sub1.tx_hash, 60_000, 2_000);
+            const [{ notes: n2, commitments: c2 }, fin2] = await Promise.all([
+              getFortitudeUnspentNotes(targetNet, activeAccount.fortitude),
+              getFortitudeFinalityLatest(targetNet),
+            ]);
+            const sel2 = selectFortNotesForSpend(n2, fortShieldedCallFee(gasLimit));
+            const { anchorRoot: ar2, spends: sp2 } = await fetchFortConsistentMerklePaths(
+              targetNet,
+              sel2,
+              fin2,
+              c2
+            );
+            const settleBuilt = await buildVaultSettleFrc34Envelope({
+              network: targetNet,
+              account: activeAccount.fortitude,
+              tokenAddress: String(sp.asset),
+              claimLabel: built.tokenClaim.claimLabel,
+              claimNonceHex: built.tokenClaim.claimNonceHex,
+              amount: built.amount,
+              l1Spends: sp2,
+              l1AnchorRoot: ar2,
+              chainId: identity.chainId,
+              genesisHash: identity.genesisHash,
+              gasLimit,
+            });
+            const sub2 = await submitFortitudeTx(targetNet, settleBuilt.envelope);
+            settleTxHash = sub2.tx_hash;
+            void autoAddFrc34Token(targetNet, String(sp.asset));
+          }
+          result = {
+            tx_hash: sub1.tx_hash,
+            ...(settleTxHash ? { settle_tx_hash: settleTxHash } : {}),
+            amount_base_units: built.amount.toString(),
+            verifier_id_hex: built.verifierIdHex,
+            code_hash: built.codeHash,
+          };
+          env = null;
+        } else if (actionType === "verified_l2_call") {
+          const built = await buildVerifiedGenericL2CallEnvelope({
+            network: targetNet,
+            account: activeAccount.fortitude,
+            params: {
+              contractAddress,
+              functionName: String(sp.function_name ?? sp.functionName),
+              args: sp.args,
+              calldataPrefixHex:
+                sp.calldata_prefix_hex ?? sp.calldataPrefixHex
+                  ? String(sp.calldata_prefix_hex ?? sp.calldataPrefixHex)
+                  : undefined,
+              calldataSlots: sp.calldata_slots ?? sp.calldataSlots,
+              privateDigests: sp.private_digests ?? sp.privateDigests,
+              privateU128s: sp.private_u128s ?? sp.privateU128s,
+              privateBools: sp.private_bools ?? sp.privateBools,
+              privateMerklePaths: sp.private_merkle_paths ?? sp.privateMerklePaths,
+              publicBytes32: sp.public_bytes32 ?? sp.publicBytes32,
+              publicU128s: sp.public_u128s ?? sp.publicU128s,
+              publicU64s: sp.public_u64s ?? sp.publicU64s,
+              gasLimit,
+              scoped: sp.scoped !== false,
+              attachedValue: attached,
+              origin: peerOrigin,
+            },
+            l1Spends: spends,
+            l1AnchorRoot: anchorRoot,
+            chainId: identity.chainId,
+            genesisHash: identity.genesisHash,
+          });
+          env = built.envelope;
+          verifierIdHex = built.verifierIdHex;
+          codeHash = built.codeHash;
+          extraRes = { public_inputs: built.publicInputs };
+        } else {
+          throw new Error(`Unsupported fort_proveAndCallL2 action_type: ${actionType}`);
+        }
+        if (env) {
+          const submitted = await submitFortitudeTx(targetNet, env);
+          result = {
+            tx_hash: submitted.tx_hash,
+            verifier_id_hex: verifierIdHex,
+            code_hash: codeHash,
+            ...extraRes,
+          };
+        }
       }
-      const submitted = await submitFortitudeTx(targetNet, env);
-      result = {
-        tx_hash: submitted.tx_hash,
-        verifier_id_hex: verifierIdHex,
-        code_hash: codeHash,
-      };
     } else {
       throw new Error(`Unsupported WalletConnect method: ${req.method}`);
     }
@@ -1554,6 +2058,10 @@ export const App: React.FC = () => {
         }}
         onAuthorizeAction={authorizeDestructiveAction}
         onLock={() => lockWallet("Honeypot locked.")}
+        onSaveClaims={persistSavedClaims}
+        onPersistPendingExit={persistPendingVaultExit}
+        onMarkClaimRedeemed={markClaimRedeemed}
+        onAutoAddToken={autoAddFrc34Token}
         onRecordActivity={(entry) => {
           void persistPayload((prev) => ({
             ...prev,
@@ -2262,6 +2770,93 @@ export const App: React.FC = () => {
                   );
                 })}
               </div>
+
+              {activeNetwork.kind === "fortitude" &&
+                (() => {
+                  const openClaims = (session.payload.savedClaims ?? []).filter(
+                    (c) =>
+                      c.chainId === activeNetwork.chainId &&
+                      c.accountId === activeAccount.id &&
+                      !c.redeemedTxHash
+                  );
+                  const pendingExits = (session.payload.pendingVaultExits ?? []).filter(
+                    (e) =>
+                      e.chainId === activeNetwork.chainId &&
+                      e.accountId === activeAccount.id &&
+                      e.step !== "done"
+                  );
+                  if (openClaims.length === 0 && pendingExits.length === 0) return null;
+                  return (
+                    <div className="hp-card-box" style={{ marginTop: 12, fontSize: "0.78rem" }}>
+                      <div className="hp-row" style={{ marginBottom: 8 }}>
+                        <strong style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <Shield size={14} color="#9340ff" />
+                          Open Shielded Claims &amp; Exits ({openClaims.length + pendingExits.length})
+                        </strong>
+                        <span className="hp-badge purple">Seed-Recoverable</span>
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        {pendingExits.map((ex) => (
+                          <div
+                            key={ex.id}
+                            style={{
+                              padding: "8px 10px",
+                              borderRadius: 8,
+                              background: "rgba(245, 166, 35, 0.08)",
+                              border: "1px solid rgba(245, 166, 35, 0.3)",
+                            }}
+                          >
+                            <div className="hp-row" style={{ marginBottom: 4 }}>
+                              <strong>Resume Exit: {ex.claimLabel}</strong>
+                              <span className="hp-badge">{ex.step}</span>
+                            </div>
+                            <div className="hp-muted hp-mono" style={{ fontSize: "0.69rem", wordBreak: "break-all" }}>
+                              Vault: {ex.vaultAddress}
+                            </div>
+                            <button
+                              className="hp-btn-primary"
+                              style={{ marginTop: 8, padding: "6px 10px", fontSize: "0.76rem" }}
+                              disabled={redeemingClaimId !== null}
+                              onClick={() => void handleResumePendingExitInWallet(ex)}
+                            >
+                              {redeemingClaimId === ex.id ? "Resuming..." : "Resume Exit in Wallet"}
+                            </button>
+                          </div>
+                        ))}
+                        {openClaims.map((cl) => (
+                          <div
+                            key={cl.id}
+                            style={{
+                              padding: "8px 10px",
+                              borderRadius: 8,
+                              background: "rgba(147, 64, 255, 0.06)",
+                            }}
+                          >
+                            <div className="hp-row" style={{ marginBottom: 3 }}>
+                              <strong>{cl.claimLabel}</strong>
+                              {cl.origin && (
+                                <span className="hp-muted" style={{ fontSize: "0.68rem" }}>
+                                  {cl.origin}
+                                </span>
+                              )}
+                            </div>
+                            <div className="hp-muted hp-mono" style={{ fontSize: "0.68rem", wordBreak: "break-all" }}>
+                              Commitment: 0x{cl.claimCommitmentHex.slice(0, 20)}…
+                            </div>
+                            <button
+                              className="hp-btn-secondary"
+                              style={{ marginTop: 6, padding: "5px 10px", fontSize: "0.74rem" }}
+                              disabled={redeemingClaimId !== null}
+                              onClick={() => void handleRedeemSavedClaimInWallet(cl)}
+                            >
+                              {redeemingClaimId === cl.id ? "Redeeming..." : "Redeem Claim"}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
             </>
           )}
 
@@ -2756,6 +3351,7 @@ export const App: React.FC = () => {
             setShowWcModal(false);
           }}
           onDisconnect={async (topic) => {
+            balanceConsentRef.current.delete(topic);
             await wcRef.current?.disconnectSession(topic);
             flash("Disconnected WalletConnect session.");
           }}
@@ -2867,6 +3463,9 @@ export const App: React.FC = () => {
           account={activeAccount}
           activeNetwork={activeNetwork}
           allNetworks={allNetworks}
+          initialGrantedBalanceKeys={Array.from(
+            balanceConsentRef.current.get(wcRequest.sessionTopic)?.granted ?? []
+          )}
           onConfirm={handleConfirmWcRequest}
           onReject={async () => {
             const rejectedId = wcRequest.id;

@@ -11,7 +11,7 @@
  * - Live on-chain `code_hash` MUST match Fortscan's `code_hash` and `onchain_matched === true`.
  */
 
-import type { CompiledForlicaCircuitJson } from "libfortitude";
+import type { CompiledForlicaCircuitJson, Fip4ContractAbi } from "libfortitude";
 import type { NetworkConfig } from "./networks";
 
 export interface VerifiedContractCircuits {
@@ -20,6 +20,7 @@ export interface VerifiedContractCircuits {
   codeHash: string;
   contractName: string | null;
   forcVersion: string | null;
+  abi: Fip4ContractAbi | null;
   circuits: CompiledForlicaCircuitJson[];
   fetchedAtMs: number;
 }
@@ -29,6 +30,7 @@ export interface ResolvedCircuit {
   source: "fortscan-verified" | "bundled";
   codeHash?: string;
   contractName?: string | null;
+  abi?: Fip4ContractAbi | null;
 }
 
 const verifiedCache = new Map<string, VerifiedContractCircuits>();
@@ -125,6 +127,15 @@ export async function fetchVerifiedContractCircuits(
       Boolean(c.program)
   );
 
+  let parsedAbi: Fip4ContractAbi | null = null;
+  if (data.abi && typeof data.abi === "object") {
+    if (Array.isArray(data.abi)) {
+      parsedAbi = { entries: data.abi };
+    } else if (Array.isArray(data.abi.entries)) {
+      parsedAbi = data.abi as Fip4ContractAbi;
+    }
+  }
+
   const entry: VerifiedContractCircuits = {
     contractAddress: addr,
     chainId: network.chainId,
@@ -136,6 +147,7 @@ export async function fetchVerifiedContractCircuits(
           ? data.abi.contract
           : null,
     forcVersion: typeof data.forc_version === "string" ? data.forc_version : null,
+    abi: parsedAbi,
     circuits,
     fetchedAtMs: Date.now(),
   };
@@ -166,6 +178,7 @@ export async function resolveVerifiedCircuit(
         source: "fortscan-verified",
         codeHash: verified.codeHash,
         contractName: verified.contractName,
+        abi: verified.abi,
       };
     }
   }
@@ -180,6 +193,7 @@ export async function resolveVerifiedCircuit(
         source: "bundled",
         codeHash: verified?.codeHash,
         contractName: verified?.contractName,
+        abi: verified?.abi ?? null,
       };
     }
   }

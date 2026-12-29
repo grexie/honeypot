@@ -1,0 +1,852 @@
+{
+  "compiler": "forc 0.8.4",
+  "contract": "FortSwapV2Router",
+  "interface_ids": [
+    [
+      "IFRC165",
+      "0x80ada41b"
+    ],
+    [
+      "IFRC20Receiver",
+      "0xc603f90f"
+    ]
+  ],
+  "entries": [
+    {
+      "kind": "constructor",
+      "name": "init",
+      "signature": "init(tag32,tag32,tag32)",
+      "selector": "0x00000000",
+      "inputs": [
+        {
+          "name": "_factory",
+          "type": "tag32"
+        },
+        {
+          "name": "_vault",
+          "type": "tag32"
+        },
+        {
+          "name": "_wfort",
+          "type": "tag32"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "factory",
+      "signature": "factory()",
+      "selector": "0x2dee5f58",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "tag32"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "vault",
+      "signature": "vault()",
+      "selector": "0xdf676670",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "tag32"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "wfort",
+      "signature": "wfort()",
+      "selector": "0xa0e2c41a",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "tag32"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "userCredit",
+      "signature": "userCredit(tag32,tag32)",
+      "selector": "0x1d4d42db",
+      "inputs": [
+        {
+          "name": "key0",
+          "type": "tag32"
+        },
+        {
+          "name": "key1",
+          "type": "tag32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "userLpCredit",
+      "signature": "userLpCredit(tag32,tag32)",
+      "selector": "0x8a2b3774",
+      "inputs": [
+        {
+          "name": "key0",
+          "type": "tag32"
+        },
+        {
+          "name": "key1",
+          "type": "tag32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "usedTagProofNullifier",
+      "signature": "usedTagProofNullifier(bytes32)",
+      "selector": "0x25c5f2d7",
+      "inputs": [
+        {
+          "name": "key0",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "WFORT",
+      "signature": "WFORT()",
+      "selector": "0x49d0ed48",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "tag32"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "quote",
+      "signature": "quote(uint256,uint256,uint256)",
+      "selector": "0xd42ab7a8",
+      "inputs": [
+        {
+          "name": "amountA",
+          "type": "uint256"
+        },
+        {
+          "name": "reserveA",
+          "type": "uint256"
+        },
+        {
+          "name": "reserveB",
+          "type": "uint256"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "mutability": "pure"
+    },
+    {
+      "kind": "function",
+      "name": "getAmountOut",
+      "signature": "getAmountOut(uint256,uint256,uint256)",
+      "selector": "0x853a50bd",
+      "inputs": [
+        {
+          "name": "amountIn",
+          "type": "uint256"
+        },
+        {
+          "name": "reserveIn",
+          "type": "uint256"
+        },
+        {
+          "name": "reserveOut",
+          "type": "uint256"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "mutability": "pure"
+    },
+    {
+      "kind": "function",
+      "name": "depositCommitmentFor",
+      "signature": "depositCommitmentFor(tag32,bytes32)",
+      "selector": "0x9c8efb35",
+      "inputs": [
+        {
+          "name": "user",
+          "type": "tag32"
+        },
+        {
+          "name": "nonce",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "onFRC20Received",
+      "signature": "onFRC20Received(tag32,uint256,bytes)",
+      "selector": "0xc603f90f",
+      "inputs": [
+        {
+          "name": "from",
+          "type": "tag32"
+        },
+        {
+          "name": "amount",
+          "type": "uint256"
+        },
+        {
+          "name": "data",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes4"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "shielded_function",
+      "name": "depositFRC20WithTagProof",
+      "signature": "depositFRC20WithTagProof(tag32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes)",
+      "selector": "0x28a6675e",
+      "inputs": [
+        {
+          "name": "asset",
+          "type": "tag32"
+        },
+        {
+          "name": "assetHash",
+          "type": "bytes32"
+        },
+        {
+          "name": "tokenOwnerTag",
+          "type": "bytes32"
+        },
+        {
+          "name": "zeroSalt",
+          "type": "bytes32"
+        },
+        {
+          "name": "routerHash",
+          "type": "bytes32"
+        },
+        {
+          "name": "beneficiaryHash",
+          "type": "bytes32"
+        },
+        {
+          "name": "depositNonce",
+          "type": "bytes32"
+        },
+        {
+          "name": "depositNf",
+          "type": "bytes32"
+        },
+        {
+          "name": "amount",
+          "type": "uint128"
+        },
+        {
+          "name": "zkProof",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "depositFRC34Escrow",
+      "signature": "depositFRC34Escrow(tag32,uint128,bytes32)",
+      "selector": "0x28874eb8",
+      "inputs": [
+        {
+          "name": "asset",
+          "type": "tag32"
+        },
+        {
+          "name": "amount",
+          "type": "uint128"
+        },
+        {
+          "name": "depositNonce",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "withdrawCredit",
+      "signature": "withdrawCredit(tag32,uint128,tag32)",
+      "selector": "0x61c1a0d3",
+      "inputs": [
+        {
+          "name": "asset",
+          "type": "tag32"
+        },
+        {
+          "name": "amount",
+          "type": "uint128"
+        },
+        {
+          "name": "recipient",
+          "type": "tag32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "withdrawCreditToClaim",
+      "signature": "withdrawCreditToClaim(tag32,uint128,bytes32)",
+      "selector": "0x2ec050f3",
+      "inputs": [
+        {
+          "name": "asset",
+          "type": "tag32"
+        },
+        {
+          "name": "amount",
+          "type": "uint128"
+        },
+        {
+          "name": "claimCommitment",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "withdrawCreditAsFORT",
+      "signature": "withdrawCreditAsFORT(uint128,bytes)",
+      "selector": "0x8c5eb85d",
+      "inputs": [
+        {
+          "name": "amount",
+          "type": "uint128"
+        },
+        {
+          "name": "sealedEnvelope",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "addLiquidity",
+      "signature": "addLiquidity(tag32,tag32,uint256,uint256,uint256,uint256,tag32,u64)",
+      "selector": "0xfdbea032",
+      "inputs": [
+        {
+          "name": "tokenA",
+          "type": "tag32"
+        },
+        {
+          "name": "tokenB",
+          "type": "tag32"
+        },
+        {
+          "name": "amountADesired",
+          "type": "uint256"
+        },
+        {
+          "name": "amountBDesired",
+          "type": "uint256"
+        },
+        {
+          "name": "amountAMin",
+          "type": "uint256"
+        },
+        {
+          "name": "amountBMin",
+          "type": "uint256"
+        },
+        {
+          "name": "to",
+          "type": "tag32"
+        },
+        {
+          "name": "deadlineMs",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(uint256,uint256,uint256)"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "addLiquidityFORT",
+      "signature": "addLiquidityFORT(tag32,uint256,uint256,uint256,uint256,u64)",
+      "selector": "0x55f11f44",
+      "inputs": [
+        {
+          "name": "token",
+          "type": "tag32"
+        },
+        {
+          "name": "amountFORT",
+          "type": "uint256"
+        },
+        {
+          "name": "amountToken",
+          "type": "uint256"
+        },
+        {
+          "name": "minFORT",
+          "type": "uint256"
+        },
+        {
+          "name": "minToken",
+          "type": "uint256"
+        },
+        {
+          "name": "deadlineMs",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(uint256,uint256,uint256)"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "removeLiquidity",
+      "signature": "removeLiquidity(tag32,tag32,uint256,uint256,uint256,tag32,tag32,u64)",
+      "selector": "0x47a8640d",
+      "inputs": [
+        {
+          "name": "tokenA",
+          "type": "tag32"
+        },
+        {
+          "name": "tokenB",
+          "type": "tag32"
+        },
+        {
+          "name": "liquidity",
+          "type": "uint256"
+        },
+        {
+          "name": "amountAMin",
+          "type": "uint256"
+        },
+        {
+          "name": "amountBMin",
+          "type": "uint256"
+        },
+        {
+          "name": "toA",
+          "type": "tag32"
+        },
+        {
+          "name": "toB",
+          "type": "tag32"
+        },
+        {
+          "name": "deadlineMs",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(uint256,uint256)"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "removeLiquidityToClaims",
+      "signature": "removeLiquidityToClaims(tag32,tag32,uint256,uint256,uint256,bytes32,bytes32,u64)",
+      "selector": "0x347cca40",
+      "inputs": [
+        {
+          "name": "a",
+          "type": "tag32"
+        },
+        {
+          "name": "b",
+          "type": "tag32"
+        },
+        {
+          "name": "lp",
+          "type": "uint256"
+        },
+        {
+          "name": "minA",
+          "type": "uint256"
+        },
+        {
+          "name": "minB",
+          "type": "uint256"
+        },
+        {
+          "name": "toOrClaimA",
+          "type": "bytes32"
+        },
+        {
+          "name": "toOrClaimB",
+          "type": "bytes32"
+        },
+        {
+          "name": "deadlineMs",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(uint256,uint256)"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "removeLiquidityFORT",
+      "signature": "removeLiquidityFORT(tag32,uint256,uint256,uint256,tag32,uint256,bytes,u64)",
+      "selector": "0xe8c66cc2",
+      "inputs": [
+        {
+          "name": "token",
+          "type": "tag32"
+        },
+        {
+          "name": "lp",
+          "type": "uint256"
+        },
+        {
+          "name": "minToken",
+          "type": "uint256"
+        },
+        {
+          "name": "minFORT",
+          "type": "uint256"
+        },
+        {
+          "name": "toToken",
+          "type": "tag32"
+        },
+        {
+          "name": "payoutFORT",
+          "type": "uint256"
+        },
+        {
+          "name": "sealedEnvelope",
+          "type": "bytes"
+        },
+        {
+          "name": "deadlineMs",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(uint256,uint256)"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "swapExactTokensForTokens",
+      "signature": "swapExactTokensForTokens(uint256,uint256,tag32,tag32,tag32,u64)",
+      "selector": "0x7d3070ae",
+      "inputs": [
+        {
+          "name": "amountIn",
+          "type": "uint256"
+        },
+        {
+          "name": "amountOutMin",
+          "type": "uint256"
+        },
+        {
+          "name": "tokenIn",
+          "type": "tag32"
+        },
+        {
+          "name": "tokenOut",
+          "type": "tag32"
+        },
+        {
+          "name": "to",
+          "type": "tag32"
+        },
+        {
+          "name": "deadlineMs",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "swapExactTokensForFORT",
+      "signature": "swapExactTokensForFORT(uint256,uint256,tag32,uint256,bytes,u64)",
+      "selector": "0x5841c1f8",
+      "inputs": [
+        {
+          "name": "amountIn",
+          "type": "uint256"
+        },
+        {
+          "name": "minOutFORT",
+          "type": "uint256"
+        },
+        {
+          "name": "tokenIn",
+          "type": "tag32"
+        },
+        {
+          "name": "payoutFORT",
+          "type": "uint256"
+        },
+        {
+          "name": "sealedEnvelope",
+          "type": "bytes"
+        },
+        {
+          "name": "deadlineMs",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "swapExactTokensToShieldedClaim",
+      "signature": "swapExactTokensToShieldedClaim(uint256,uint256,tag32,tag32,bytes32,u64)",
+      "selector": "0x8b4f12a4",
+      "inputs": [
+        {
+          "name": "amountIn",
+          "type": "uint256"
+        },
+        {
+          "name": "amountOutMin",
+          "type": "uint256"
+        },
+        {
+          "name": "tokenIn",
+          "type": "tag32"
+        },
+        {
+          "name": "tokenOut",
+          "type": "tag32"
+        },
+        {
+          "name": "claimCommitment",
+          "type": "bytes32"
+        },
+        {
+          "name": "deadlineMs",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "swapExactTokensToTokenClaim",
+      "signature": "swapExactTokensToTokenClaim(uint256,uint256,tag32,tag32,bytes32,u64)",
+      "selector": "0x09c3b808",
+      "inputs": [
+        {
+          "name": "amountIn",
+          "type": "uint256"
+        },
+        {
+          "name": "minOut",
+          "type": "uint256"
+        },
+        {
+          "name": "tokenIn",
+          "type": "tag32"
+        },
+        {
+          "name": "tokenOut",
+          "type": "tag32"
+        },
+        {
+          "name": "claim",
+          "type": "bytes32"
+        },
+        {
+          "name": "deadlineMs",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "supportsInterface",
+      "signature": "supportsInterface(bytes4)",
+      "selector": "0x80ada41b",
+      "inputs": [
+        {
+          "name": "interfaceId",
+          "type": "bytes4"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    }
+  ],
+  "circuits": [
+    {
+      "function_name": "depositFRC20WithTagProof",
+      "signature": "depositFRC20WithTagProof(tag32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes)",
+      "selector": "0x28a6675e",
+      "verifier_id": "0x1ad1c282545a687f47493c7512e318a5c1725db23084343fd4c47b9d69ba1bb6",
+      "descriptor_hex": "0x46544c324453303108080100e821fe3ea7c7ae547baa4fb3ad7ae223c2cc4c9ae5b4e17779f09e1656b25f008a765f15a4d4f1376bbbd060fd1055295e05af1f4f9dd162158ea46964a5707e317a1571b36a6377a326521e8348985911734f21bbf6b41f2508c745eba2ba51bb04435f262c9e64341b9119b70d4e12b1703024259e1e0c44fd9a669e544d17013552092d89514f86a3533a6af9152c5e43343d57afab03e5f766122d3ff973bf30cd10fca2030aa732eb420ef49a4771244c7b9e5e0d3a397ac43b29c3d34f27a308300c348179c90ea73ce4505917cf215510aacbf846ac4c5f328f15fc198ed5f201e035f843fbd393587614c615d8f00e1e9da511036ed91a5cb87dff659251324e15e13031c9bbbd2b71bc0d7a56ee7d7dfe9ddd7307d6545a35d6a12a51c1c86416327a4956227307abafaf2cf9419a366d696f430bd09247a3dfc13173d5bc11d326c44ee5dd7179b33118146536d1253387fb2b98f7a4437dbc9217f8b3fa5cb605802cf9af2245a34f7c367b53fa5412aa0719884df676795bc2274a5ae940980da20e6d3abd54969c06302c05562b5d7a161bdc04d675a1a8503c594b6950e1cc2554ff30c374a045ae661753035a38bf7063cff14b46752ef9628ecb27558caae943ef9dc2692c8dd63c8e0b0f788af8245b8865450b7e43e81866997a440b04c42d6533d9418977697a6614210aadca26111a8e2d335128c1183a1e6a35ee5a6b5e5cd52a61c5779f750055d8113abc70227303045d7807934d",
+      "log_rows": 8,
+      "proof_weight": 1,
+      "num_public_blocks": 8,
+      "public_bindings": [
+        "digest:assetHash",
+        "digest:zeroSalt",
+        "digest:tokenOwnerTag",
+        "digest:depositNf",
+        "digest:depositNonce",
+        "digest:routerHash",
+        "digest:beneficiaryHash",
+        "u128:amount"
+      ],
+      "private_params": [
+        {
+          "name": "spendSk",
+          "type": "bytes32"
+        }
+      ]
+    }
+  ]
+}

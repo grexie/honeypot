@@ -221,6 +221,23 @@ function parseTxDataBytes(raw: unknown): Uint8Array | null {
   return null;
 }
 
+export interface FortDerivedSlotSpec {
+  byte_offset: number;
+  claim?: {
+    contract_address: string;
+    claim_label: string;
+    claim_nonce_hex?: string;
+  };
+  scoped_tag_contract?: string;
+}
+
+export interface FortPayoutSlotSpec {
+  byte_offset: number;
+  encoding: "fip115_sealed";
+  amount_base_units: bigint;
+  memo?: string;
+}
+
 export type FortSignTxValidationResult =
   | {
       ok: true;
@@ -233,6 +250,8 @@ export type FortSignTxValidationResult =
       gasLimit: number;
       sponsored: boolean;
       sponsorUrl?: string;
+      derivedSlots?: FortDerivedSlotSpec[];
+      payoutSlots?: FortPayoutSlotSpec[];
     }
   | {
       ok: false;
@@ -519,6 +538,105 @@ export function validateFortSignTransactionRequest(input: {
     sponsorUrl = checked.url;
   }
 
+  // Validate optional B2 `derived_slots` & B8 `payout_slots` (strict bounds & non-overlapping ranges)
+  const occupiedRanges: Array<[number, number]> = [];
+  const checkSlotRange = (start: number, len: number, label: string): string | null => {
+    if (!Number.isSafeInteger(start) || start < 4 || start + len > dataBytes.length) {
+      return `${label} byte_offset (${start}) + ${len} out of calldata bounds (${dataBytes.length} bytes).`;
+    }
+    const end = start + len;
+    for (const [s, e] of occupiedRanges) {
+      if (start < e && s < end) {
+        return `${label} at offset ${start} overlaps another slot [${s}, ${e}).`;
+      }
+    }
+    occupiedRanges.push([start, end]);
+    return null;
+  };
+
+  let derivedSlots: FortDerivedSlotSpec[] | undefined;
+  const rawDerived = tx.derived_slots ?? tx.derivedSlots;
+  if (rawDerived !== undefined && rawDerived !== null) {
+    if (!Array.isArray(rawDerived) || rawDerived.length > 16) {
+      return { ok: false, code: -32602, error: "derived_slots must be an array of at most 16 entries." };
+    }
+    derivedSlots = [];
+    for (let i = 0; i < rawDerived.length; i++) {
+      const s = rawDerived[i] as Record<string, unknown>;
+      if (!s || typeof s !== "object") {
+        return { ok: false, code: -32602, error: `derived_slots[${i}] must be an object.` };
+      }
+      const off = Number(s.byte_offset);
+      const err = checkSlotRange(off, 32, `derived_slots[${i}]`);
+      if (err) return { ok: false, code: -32602, error: err };
+      if (s.claim && typeof s.claim === "object") {
+        const c = s.claim as Record<string, unknown>;
+        const addr = typeof c.contract_address === "string" ? c.contract_address.trim() : "";
+        const label = typeof c.claim_label === "string" ? c.claim_label.trim() : "";
+        const nonceHex =
+          typeof c.claim_nonce_hex === "string" && c.claim_nonce_hex.trim()
+            ? c.claim_nonce_hex.trim().replace(/^0x/i, "").toLowerCase()
+            : undefined;
+        if (!/^fort1[a-z0-9]{58}$/.test(addr)) {
+          return { ok: false, code: -32602, error: `derived_slots[${i}].claim.contract_address must be a valid fort1... address.` };
+        }
+        if (!label || label.length > 128) {
+          return { ok: false, code: -32602, error: `derived_slots[${i}].claim.claim_label must be 1..=128 characters.` };
+        }
+        if (nonceHex && !/^[0-9a-f]{64}$/.test(nonceHex)) {
+          return { ok: false, code: -32602, error: `derived_slots[${i}].claim.claim_nonce_hex must be 64 hex chars.` };
+        }
+        derivedSlots.push({
+          byte_offset: off,
+          claim: { contract_address: addr, claim_label: label, ...(nonceHex ? { claim_nonce_hex: nonceHex } : {}) },
+        });
+      } else if (typeof s.scoped_tag_contract === "string" && /^fort1[a-z0-9]{58}$/.test(s.scoped_tag_contract.trim())) {
+        derivedSlots.push({ byte_offset: off, scoped_tag_contract: s.scoped_tag_contract.trim() });
+      } else {
+        return {
+          ok: false,
+          code: -32602,
+          error: `derived_slots[${i}] must specify claim: { contract_address, claim_label } or scoped_tag_contract.`,
+        };
+      }
+    }
+  }
+
+  let payoutSlots: FortPayoutSlotSpec[] | undefined;
+  const rawPayout = tx.payout_slots ?? tx.payoutSlots;
+  if (rawPayout !== undefined && rawPayout !== null) {
+    if (!Array.isArray(rawPayout) || rawPayout.length > 4) {
+      return { ok: false, code: -32602, error: "payout_slots must be an array of at most 4 entries." };
+    }
+    payoutSlots = [];
+    for (let i = 0; i < rawPayout.length; i++) {
+      const s = rawPayout[i] as Record<string, unknown>;
+      if (!s || typeof s !== "object") {
+        return { ok: false, code: -32602, error: `payout_slots[${i}] must be an object.` };
+      }
+      if (s.encoding !== "fip115_sealed") {
+        return { ok: false, code: -32602, error: `payout_slots[${i}].encoding must be "fip115_sealed".` };
+      }
+      const off = Number(s.byte_offset);
+      const err = checkSlotRange(off, 1332, `payout_slots[${i}]`);
+      if (err) return { ok: false, code: -32602, error: err };
+      const amt = parseNonNegativeBigInt(s.amount_base_units);
+      if (amt === null || amt <= 0n || amt > (1n << 128n) - 1n) {
+        return {
+          ok: false,
+          code: -32602,
+          error: `payout_slots[${i}].amount_base_units must be a positive u128 integer.`,
+        };
+      }
+      payoutSlots.push({
+        byte_offset: off,
+        encoding: "fip115_sealed",
+        amount_base_units: amt,
+        ...(typeof s.memo === "string" && s.memo ? { memo: s.memo.slice(0, 64) } : {}),
+      });
+    }
+  }
+
   return {
     ok: true,
     network: targetNet,
@@ -530,6 +648,8 @@ export function validateFortSignTransactionRequest(input: {
     gasLimit,
     sponsored,
     ...(sponsorUrl ? { sponsorUrl } : {}),
+    ...(derivedSlots?.length ? { derivedSlots } : {}),
+    ...(payoutSlots?.length ? { payoutSlots } : {}),
   };
 }
 

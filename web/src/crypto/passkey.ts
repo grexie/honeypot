@@ -127,6 +127,43 @@ export interface VaultPayload {
     iterations: number;
     updatedAt: number;
   };
+  /** Persisted wallet-held shielded claim descriptors (B2: recoverable even if dApp storage is cleared). */
+  savedClaims?: {
+    id: string;
+    chainId: number;
+    accountId: string;
+    contractAddress: string;
+    kind: "vault" | "frc34";
+    origin?: string;
+    claimLabel: string;
+    scopedLabel: string;
+    domainSepHex: string;
+    claimNonceHex: string;
+    claimCommitmentHex: string;
+    createdAt: number;
+    redeemedTxHash?: string;
+  }[];
+  /** Resumable multi-step FortSwap Vault claim exits (B3: survives mid-step failures & reloads). */
+  pendingVaultExits?: {
+    id: string;
+    chainId: number;
+    accountId: string;
+    vaultAddress: string;
+    claimLabel: string;
+    scopedLabel: string;
+    claimCommitmentHex: string;
+    claimNonceHex: string;
+    assetAddress?: string;
+    amountBaseUnits?: string;
+    step: "claim_to_note" | "withdraw" | "claim_from_escrow" | "done";
+    claimToNoteTxHash?: string;
+    withdrawTxHash?: string;
+    tokenClaimLabel?: string;
+    tokenClaimNonceHex?: string;
+    tokenClaimCommitmentHex?: string;
+    settleTxHash?: string;
+    updatedAt: number;
+  }[];
   activity: {
     id: string;
     ts: number;

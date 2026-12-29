@@ -3,7 +3,14 @@ import { AlertTriangle, Check, ExternalLink, Link2, Lock, ShieldCheck, Trash2, X
 import { bytesToHex, hexToBytes, type DerivedWalletAccount } from "../crypto/bip";
 import { formatTokenBalance } from "../crypto/evm";
 import { decodeU256Le, fip4Selector } from "../crypto/fortitude";
-import { decodePermitCallbackPreview } from "../services/l2Prover";
+import {
+  decodePermitCallbackPreview,
+  inspectL2RequestForSpendAuthority,
+} from "../services/l2Prover";
+import {
+  normalizeShieldedBalanceRequests,
+  shieldedBalanceConsentKey,
+} from "../services/shieldedActions";
 import type { NetworkConfig } from "../services/networks";
 import {
   normalizeGenesisHash,
@@ -326,7 +333,8 @@ interface WcRequestModalProps {
   account: DerivedWalletAccount;
   activeNetwork?: NetworkConfig;
   allNetworks?: NetworkConfig[];
-  onConfirm: () => Promise<void>;
+  initialGrantedBalanceKeys?: string[];
+  onConfirm: (options?: { consentedBalanceKeys?: string[] }) => Promise<void>;
   onReject: () => Promise<void>;
 }
 
@@ -526,6 +534,7 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
   account,
   activeNetwork,
   allNetworks,
+  initialGrantedBalanceKeys,
   onConfirm,
   onReject,
 }) => {
@@ -540,6 +549,35 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
   const isFortSignMsg = request.method === "fort_signMessage";
   const isFortScopedPermit = request.method === "fort_signScopedPermit";
   const isFortProveL2 = request.method === "fort_proveAndCallL2";
+  const isFortClaimCommitment = request.method === "fort_getClaimCommitment";
+  const isFortShieldedBalance = request.method === "fort_getShieldedBalance";
+
+  const claimCommReqObj =
+    isFortClaimCommitment && request.params[0] && typeof request.params[0] === "object"
+      ? (request.params[0] as Record<string, unknown>)
+      : null;
+
+  const parsedBalanceReq = (() => {
+    if (!isFortShieldedBalance) return null;
+    try {
+      return normalizeShieldedBalanceRequests(request.params[0]);
+    } catch {
+      return null;
+    }
+  })();
+
+  // B5: Per-contract balance consent ALWAYS defaults to OFF (unchecked) unless already granted in this session
+  const [selectedBalanceKeys, setSelectedBalanceKeys] = useState<Record<string, boolean>>(() => {
+    const init: Record<string, boolean> = {};
+    const preGranted = new Set(initialGrantedBalanceKeys ?? []);
+    if (parsedBalanceReq) {
+      for (const item of parsedBalanceReq.requests) {
+        const k = shieldedBalanceConsentKey(item);
+        init[k] = preGranted.has(k);
+      }
+    }
+    return init;
+  });
   const permitReqObj =
     isFortScopedPermit && request.params[0] && typeof request.params[0] === "object"
       ? (request.params[0] as Record<string, unknown>)
@@ -896,6 +934,101 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
             </div>
           )}
 
+          {isFortClaimCommitment && claimCommReqObj && (
+            <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
+              <div className="hp-label">Derive Wallet Claim Commitment (B2)</div>
+              <div className="hp-row" style={{ marginBottom: 4 }}>
+                <span className="hp-muted">Contract</span>
+                <span className="hp-mono" style={{ wordBreak: "break-all" }}>
+                  {String(claimCommReqObj.contract_address ?? claimCommReqObj.contractAddress ?? "missing")}
+                </span>
+              </div>
+              <div className="hp-row" style={{ marginBottom: 4 }}>
+                <span className="hp-muted">Claim Label</span>
+                <span className="hp-mono" style={{ fontWeight: 700 }}>
+                  {String(claimCommReqObj.claim_label ?? claimCommReqObj.claimLabel ?? "missing")}
+                </span>
+              </div>
+              {typeof (claimCommReqObj.claim_nonce_hex ?? claimCommReqObj.claimNonceHex) === "string" && (
+                <div style={{ marginBottom: 4 }}>
+                  <div className="hp-muted">Explicit Nonce</div>
+                  <div className="hp-mono" style={{ wordBreak: "break-all" }}>
+                    {String(claimCommReqObj.claim_nonce_hex ?? claimCommReqObj.claimNonceHex)}
+                  </div>
+                </div>
+              )}
+              <div className="hp-alert" style={{ marginBottom: 0, marginTop: 6, fontSize: "0.73rem" }}>
+                <ShieldCheck size={12} style={{ display: "inline", marginRight: 5 }} />
+                Only the public 32-byte commitment and nonce are returned. Your claim secret stays
+                in Honeypot RAM and the label is namespaced to <code>{request.peer.url || request.peer.name}</code>.
+              </div>
+            </div>
+          )}
+
+          {isFortShieldedBalance && parsedBalanceReq && (
+            <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
+              <div className="hp-label">
+                Consent-Gated Shielded Balance Read ({parsedBalanceReq.mode === "sufficient" ? "Sufficiency Check Only" : "Balance Disclosure"})
+              </div>
+              <div className="hp-muted" style={{ fontSize: "0.72rem", marginBottom: 8 }}>
+                Select ONLY the contracts you want <strong>{request.peer.name}</strong> to read for
+                this session. All items default to <strong>off</strong>. Zero note IDs or nullifiers are shared.
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {parsedBalanceReq.requests.map((item, idx) => {
+                  const k = shieldedBalanceConsentKey(item);
+                  return (
+                    <label
+                      key={`${k}-${idx}`}
+                      style={{
+                        display: "flex",
+                        alignItems: "flex-start",
+                        gap: 8,
+                        cursor: "pointer",
+                        padding: "6px 8px",
+                        borderRadius: 6,
+                        background: "rgba(147, 64, 255, 0.06)",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={Boolean(selectedBalanceKeys[k])}
+                        onChange={(e) =>
+                          setSelectedBalanceKeys((prev) => ({ ...prev, [k]: e.target.checked }))
+                        }
+                        style={{ accentColor: "#9340ff", marginTop: 2 }}
+                      />
+                      <div style={{ flex: 1 }}>
+                        <div style={{ fontWeight: 700, fontSize: "0.74rem" }}>
+                          {item.kind === "native_fort"
+                            ? "Native Shielded FORT"
+                            : item.kind === "fortswap_vault"
+                              ? "FortSwap ShieldedAssetVault Notes"
+                              : "Private FRC-34 Token"}
+                        </div>
+                        {item.contract_address && (
+                          <div className="hp-mono" style={{ fontSize: "0.69rem", wordBreak: "break-all" }}>
+                            Contract: {item.contract_address}
+                          </div>
+                        )}
+                        {item.asset && (
+                          <div className="hp-mono" style={{ fontSize: "0.69rem", wordBreak: "break-all" }}>
+                            Asset: {item.asset}
+                          </div>
+                        )}
+                        {parsedBalanceReq.mode === "sufficient" && item.amount_base_units && (
+                          <div className="hp-mono" style={{ fontSize: "0.69rem" }}>
+                            Check &ge; {item.amount_base_units} raw
+                          </div>
+                        )}
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {isFortProveL2 && proveL2ReqObj && (
             <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
               <div className="hp-label">Verified Shielded L2 Proving Request</div>
@@ -910,31 +1043,84 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                   {String(proveL2ReqObj.action_type ?? proveL2ReqObj.actionType ?? "unknown")}
                 </span>
               </div>
-              <div className="hp-row" style={{ marginBottom: 4 }}>
-                <span className="hp-muted">Contract</span>
-                <span className="hp-mono" style={{ maxWidth: 230, overflow: "hidden", textOverflow: "ellipsis" }}>
+              <div style={{ marginBottom: 4 }}>
+                <div className="hp-muted">Contract</div>
+                <div className="hp-mono" style={{ wordBreak: "break-all", marginTop: 1 }}>
                   {String(proveL2ReqObj.contract_address ?? proveL2ReqObj.contractAddress ?? "missing")}
-                </span>
+                </div>
               </div>
               {(() => {
+                const actionType = String(proveL2ReqObj.action_type ?? proveL2ReqObj.actionType ?? "");
                 const sp = (proveL2ReqObj.params ?? {}) as Record<string, any>;
                 const fnName = sp.function_name ?? sp.functionName;
-                const privs = (sp.private_digests ?? sp.privateDigests ?? {}) as Record<string, string>;
                 const pubs = (sp.public_bytes32 ?? sp.publicBytes32 ?? {}) as Record<string, string>;
                 const pubU128 = (sp.public_u128s ?? sp.publicU128s ?? {}) as Record<string, string>;
-                const usesSpendSk = Object.values(privs).some((v) =>
-                  typeof v === "string" && v.includes("$wallet.spendSk")
-                );
-                const pubKeys = [...Object.keys(pubs), ...Object.keys(pubU128)];
+                const pubU64 = (sp.public_u64s ?? sp.publicU64s ?? {}) as Record<string, string | number>;
+                const abiArgs = (sp.args ?? {}) as Record<string, unknown>;
+                const authCheck = inspectL2RequestForSpendAuthority(sp);
+                const pubEntries: Array<[string, string]> = [
+                  ...Object.entries(abiArgs).map(([k, v]): [string, string] => [`arg.${k}`, String(v)]),
+                  ...Object.entries(pubU128).map(([k, v]): [string, string] => [k, String(v)]),
+                  ...Object.entries(pubU64).map(([k, v]): [string, string] => [k, String(v)]),
+                  ...Object.entries(pubs).map(([k, v]): [string, string] => [k, String(v)]),
+                ];
                 return (
                   <>
+                    {actionType === "frc34_mint" && (
+                      <div style={{ marginBottom: 6 }}>
+                        {sp.amount_base_units && (
+                          <div className="hp-row" style={{ marginBottom: 3 }}>
+                            <span className="hp-muted">Mint Amount (raw)</span>
+                            <span className="hp-mono" style={{ fontWeight: 700 }}>{String(sp.amount_base_units)}</span>
+                          </div>
+                        )}
+                        <div className="hp-row" style={{ marginBottom: 3 }}>
+                          <span className="hp-muted">Recipient</span>
+                          <span className="hp-mono">{sp.recipient ? String(sp.recipient) : "Self (this wallet)"}</span>
+                        </div>
+                        {sp.testnet_minter_seed_hex && (
+                          <div className="hp-alert" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.71rem" }}>
+                            Testnet-only public minter seed supplied (enforced chain 4314 only).
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {(actionType === "fortswap_claim_to_vault_note" ||
+                      actionType === "fortswap_redeem_claim") && (
+                      <div style={{ marginBottom: 6 }}>
+                        <div className="hp-row" style={{ marginBottom: 3 }}>
+                          <span className="hp-muted">Claim Label</span>
+                          <span className="hp-mono" style={{ fontWeight: 700 }}>{String(sp.claim_label ?? sp.claimLabel ?? "")}</span>
+                        </div>
+                        {actionType === "fortswap_redeem_claim" && (
+                          <div className="hp-muted" style={{ fontSize: "0.71rem" }}>
+                            Single-approval resumable exit: Vault Claim &rarr; Vault Note &rarr; Withdraw (and FRC-34 Escrow Claim if needed), using ephemeral callers.
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {actionType === "fortswap_vault_withdraw" && (
+                      <div style={{ marginBottom: 6 }}>
+                        <div className="hp-mono" style={{ fontSize: "0.71rem", wordBreak: "break-all" }}>
+                          Asset: {String(sp.asset ?? "")}
+                        </div>
+                        <div className="hp-row" style={{ marginTop: 3 }}>
+                          <span className="hp-muted">Amount (raw)</span>
+                          <span className="hp-mono" style={{ fontWeight: 700 }}>{String(sp.amount_base_units ?? "")}</span>
+                        </div>
+                        <div className="hp-row" style={{ marginTop: 3 }}>
+                          <span className="hp-muted">Auto-Settle FRC-34</span>
+                          <span className="hp-mono">{sp.settle_to_wallet ? "Yes (2nd tx)" : "No"}</span>
+                        </div>
+                      </div>
+                    )}
                     {fnName && (
                       <div className="hp-row" style={{ marginBottom: 4 }}>
                         <span className="hp-muted">Circuit Function</span>
                         <span className="hp-mono" style={{ fontWeight: 700 }}>{String(fnName)}</span>
                       </div>
                     )}
-                    {String(proveL2ReqObj.action_type ?? proveL2ReqObj.actionType) === "verified_l2_call" && (
+                    {actionType === "verified_l2_call" && (
                       <div className="hp-row" style={{ marginBottom: 4 }}>
                         <span className="hp-muted">Caller Identity</span>
                         <span className="hp-mono">
@@ -942,28 +1128,36 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                         </span>
                       </div>
                     )}
-                    {pubKeys.length > 0 && (
+                    {pubEntries.length > 0 && (
                       <div style={{ marginBottom: 6, fontSize: "0.71rem" }}>
-                        <div className="hp-muted">Public Circuit Inputs ({pubKeys.length})</div>
-                        <div className="hp-mono" style={{ wordBreak: "break-all", marginTop: 2 }}>
-                          {Object.entries(pubU128)
-                            .map(([k, v]) => `${k}=${v}`)
-                            .concat(
-                              Object.entries(pubs).map(
-                                ([k, v]) => `${k}=${String(v).slice(0, 26)}${String(v).length > 26 ? "…" : ""}`
-                              )
-                            )
-                            .join(" · ")}
+                        <div className="hp-muted">Full Call &amp; Public Circuit Inputs ({pubEntries.length})</div>
+                        <div
+                          style={{
+                            marginTop: 4,
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 4,
+                            maxHeight: 170,
+                            overflowY: "auto",
+                            padding: "6px 8px",
+                            borderRadius: 6,
+                            background: "rgba(147, 64, 255, 0.06)",
+                          }}
+                        >
+                          {pubEntries.map(([k, v]) => (
+                            <div key={k} className="hp-mono" style={{ wordBreak: "break-all" }}>
+                              <strong>{k}</strong>: {v}
+                            </div>
+                          ))}
                         </div>
                       </div>
                     )}
-                    {usesSpendSk && (
+                    {authCheck.touchesSpendAuthority && (
                       <div className="hp-alert error" style={{ marginBottom: 6, fontSize: "0.72rem" }}>
                         <AlertTriangle size={12} style={{ display: "inline", marginRight: 5 }} />
-                        <strong>Spend-Key Authority Proof:</strong> This generic circuit uses your
-                        wallet&apos;s <code>spendSk</code> privately to prove authority. Raw{" "}
-                        <code>spendSk</code> is strictly blocked from public inputs, but only approve
-                        contracts you trust.
+                        <strong>Spend-Key / Secret Authority Warning:</strong> This circuit derives
+                        values from your wallet secrets ({authCheck.reasons.join("; ")}). Derived
+                        public values become visible on-chain. Only approve contracts you trust.
                       </div>
                     )}
                   </>
@@ -1032,6 +1226,59 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                     <span className="hp-muted">Gas Limit</span>
                     <span className="hp-mono">{String(txObj.gas_limit ?? 5000000)}</span>
                   </div>
+                  {Array.isArray(txObj.derived_slots ?? txObj.derivedSlots) &&
+                    ((txObj.derived_slots ?? txObj.derivedSlots) as any[]).length > 0 && (
+                      <div
+                        style={{
+                          marginBottom: 8,
+                          padding: "6px 8px",
+                          borderRadius: 6,
+                          background: "rgba(147, 64, 255, 0.08)",
+                          border: "1px solid rgba(147, 64, 255, 0.25)",
+                          fontSize: "0.71rem",
+                        }}
+                      >
+                        <div style={{ fontWeight: 700, marginBottom: 3 }}>
+                          Wallet-Derived Claim / Tag Slots ({((txObj.derived_slots ?? txObj.derivedSlots) as any[]).length})
+                        </div>
+                        {((txObj.derived_slots ?? txObj.derivedSlots) as any[]).map((s, idx) => (
+                          <div key={idx} className="hp-mono" style={{ wordBreak: "break-all" }}>
+                            offset {String(s.byte_offset)}:{" "}
+                            {s.claim
+                              ? `claim("${String(s.claim.claim_label)}") @ ${String(s.claim.contract_address)}`
+                              : `scopedTag(${String(s.scoped_tag_contract)})`}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  {Array.isArray(txObj.payout_slots ?? txObj.payoutSlots) &&
+                    ((txObj.payout_slots ?? txObj.payoutSlots) as any[]).length > 0 && (
+                      <div
+                        style={{
+                          marginBottom: 8,
+                          padding: "6px 8px",
+                          borderRadius: 6,
+                          background: "rgba(16, 185, 129, 0.1)",
+                          border: "1px solid rgba(16, 185, 129, 0.3)",
+                          fontSize: "0.71rem",
+                        }}
+                      >
+                        <div style={{ fontWeight: 700, marginBottom: 3 }}>
+                          Wallet-Sealed Native FORT Payout Slots ({((txObj.payout_slots ?? txObj.payoutSlots) as any[]).length})
+                        </div>
+                        {((txObj.payout_slots ?? txObj.payoutSlots) as any[]).map((s, idx) => {
+                          let amtFmt = String(s.amount_base_units ?? "0");
+                          try {
+                            amtFmt = `${formatTokenBalance(BigInt(amtFmt), 18, 6)} FORT (${amtFmt} raw)`;
+                          } catch {}
+                          return (
+                            <div key={idx} className="hp-mono" style={{ wordBreak: "break-all" }}>
+                              offset {String(s.byte_offset)}: {amtFmt} &rarr; sealed to your wallet (FIP-115)
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   {txObj.sponsored === true && typeof (txObj.sponsor_url ?? txObj.sponsorUrl) === "string" && (
                     <div
                       className="hp-row"
@@ -1151,7 +1398,14 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                 setBusy(true);
                 setErr(null);
                 try {
-                  await onConfirm();
+                  if (isFortShieldedBalance) {
+                    const consented = Object.entries(selectedBalanceKeys)
+                      .filter(([, checked]) => checked)
+                      .map(([k]) => k);
+                    await onConfirm({ consentedBalanceKeys: consented });
+                  } else {
+                    await onConfirm();
+                  }
                 } catch (e: any) {
                   setErr(e?.message || "Failed to execute request");
                   setBusy(false);

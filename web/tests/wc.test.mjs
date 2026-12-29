@@ -40,7 +40,7 @@ test("DEFAULT_NETWORKS exposes v0.5.0 testnet 4314 and excludes unlaunched mainn
   assert.equal(fort4314.caip2, "fortitude:4314");
   assert.equal(fort4314.genesisHash, GENESIS_4314);
   assert.equal(
-    DEFAULT_NETWORKS.some((n) => n.kind === "fortitude" && n.chainId === 4134),
+    DEFAULT_NETWORKS.some((n) => n.kind === "fortitude" && n.chainId === 4134 && !n.isComingSoon),
     false
   );
   assert.equal(

@@ -10,6 +10,7 @@ import {
   Rocket,
   ShieldCheck,
 } from "lucide-react";
+import { decodeFortAddress } from "libfortitude";
 import { bytesToHex, hexToBytes, type DerivedWalletAccount } from "../crypto/bip";
 import { formatTokenBalance } from "../crypto/evm";
 import {
@@ -18,6 +19,7 @@ import {
   ensureFortZkReady,
   fortShieldedCallFee,
   fortShieldedDeployFee,
+  getFortShieldedContractTag,
 } from "../crypto/fortitude";
 import type { NetworkConfig } from "../services/networks";
 import {
@@ -52,6 +54,64 @@ interface StagedDeployIntent {
   contract_address?: string | null;
   tx_url?: string | null;
   contract_url?: string | null;
+}
+
+interface DeployBundleRef {
+  byte_offset: number;
+  ref: string;
+}
+
+interface DeployBundleScopedTagSlot {
+  byte_offset: number;
+  ref?: string | null;
+  contract_address?: string | null;
+}
+
+interface StagedBundleStep {
+  id: string;
+  intent_id: string;
+  name: string;
+  symbol?: string | null;
+  description?: string | null;
+  code_hash: string;
+  code_size: number;
+  estimated_fee_base_units: string;
+  gas_limit: number;
+  init_gas_limit?: number | null;
+  deploy_salt_hex?: string | null;
+  init_calldata_hex?: string | null;
+  creator_only_init?: boolean;
+  init_refs?: DeployBundleRef[];
+  status: "pending" | "deployed" | "initialized" | string;
+  tx_hash?: string | null;
+  contract_address?: string | null;
+  init_tx_hash?: string | null;
+}
+
+interface StagedBundleCall {
+  id: string;
+  label: string;
+  description?: string | null;
+  target_ref?: string | null;
+  target_address?: string | null;
+  calldata_hex: string;
+  call_refs?: DeployBundleRef[];
+  scoped_tag_slots?: DeployBundleScopedTagSlot[];
+  attached_value_base_units?: string | null;
+  gas_limit: number;
+  status: "pending" | "completed" | string;
+  tx_hash?: string | null;
+}
+
+interface StagedDeployBundle {
+  bundle_id: string;
+  status: string;
+  chain_id: number;
+  name: string;
+  description?: string | null;
+  expires_at?: string;
+  steps: StagedBundleStep[];
+  calls: StagedBundleCall[];
 }
 
 export interface DeployIntentPanelProps {
@@ -120,9 +180,14 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
     () => (new URLSearchParams(window.location.search).get("intent") || "").trim(),
     []
   );
+  const bundleId = useMemo(
+    () => (new URLSearchParams(window.location.search).get("bundle") || "").trim(),
+    []
+  );
   const sourceOrigin = useMemo(() => resolveIntentSource(), []);
 
   const [intent, setIntent] = useState<StagedDeployIntent | null>(null);
+  const [bundle, setBundle] = useState<StagedDeployBundle | null>(null);
   const [bytecode, setBytecode] = useState<Uint8Array | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -148,8 +213,38 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
 
   useEffect(() => {
     let active = true;
+    if (bundleId) {
+      if (!/^bun_[0-9a-fA-F]{16,48}$/.test(bundleId)) {
+        setError("Invalid Fortscan deploy bundle ID (?bundle=bun_...).");
+        setLoading(false);
+        return;
+      }
+      (async () => {
+        setLoading(true);
+        setError(null);
+        try {
+          const res = await fetch(
+            `${sourceOrigin}/api/v1/deploy-bundles/${encodeURIComponent(bundleId)}`,
+            { headers: { accept: "application/json" } }
+          );
+          const data = (await res.json().catch(() => ({}))) as StagedDeployBundle & { error?: string };
+          if (!res.ok) {
+            throw new Error(data.error || `Failed to load deploy bundle (HTTP ${res.status})`);
+          }
+          if (active) setBundle(data);
+        } catch (err: any) {
+          if (active) setError(err?.message || "Failed to load staged deploy bundle.");
+        } finally {
+          if (active) setLoading(false);
+        }
+      })();
+      return () => {
+        active = false;
+      };
+    }
+
     if (!intentId || !/^dep_[0-9a-fA-F]{16,48}$/.test(intentId)) {
-      setError("Invalid or missing Fortscan deploy intent ID (?intent=dep_...).");
+      setError("Invalid or missing Fortscan deploy intent/bundle ID (?intent=dep_... or ?bundle=bun_...).");
       setLoading(false);
       return;
     }
@@ -194,16 +289,254 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
     return () => {
       active = false;
     };
-  }, [intentId, sourceOrigin]);
+  }, [intentId, bundleId, sourceOrigin]);
 
   const targetNetwork = useMemo(() => {
-    if (!intent) return null;
+    const cid = bundle?.chain_id ?? intent?.chain_id;
+    if (!cid) return null;
     return (
-      allNetworks.find((n) => n.kind === "fortitude" && n.chainId === intent.chain_id && !n.isComingSoon) ??
-      allNetworks.find((n) => n.kind === "fortitude" && n.chainId === intent.chain_id) ??
+      allNetworks.find((n) => n.kind === "fortitude" && n.chainId === cid && !n.isComingSoon) ??
+      allNetworks.find((n) => n.kind === "fortitude" && n.chainId === cid) ??
       null
     );
-  }, [allNetworks, intent]);
+  }, [allNetworks, intent, bundle]);
+
+  const handleRunBundle = async () => {
+    if (!bundle || !activeAccount?.fortitude || !targetNetwork) return;
+    if (targetNetwork.isComingSoon) {
+      setError("Fortitude Mainnet (Chain 4134) is coming soon — deploy on Maranaia Testnet (4314).");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setReportWarning(null);
+    setStepMsg("Waiting for single-session Passkey confirmation...");
+    try {
+      await onAuthorizeAction(
+        `Execute deploy bundle "${bundle.name}" (${bundle.steps.length} contracts, ${bundle.calls.length} calls)`
+      );
+      setStepMsg("Initializing post-quantum ZK-STARK prover...");
+      await ensureFortZkReady();
+
+      const [status, finality0] = await Promise.all([
+        getFortitudeStatus(targetNetwork),
+        getFortitudeFinalityLatest(targetNetwork),
+      ]);
+      const identity = resolveLiveFortitudeIdentity(status, finality0);
+      if (!identity.ok) throw new Error(identity.error);
+      if (identity.chainId !== bundle.chain_id) {
+        throw new Error(`RPC chain_id (${identity.chainId}) != bundle chain_id (${bundle.chain_id}).`);
+      }
+      if (targetNetwork.genesisHash) {
+        const pinned = normalizeGenesisHash(targetNetwork.genesisHash);
+        if (!pinned || pinned !== identity.genesisHash) {
+          throw new Error("RPC genesis_hash mismatch with Honeypot pinned network.");
+        }
+      }
+
+      const fetchSpends = async (needed: bigint) => {
+        const [{ notes, commitments }, fin] = await Promise.all([
+          getFortitudeUnspentNotes(targetNetwork, activeAccount.fortitude!),
+          getFortitudeFinalityLatest(targetNetwork),
+        ]);
+        const chosen = selectFortNotesForSpend(notes, needed);
+        return fetchFortConsistentMerklePaths(targetNetwork, chosen, fin, commitments);
+      };
+
+      const reportProgress = async (payload: Record<string, unknown>) => {
+        const rep = await fetch(
+          `${sourceOrigin}/api/v1/deploy-bundles/${encodeURIComponent(bundle.bundle_id)}/progress`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json", accept: "application/json" },
+            body: JSON.stringify(payload),
+          }
+        );
+        if (rep.ok) {
+          const updated = (await rep.json().catch(() => null)) as StagedDeployBundle | null;
+          if (updated && updated.bundle_id) setBundle(updated);
+        }
+      };
+
+      // Build map of step.id -> deployed fort1... address (pre-seeded with already-completed steps for resume!)
+      const deployedMap = new Map<string, string>();
+      for (const s of bundle.steps) {
+        if (s.contract_address) deployedMap.set(s.id, s.contract_address);
+      }
+
+      // Phase 1: Deploy + Constructor Init for each step in topological order
+      for (let idx = 0; idx < bundle.steps.length; idx++) {
+        const s = bundle.steps[idx];
+        let contractAddr = s.contract_address || deployedMap.get(s.id) || "";
+        let deployTxHash = s.tx_hash || "";
+
+        if (!contractAddr || !deployTxHash) {
+          setStepMsg(`[${idx + 1}/${bundle.steps.length}] Fetching verified bytecode for "${s.name}"...`);
+          const iRes = await fetch(
+            `${sourceOrigin}/api/v1/deploy-intents/${encodeURIComponent(s.intent_id)}`,
+            { headers: { accept: "application/json" } }
+          );
+          const iData = (await iRes.json().catch(() => ({}))) as StagedDeployIntent & { error?: string };
+          if (!iRes.ok || !iData.compiled_wasm_base64) {
+            throw new Error(iData.error || `Failed to load bytecode for step "${s.id}"`);
+          }
+          const wasmBytes = decodeBase64Bytes(iData.compiled_wasm_base64);
+          const computedHash = bytesToHex(sha3_256(wasmBytes));
+          if (computedHash.toLowerCase() !== s.code_hash.toLowerCase()) {
+            throw new Error(`Bytecode SHA3-256 mismatch on step "${s.id}"!`);
+          }
+
+          setStepMsg(`[${idx + 1}/${bundle.steps.length}] Proving deployment for "${s.name}"...`);
+          const fee = fortShieldedDeployFee(wasmBytes.length);
+          const { anchorRoot, spends } = await fetchSpends(fee);
+          const { tx, contractAddress: predicted } = buildFortShieldedDeploy({
+            account: activeAccount.fortitude,
+            spends,
+            bytecode: wasmBytes,
+            deploySalt: s.deploy_salt_hex || undefined,
+            creatorOnlyInit: Boolean(s.creator_only_init),
+            fee,
+            gasLimit: s.gas_limit || 5_000_000,
+            anchorRoot,
+            chainId: identity.chainId,
+            genesisHash: identity.genesisHash,
+          });
+          setStepMsg(`[${idx + 1}/${bundle.steps.length}] Broadcasting "${s.name}" deployment...`);
+          const sub = await submitFortitudeTx(targetNetwork, tx);
+          deployTxHash = sub.tx_hash;
+          contractAddr =
+            (sub as { tx_hash: string; deployed_contract?: string }).deployed_contract || predicted;
+          deployedMap.set(s.id, contractAddr);
+
+          setStepMsg(`[${idx + 1}/${bundle.steps.length}] Confirming "${s.name}" deployment...`);
+          await waitForFortitudeTxReceipt(targetNetwork, deployTxHash, 60_000, 2_000);
+          await reportProgress({
+            step_id: s.id,
+            tx_hash: deployTxHash,
+            contract_address: contractAddr,
+          });
+        }
+
+        if (s.init_calldata_hex && !s.init_tx_hash) {
+          const cleanInit = s.init_calldata_hex.trim().replace(/^0x/i, "").toLowerCase();
+          if (!cleanInit.startsWith("00000000")) {
+            throw new Error(`Step "${s.id}" init_calldata_hex must start with 0x00000000.`);
+          }
+          const initPayload = new Uint8Array(hexToBytes(cleanInit));
+          for (const refSpec of s.init_refs || []) {
+            const refAddr = deployedMap.get(refSpec.ref);
+            if (!refAddr) {
+              throw new Error(`Step "${s.id}" init_ref "${refSpec.ref}" has no deployed address.`);
+            }
+            const rawTag = decodeFortAddress(refAddr);
+            if (refSpec.byte_offset < 4 || refSpec.byte_offset + 32 > initPayload.length) {
+              throw new Error(`Step "${s.id}" init_ref byte_offset ${refSpec.byte_offset} out of bounds.`);
+            }
+            initPayload.set(rawTag, refSpec.byte_offset);
+          }
+
+          const initGas = Math.min(Math.max(s.init_gas_limit || 5_000_000, 100_000), 10_000_000);
+          const initFee = fortShieldedCallFee(initGas);
+          setStepMsg(`[${idx + 1}/${bundle.steps.length}] Proving constructor init for "${s.name}"...`);
+          const { anchorRoot, spends } = await fetchSpends(initFee);
+          const initTx = buildFortShieldedContractCall({
+            account: activeAccount.fortitude,
+            spends,
+            contractAddress: contractAddr,
+            payload: initPayload,
+            fee: initFee,
+            gasLimit: initGas,
+            scoped: true,
+            anchorRoot,
+            chainId: identity.chainId,
+            genesisHash: identity.genesisHash,
+          });
+          setStepMsg(`[${idx + 1}/${bundle.steps.length}] Broadcasting constructor init for "${s.name}"...`);
+          const initSub = await submitFortitudeTx(targetNetwork, initTx);
+          setStepMsg(`[${idx + 1}/${bundle.steps.length}] Confirming constructor init for "${s.name}"...`);
+          await waitForFortitudeTxReceipt(targetNetwork, initSub.tx_hash, 60_000, 2_000);
+          await reportProgress({
+            step_id: s.id,
+            tx_hash: deployTxHash,
+            contract_address: contractAddr,
+            init_tx_hash: initSub.tx_hash,
+          });
+        }
+      }
+
+      // Phase 2: Follow-up contract calls
+      for (let cidx = 0; cidx < bundle.calls.length; cidx++) {
+        const c = bundle.calls[cidx];
+        if (c.status === "completed" && c.tx_hash) continue;
+        const targetAddr = c.target_ref
+          ? deployedMap.get(c.target_ref) || ""
+          : c.target_address || "";
+        if (!targetAddr) {
+          throw new Error(`Follow-up call "${c.id}" target "${c.target_ref}" not deployed.`);
+        }
+        const callPayload = new Uint8Array(hexToBytes(c.calldata_hex));
+        for (const refSpec of c.call_refs || []) {
+          const refAddr = deployedMap.get(refSpec.ref);
+          if (!refAddr) {
+            throw new Error(`Call "${c.id}" call_ref "${refSpec.ref}" not deployed.`);
+          }
+          callPayload.set(decodeFortAddress(refAddr), refSpec.byte_offset);
+        }
+        for (const tagSlot of c.scoped_tag_slots || []) {
+          const slotContract = tagSlot.ref
+            ? deployedMap.get(tagSlot.ref) || ""
+            : tagSlot.contract_address || "";
+          if (!slotContract) {
+            throw new Error(`Call "${c.id}" scoped_tag_slot ref "${tagSlot.ref}" not resolved.`);
+          }
+          const derived = await getFortShieldedContractTag(activeAccount.fortitude, slotContract);
+          callPayload.set(derived, tagSlot.byte_offset);
+        }
+        const attached = c.attached_value_base_units ? BigInt(c.attached_value_base_units) : 0n;
+        const gasLimit = Math.min(Math.max(c.gas_limit || 5_000_000, 100_000), 10_000_000);
+        const callFee = fortShieldedCallFee(gasLimit);
+        setStepMsg(
+          `[Call ${cidx + 1}/${bundle.calls.length}] Proving "${c.label}"...`
+        );
+        const { anchorRoot, spends } = await fetchSpends(callFee + attached);
+        const callTx = buildFortShieldedContractCall({
+          account: activeAccount.fortitude,
+          spends,
+          contractAddress: targetAddr,
+          payload: callPayload,
+          attachedValue: attached,
+          disclosedValue: attached > 0n ? attached : null,
+          fee: callFee,
+          gasLimit,
+          scoped: true,
+          anchorRoot,
+          chainId: identity.chainId,
+          genesisHash: identity.genesisHash,
+        });
+        setStepMsg(`[Call ${cidx + 1}/${bundle.calls.length}] Broadcasting "${c.label}"...`);
+        const callSub = await submitFortitudeTx(targetNetwork, callTx);
+        setStepMsg(`[Call ${cidx + 1}/${bundle.calls.length}] Confirming "${c.label}"...`);
+        await waitForFortitudeTxReceipt(targetNetwork, callSub.tx_hash, 60_000, 2_000);
+        await reportProgress({ call_id: c.id, tx_hash: callSub.tx_hash });
+      }
+
+      onRecordActivity?.({
+        chainKey: targetNetwork.key,
+        chainName: targetNetwork.shortName,
+        summary: `Completed Bundle: ${bundle.name}`,
+        amount: `${bundle.steps.length} contracts`,
+        symbol: "FORT",
+        from: activeAccount.fortitude.address,
+      });
+    } catch (err: any) {
+      setError(
+        `${err?.message || "Bundle step failed."} Completed steps are saved on Fortscan — click Resume to continue.`
+      );
+    } finally {
+      setBusy(false);
+      setStepMsg(null);
+    }
+  };
 
   const handleDeploy = async () => {
     if (!intent || !bytecode || !activeAccount?.fortitude || !targetNetwork) return;
@@ -482,7 +815,144 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
 
           {loading ? (
             <div className="hp-muted" style={{ padding: "28px 0", textAlign: "center" }}>
-              Loading &amp; verifying staged contract bytecode...
+              Loading &amp; verifying staged contract deployment...
+            </div>
+          ) : bundle ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              {bundle.status === "completed" ? (
+                <div className="hp-alert success">
+                  <strong>
+                    <ShieldCheck size={15} style={{ display: "inline", marginRight: 6 }} />
+                    Deploy Bundle Completed!
+                  </strong>
+                  <div style={{ marginTop: 4, fontSize: "0.8rem" }}>
+                    All {bundle.steps.length} contracts and {bundle.calls.length} follow-up calls
+                    succeeded and were reported back to Fortscan.
+                  </div>
+                </div>
+              ) : (
+                <div className="hp-alert" style={{ fontSize: "0.8rem" }}>
+                  Review all contracts and follow-up calls in <strong>{bundle.name}</strong>. One
+                  Passkey approval runs the full sequence and auto-resolves dependent contract
+                  addresses; progress is saved after every transaction for instant resume.
+                </div>
+              )}
+
+              <div className="hp-card-box" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div className="hp-row">
+                  <span style={{ fontWeight: 700 }}>{bundle.name}</span>
+                  <span className="hp-badge purple">
+                    {bundle.steps.length} Contracts · {bundle.calls.length} Calls
+                  </span>
+                </div>
+                {bundle.description && (
+                  <div className="hp-muted" style={{ fontSize: "0.78rem" }}>{bundle.description}</div>
+                )}
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
+                  {bundle.steps.map((s, idx) => (
+                    <div
+                      key={s.id}
+                      style={{
+                        padding: "7px 9px",
+                        borderRadius: 6,
+                        background: "rgba(147, 64, 255, 0.06)",
+                        fontSize: "0.74rem",
+                      }}
+                    >
+                      <div className="hp-row">
+                        <span style={{ fontWeight: 700 }}>
+                          {idx + 1}. {s.name} (<code>{s.id}</code>)
+                        </span>
+                        <span
+                          className={`hp-badge ${s.status === "initialized" ? "green" : ""}`}
+                          style={{ fontSize: "0.68rem" }}
+                        >
+                          {s.status}
+                        </span>
+                      </div>
+                      <div className="hp-muted hp-mono" style={{ fontSize: "0.69rem", marginTop: 2 }}>
+                        {s.code_size.toLocaleString()}B · sha3 0x{s.code_hash.slice(0, 14)}…
+                        {s.init_refs?.length
+                          ? ` · init_refs: ${s.init_refs.map((r) => r.ref).join(", ")}`
+                          : ""}
+                      </div>
+                      {s.contract_address && (
+                        <div className="hp-mono" style={{ fontSize: "0.69rem", wordBreak: "break-all", marginTop: 2 }}>
+                          Address: {s.contract_address}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                  {bundle.calls.map((c, idx) => (
+                    <div
+                      key={c.id}
+                      style={{
+                        padding: "7px 9px",
+                        borderRadius: 6,
+                        background: "rgba(16, 185, 129, 0.07)",
+                        fontSize: "0.74rem",
+                      }}
+                    >
+                      <div className="hp-row">
+                        <span style={{ fontWeight: 700 }}>
+                          Call {idx + 1}: {c.label}
+                        </span>
+                        <span
+                          className={`hp-badge ${c.status === "completed" ? "green" : ""}`}
+                          style={{ fontSize: "0.68rem" }}
+                        >
+                          {c.status}
+                        </span>
+                      </div>
+                      <div className="hp-muted hp-mono" style={{ fontSize: "0.69rem", marginTop: 2 }}>
+                        Target: {c.target_ref ? `ref:${c.target_ref}` : c.target_address}
+                        {c.attached_value_base_units
+                          ? ` · ${formatTokenBalance(BigInt(c.attached_value_base_units), 18, 6)} FORT`
+                          : ""}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {bundle.status !== "completed" && (
+                <>
+                  <div>
+                    <label className="hp-label">Deployer Honeypot Account</label>
+                    <select
+                      className="hp-select"
+                      value={activeAccount?.id || ""}
+                      onChange={(e) => onSelectAccount(e.target.value)}
+                      disabled={busy}
+                    >
+                      {fortAccounts.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.label} ({a.fortitude?.address.slice(0, 12)}…{a.fortitude?.address.slice(-6)})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {stepMsg && (
+                    <div className="hp-muted" style={{ fontSize: "0.8rem", textAlign: "center" }}>
+                      {stepMsg}
+                    </div>
+                  )}
+
+                  <button
+                    className="hp-btn-primary"
+                    disabled={busy || !activeAccount?.fortitude}
+                    onClick={() => void handleRunBundle()}
+                  >
+                    <Fingerprint size={16} />
+                    {busy
+                      ? "Executing Bundle..."
+                      : bundle.status === "in_progress"
+                        ? "Resume Remaining Bundle Steps with Passkey"
+                        : "Authorize & Execute Full Bundle with Passkey"}
+                  </button>
+                </>
+              )}
             </div>
           ) : !intent ? (
             <div className="hp-muted" style={{ padding: "20px 0", textAlign: "center" }}>

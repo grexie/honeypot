@@ -22,14 +22,33 @@ import {
 import {
   buildFrc34ClaimFromEscrowEnvelope,
   buildFrc34DepositToEscrowEnvelope,
+  buildFrc34MintEnvelope,
   buildFrc34ShieldedTransferEnvelope,
 } from "../services/frc34";
 import {
+  buildVaultClaimToNoteEnvelope,
+  buildVaultSettleFrc34Envelope,
+  buildVaultWithdrawEnvelope,
+  VAULT_KIND_FRC34_ESCROW,
+} from "../services/fortswapVault";
+import {
   buildFrc2634ScopedPermit,
   buildVerifiedGenericL2CallEnvelope,
+  computeWalletClaimCommitment,
   decodePermitCallbackPreview,
+  inspectL2RequestForSpendAuthority,
   type SignedFrc2634ScopedPermit,
 } from "../services/l2Prover";
+import {
+  evaluateShieldedBalances,
+  executeResumableVaultRedeemClaim,
+  normalizeShieldedBalanceRequests,
+  patchCalldataWithSlots,
+  shieldedBalanceConsentKey,
+  type PendingVaultExitEntry,
+  type SavedClaimEntry,
+  type ShieldedBalanceResponseItem,
+} from "../services/shieldedActions";
 import type { NetworkConfig } from "../services/networks";
 import {
   broadcastEvmRawTx,
@@ -40,12 +59,25 @@ import {
   getFortitudeUnspentNotes,
   selectFortNotesForSpend,
   submitFortitudeTx,
+  waitForFortitudeTxReceipt,
 } from "../services/rpc";
-import { normalizeGenesisHash, resolveLiveFortitudeIdentity } from "../services/wcGuard";
+import {
+  normalizeGenesisHash,
+  resolveLiveFortitudeIdentity,
+  type FortDerivedSlotSpec,
+  type FortPayoutSlotSpec,
+} from "../services/wcGuard";
 
 interface StagedActionIntent {
   action_id: string;
-  kind: "send" | "contract_call" | "scoped_permit" | "shielded_action" | "scoped_tags";
+  kind:
+    | "send"
+    | "contract_call"
+    | "scoped_permit"
+    | "shielded_action"
+    | "scoped_tags"
+    | "claim_commitment"
+    | "shielded_balance";
   chain_id: number;
   label: string;
   target: string;
@@ -61,6 +93,11 @@ interface StagedActionIntent {
   tx_url?: string;
   permit_artifact?: Record<string, any>;
   contract_tags?: Record<string, string>;
+  claim_result?: Record<string, any>;
+  shielded_balances?: ShieldedBalanceResponseItem[];
+  public_inputs?: Record<string, string>;
+  tx_hashes?: string[];
+  claims?: Array<Record<string, any>>;
 }
 
 export interface ActionIntentPanelProps {
@@ -71,6 +108,10 @@ export interface ActionIntentPanelProps {
   onSelectAccount: (accountId: string) => void;
   onAuthorizeAction: (actionLabel: string) => Promise<void>;
   onLock: () => void;
+  onSaveClaims?: (claims: SavedClaimEntry[]) => Promise<void>;
+  onPersistPendingExit?: (entry: PendingVaultExitEntry) => Promise<void>;
+  onMarkClaimRedeemed?: (claimCommitmentHex: string, txHash: string) => Promise<void>;
+  onAutoAddToken?: (network: NetworkConfig, tokenAddress: string) => Promise<void>;
   onRecordActivity?: (entry: {
     chainKey: string;
     chainName: string;
@@ -91,6 +132,10 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
   onSelectAccount,
   onAuthorizeAction,
   onLock,
+  onSaveClaims,
+  onPersistPendingExit,
+  onMarkClaimRedeemed,
+  onAutoAddToken,
   onRecordActivity,
   children,
 }) => {
@@ -106,7 +151,11 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
   const [txHash, setTxHash] = useState<string | null>(null);
   const [signedPermit, setSignedPermit] = useState<SignedFrc2634ScopedPermit | null>(null);
   const [derivedTags, setDerivedTags] = useState<Record<string, string> | null>(null);
+  const [claimResult, setClaimResult] = useState<Record<string, any> | null>(null);
+  const [balanceResult, setBalanceResult] = useState<ShieldedBalanceResponseItem[] | null>(null);
+  const [txHashesResult, setTxHashesResult] = useState<string[] | null>(null);
   const [consentedTagContracts, setConsentedTagContracts] = useState<Record<string, boolean>>({});
+  const [consentedBalanceKeys, setConsentedBalanceKeys] = useState<Record<string, boolean>>({});
   const [copiedPermit, setCopiedPermit] = useState(false);
 
   useEffect(() => {
@@ -132,12 +181,32 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
           }
           setConsentedTagContracts(init);
         }
+        if (data.kind === "shielded_balance") {
+          // B5: per-contract consent MUST default to OFF (unchecked)
+          const init: Record<string, boolean> = {};
+          try {
+            const norm = normalizeShieldedBalanceRequests(data.payload);
+            for (const reqItem of norm.requests) {
+              init[shieldedBalanceConsentKey(reqItem)] = false;
+            }
+          } catch {}
+          setConsentedBalanceKeys(init);
+        }
         if (data.status === "completed" && data.tx_hash) setTxHash(data.tx_hash);
+        if (data.status === "completed" && Array.isArray(data.tx_hashes)) {
+          setTxHashesResult(data.tx_hashes);
+        }
         if (data.status === "completed" && data.permit_artifact) {
           setSignedPermit(data.permit_artifact as SignedFrc2634ScopedPermit);
         }
         if (data.status === "completed" && data.contract_tags) {
           setDerivedTags(data.contract_tags as Record<string, string>);
+        }
+        if (data.status === "completed" && data.claim_result) {
+          setClaimResult(data.claim_result as Record<string, any>);
+        }
+        if (data.status === "completed" && Array.isArray(data.shielded_balances)) {
+          setBalanceResult(data.shielded_balances as ShieldedBalanceResponseItem[]);
         }
       } catch (err: any) {
         if (active) setError(err?.message || "Failed to load action link.");
@@ -169,6 +238,89 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
       let hash = "";
       let permitResult: SignedFrc2634ScopedPermit | null = null;
       let verifierIdHex: string | undefined;
+      let extraCompleteFields: Record<string, any> = {};
+
+      if (action.kind === "claim_commitment") {
+        if (!activeAccount.fortitude) {
+          throw new Error("Selected account does not have a Fortitude key.");
+        }
+        const p = action.payload || {};
+        const contractAddress = String(p.contract_address || action.target).trim();
+        const claimLabel = String(p.claim_label || "").trim();
+        setBusyLabel("Deriving Wallet Claim Commitment in RAM...");
+        const computed = await computeWalletClaimCommitment({
+          network: targetNetwork,
+          account: activeAccount.fortitude,
+          contractAddress,
+          claimLabel,
+          claimNonceHex: p.claim_nonce_hex ? String(p.claim_nonce_hex) : undefined,
+        });
+        await onSaveClaims?.([
+          {
+            id: `claim_${targetNetwork.chainId}_${computed.claimCommitmentHex.slice(0, 16)}`,
+            chainId: targetNetwork.chainId,
+            accountId: activeAccount.id,
+            contractAddress,
+            kind: "vault",
+            claimLabel: computed.claimLabel,
+            scopedLabel: computed.scopedLabel,
+            domainSepHex: computed.domainSepHex,
+            claimNonceHex: computed.claimNonceHex,
+            claimCommitmentHex: computed.claimCommitmentHex,
+            createdAt: Date.now(),
+          },
+        ]);
+        const resultObj = {
+          claim_commitment_hex: computed.claimCommitmentHex,
+          claim_nonce_hex: computed.claimNonceHex,
+          claim_label: computed.claimLabel,
+          domain_sep_hex: computed.domainSepHex,
+        };
+        const compRes = await fetch(`/api/mcp/action/${encodeURIComponent(action.action_id)}/complete`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ claim_result: resultObj }),
+        });
+        if (!compRes.ok) {
+          const errBody = await compRes.json().catch(() => ({}));
+          throw new Error(errBody.error || `Failed to report claim commitment (HTTP ${compRes.status})`);
+        }
+        setClaimResult(resultObj);
+        setBusy(false);
+        return;
+      }
+
+      if (action.kind === "shielded_balance") {
+        if (!activeAccount.fortitude) {
+          throw new Error("Selected account does not have a Fortitude key.");
+        }
+        const norm = normalizeShieldedBalanceRequests(action.payload);
+        const consentedSet = new Set(
+          Object.entries(consentedBalanceKeys)
+            .filter(([, checked]) => checked)
+            .map(([k]) => k)
+        );
+        setBusyLabel("Scanning Consented Shielded Balances Locally...");
+        const balances = await evaluateShieldedBalances({
+          network: targetNetwork,
+          account: activeAccount.fortitude,
+          requests: norm.requests,
+          mode: norm.mode,
+          consentedKeys: consentedSet,
+        });
+        const compRes = await fetch(`/api/mcp/action/${encodeURIComponent(action.action_id)}/complete`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ shielded_balances: balances }),
+        });
+        if (!compRes.ok) {
+          const errBody = await compRes.json().catch(() => ({}));
+          throw new Error(errBody.error || `Failed to report balances (HTTP ${compRes.status})`);
+        }
+        setBalanceResult(balances);
+        setBusy(false);
+        return;
+      }
 
       if (action.kind === "scoped_tags") {
         if (!activeAccount.fortitude) {
@@ -309,94 +461,242 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
           const attached = sp.attached_value_base_units
             ? BigInt(String(sp.attached_value_base_units))
             : 0n;
-          const fee = fortShieldedCallFee(gasLimit);
-          const selected = selectFortNotesForSpend(notes, attached + fee);
-          const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
-            targetNetwork,
-            selected,
-            finality,
-            commitments
-          );
 
-          setBusyLabel("Verifying Circuit & Proving Shielded L2 STARK...");
-          let env;
-          if (actionType === "frc34_transfer") {
-            env = await buildFrc34ShieldedTransferEnvelope({
+          if (actionType === "fortswap_redeem_claim") {
+            const res = await executeResumableVaultRedeemClaim({
               network: targetNetwork,
               account: activeAccount.fortitude,
-              contractAddress,
-              recipientShieldedAddress: String(sp.recipient),
-              amount: BigInt(String(sp.amount_base_units)),
-              l1Spends: spends,
-              l1AnchorRoot: anchorRoot,
+              accountId: activeAccount.id,
               chainId: identity.chainId,
               genesisHash: identity.genesisHash,
-            });
-          } else if (actionType === "frc34_deposit_to_escrow") {
-            const built = await buildFrc34DepositToEscrowEnvelope({
-              network: targetNetwork,
-              account: activeAccount.fortitude,
-              tokenAddress: contractAddress,
-              targetContract: String(sp.target_contract),
-              depositCommitmentHex: String(sp.deposit_commitment_hex),
-              amount: BigInt(String(sp.amount_base_units)),
-              l1Spends: spends,
-              l1AnchorRoot: anchorRoot,
-              chainId: identity.chainId,
-              genesisHash: identity.genesisHash,
-              gasLimit,
-            });
-            env = built.envelope;
-            verifierIdHex = built.verifierIdHex;
-          } else if (actionType === "frc34_claim_from_escrow") {
-            const built = await buildFrc34ClaimFromEscrowEnvelope({
-              network: targetNetwork,
-              account: activeAccount.fortitude,
-              tokenAddress: contractAddress,
-              claimLabel: sp.claim_label ?? sp.claimLabel,
+              vaultAddress: contractAddress,
+              claimLabel: String(sp.claim_label ?? sp.claimLabel ?? ""),
+              claimNonceHex: sp.claim_nonce_hex ?? sp.claimNonceHex,
               claimSecretHex: sp.claim_secret_hex ?? sp.claimSecretHex,
-              claimNonceHex: String(sp.claim_nonce_hex ?? sp.claimNonceHex),
-              amount: BigInt(String(sp.amount_base_units)),
-              l1Spends: spends,
-              l1AnchorRoot: anchorRoot,
-              chainId: identity.chainId,
-              genesisHash: identity.genesisHash,
               gasLimit,
-            });
-            env = built.envelope;
-            verifierIdHex = built.verifierIdHex;
-          } else if (actionType === "verified_l2_call") {
-            const built = await buildVerifiedGenericL2CallEnvelope({
-              network: targetNetwork,
-              account: activeAccount.fortitude,
-              params: {
-                contractAddress,
-                functionName: String(sp.function_name),
-                calldataPrefixHex: String(sp.calldata_prefix_hex),
-                privateDigests: sp.private_digests,
-                privateU128s: sp.private_u128s,
-                privateBools: sp.private_bools,
-                privateMerklePaths: sp.private_merkle_paths,
-                publicBytes32: sp.public_bytes32,
-                publicU128s: sp.public_u128s,
-                publicU64s: sp.public_u64s,
-                gasLimit,
-                scoped: sp.scoped !== false,
-                attachedValue: attached,
+              onStatus: (m) => setBusyLabel(m),
+              onPersistExit: async (entry) => {
+                await onPersistPendingExit?.(entry);
               },
-              l1Spends: spends,
-              l1AnchorRoot: anchorRoot,
-              chainId: identity.chainId,
-              genesisHash: identity.genesisHash,
+              onMarkClaimRedeemed: async (cc, txh) => {
+                await onMarkClaimRedeemed?.(cc, txh);
+              },
             });
-            env = built.envelope;
-            verifierIdHex = built.verifierIdHex;
+            hash = res.tx_hashes[res.tx_hashes.length - 1] || "";
+            setTxHashesResult(res.tx_hashes);
+            extraCompleteFields = {
+              tx_hashes: res.tx_hashes,
+              asset: res.asset,
+              amount_base_units: res.amount_base_units,
+            };
           } else {
-            throw new Error(`Unsupported shielded action_type: ${actionType}`);
+            const fee = fortShieldedCallFee(gasLimit);
+            const selected = selectFortNotesForSpend(notes, attached + fee);
+            const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+              targetNetwork,
+              selected,
+              finality,
+              commitments
+            );
+
+            setBusyLabel("Verifying Circuit & Proving Shielded L2 STARK...");
+            let env;
+            if (actionType === "frc34_transfer") {
+              env = await buildFrc34ShieldedTransferEnvelope({
+                network: targetNetwork,
+                account: activeAccount.fortitude,
+                contractAddress,
+                recipientShieldedAddress: String(sp.recipient),
+                amount: BigInt(String(sp.amount_base_units)),
+                l1Spends: spends,
+                l1AnchorRoot: anchorRoot,
+                chainId: identity.chainId,
+                genesisHash: identity.genesisHash,
+              });
+            } else if (actionType === "frc34_mint") {
+              const built = await buildFrc34MintEnvelope({
+                network: targetNetwork,
+                account: activeAccount.fortitude,
+                contractAddress,
+                amount: sp.amount_base_units ? BigInt(String(sp.amount_base_units)) : undefined,
+                testnetMinterSeedHex: sp.testnet_minter_seed_hex ?? sp.testnetMinterSeedHex,
+                recipientShieldedAddress: sp.recipient ? String(sp.recipient) : undefined,
+                l1Spends: spends,
+                l1AnchorRoot: anchorRoot,
+                chainId: identity.chainId,
+                genesisHash: identity.genesisHash,
+                gasLimit,
+              });
+              env = built.envelope;
+              verifierIdHex = built.verifierIdHex;
+              extraCompleteFields = { amount_base_units: built.amount.toString() };
+              void onAutoAddToken?.(targetNetwork, contractAddress);
+            } else if (actionType === "frc34_deposit_to_escrow") {
+              const built = await buildFrc34DepositToEscrowEnvelope({
+                network: targetNetwork,
+                account: activeAccount.fortitude,
+                tokenAddress: contractAddress,
+                targetContract: String(sp.target_contract),
+                depositCommitmentHex: String(sp.deposit_commitment_hex),
+                amount: BigInt(String(sp.amount_base_units)),
+                l1Spends: spends,
+                l1AnchorRoot: anchorRoot,
+                chainId: identity.chainId,
+                genesisHash: identity.genesisHash,
+                gasLimit,
+              });
+              env = built.envelope;
+              verifierIdHex = built.verifierIdHex;
+            } else if (actionType === "frc34_claim_from_escrow") {
+              const built = await buildFrc34ClaimFromEscrowEnvelope({
+                network: targetNetwork,
+                account: activeAccount.fortitude,
+                tokenAddress: contractAddress,
+                claimLabel: sp.claim_label ?? sp.claimLabel,
+                claimSecretHex: sp.claim_secret_hex ?? sp.claimSecretHex,
+                claimNonceHex: sp.claim_nonce_hex ?? sp.claimNonceHex,
+                amount: sp.amount_base_units ? BigInt(String(sp.amount_base_units)) : undefined,
+                l1Spends: spends,
+                l1AnchorRoot: anchorRoot,
+                chainId: identity.chainId,
+                genesisHash: identity.genesisHash,
+                gasLimit,
+              });
+              env = built.envelope;
+              verifierIdHex = built.verifierIdHex;
+              extraCompleteFields = { amount_base_units: built.amount.toString() };
+              void onAutoAddToken?.(targetNetwork, contractAddress);
+            } else if (actionType === "fortswap_claim_to_vault_note") {
+              const built = await buildVaultClaimToNoteEnvelope({
+                network: targetNetwork,
+                account: activeAccount.fortitude,
+                vaultAddress: contractAddress,
+                claimLabel: sp.claim_label ?? sp.claimLabel,
+                claimSecretHex: sp.claim_secret_hex ?? sp.claimSecretHex,
+                claimNonceHex: sp.claim_nonce_hex ?? sp.claimNonceHex,
+                l1Spends: spends,
+                l1AnchorRoot: anchorRoot,
+                chainId: identity.chainId,
+                genesisHash: identity.genesisHash,
+                gasLimit,
+              });
+              env = built.envelope;
+              verifierIdHex = built.verifierIdHex;
+              extraCompleteFields = {
+                asset: built.assetAddress,
+                amount_base_units: built.amount.toString(),
+              };
+            } else if (actionType === "fortswap_vault_withdraw") {
+              const built = await buildVaultWithdrawEnvelope({
+                network: targetNetwork,
+                account: activeAccount.fortitude,
+                vaultAddress: contractAddress,
+                assetAddress: String(sp.asset),
+                amount: BigInt(String(sp.amount_base_units)),
+                recipientOrClaimHex: sp.recipient_or_claim_hex ?? sp.recipientOrClaimHex,
+                l1Spends: spends,
+                l1AnchorRoot: anchorRoot,
+                chainId: identity.chainId,
+                genesisHash: identity.genesisHash,
+                gasLimit,
+              });
+              setBusyLabel("Broadcasting Vault Withdraw...");
+              const sub1 = await submitFortitudeTx(targetNetwork, built.envelope);
+              hash = sub1.tx_hash;
+              verifierIdHex = built.verifierIdHex;
+              extraCompleteFields = {
+                amount_base_units: built.amount.toString(),
+                asset: String(sp.asset),
+              };
+              if (
+                sp.settle_to_wallet === true &&
+                built.assetKind === VAULT_KIND_FRC34_ESCROW &&
+                built.tokenClaim
+              ) {
+                setBusyLabel("Waiting for Withdraw Finality before FRC-34 Settle...");
+                await waitForFortitudeTxReceipt(targetNetwork, sub1.tx_hash, 60_000, 2_000);
+                setBusyLabel("Step 2/2: Proving FRC-34 shieldedClaimFromEscrow...");
+                const [{ notes: n2, commitments: c2 }, fin2] = await Promise.all([
+                  getFortitudeUnspentNotes(targetNetwork, activeAccount.fortitude),
+                  getFortitudeFinalityLatest(targetNetwork),
+                ]);
+                const sel2 = selectFortNotesForSpend(n2, fortShieldedCallFee(gasLimit));
+                const { anchorRoot: ar2, spends: sp2 } = await fetchFortConsistentMerklePaths(
+                  targetNetwork,
+                  sel2,
+                  fin2,
+                  c2
+                );
+                const settleBuilt = await buildVaultSettleFrc34Envelope({
+                  network: targetNetwork,
+                  account: activeAccount.fortitude,
+                  tokenAddress: String(sp.asset),
+                  claimLabel: built.tokenClaim.claimLabel,
+                  claimNonceHex: built.tokenClaim.claimNonceHex,
+                  amount: built.amount,
+                  l1Spends: sp2,
+                  l1AnchorRoot: ar2,
+                  chainId: identity.chainId,
+                  genesisHash: identity.genesisHash,
+                  gasLimit,
+                });
+                const sub2 = await submitFortitudeTx(targetNetwork, settleBuilt.envelope);
+                extraCompleteFields.settle_tx_hash = sub2.tx_hash;
+                void onAutoAddToken?.(targetNetwork, String(sp.asset));
+              }
+              env = null;
+            } else if (actionType === "verified_l2_call") {
+              const built = await buildVerifiedGenericL2CallEnvelope({
+                network: targetNetwork,
+                account: activeAccount.fortitude,
+                params: {
+                  contractAddress,
+                  functionName: String(sp.function_name),
+                  args: sp.args,
+                  calldataPrefixHex: sp.calldata_prefix_hex ? String(sp.calldata_prefix_hex) : undefined,
+                  calldataSlots: sp.calldata_slots,
+                  privateDigests: sp.private_digests,
+                  privateU128s: sp.private_u128s,
+                  privateBools: sp.private_bools,
+                  privateMerklePaths: sp.private_merkle_paths,
+                  publicBytes32: sp.public_bytes32,
+                  publicU128s: sp.public_u128s,
+                  publicU64s: sp.public_u64s,
+                  gasLimit,
+                  scoped: sp.scoped !== false,
+                  attachedValue: attached,
+                },
+                l1Spends: spends,
+                l1AnchorRoot: anchorRoot,
+                chainId: identity.chainId,
+                genesisHash: identity.genesisHash,
+              });
+              env = built.envelope;
+              verifierIdHex = built.verifierIdHex;
+              extraCompleteFields = {
+                code_hash: built.codeHash,
+                public_inputs: built.publicInputs,
+              };
+            } else {
+              throw new Error(`Unsupported shielded action_type: ${actionType}`);
+            }
+            if (env) {
+              setBusyLabel("Broadcasting Shielded L2 Transaction...");
+              const res = await submitFortitudeTx(targetNetwork, env);
+              hash = res.tx_hash;
+              if (actionType === "frc34_claim_from_escrow" && sp.claim_label) {
+                // Best-effort mark saved claim redeemed
+                const c = await computeWalletClaimCommitment({
+                  network: targetNetwork,
+                  account: activeAccount.fortitude,
+                  contractAddress,
+                  claimLabel: String(sp.claim_label),
+                  claimNonceHex: sp.claim_nonce_hex ? String(sp.claim_nonce_hex) : undefined,
+                }).catch(() => null);
+                if (c) await onMarkClaimRedeemed?.(c.claimCommitmentHex, hash);
+              }
+            }
           }
-          setBusyLabel("Broadcasting Shielded L2 Transaction...");
-          const res = await submitFortitudeTx(targetNetwork, env);
-          hash = res.tx_hash;
         } else {
           setBusyLabel("Proving Scoped Contract Call...");
           const gasLimit = action.gas_limit || 5_000_000;
@@ -409,29 +709,40 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
             finality,
             commitments
           );
-          const payload = new Uint8Array(hexToBytes(action.calldata_hex || ""));
-          const tagSlots: Array<{ byte_offset: number; contract_address: string }> = Array.isArray(
-            action.payload?.scoped_tag_slots
-          )
-            ? action.payload.scoped_tag_slots
+          const rawDerived: FortDerivedSlotSpec[] = Array.isArray(action.payload?.derived_slots)
+            ? action.payload.derived_slots
             : [];
-          for (const slot of tagSlots) {
-            const off = Number(slot.byte_offset);
-            if (!Number.isInteger(off) || off < 4 || off + 32 > payload.length) {
-              throw new Error(`Invalid scoped_tag_slots byte_offset ${slot.byte_offset}`);
-            }
-            const derived = await getFortShieldedContractTag(
-              activeAccount.fortitude,
-              slot.contract_address
-            );
-            payload.set(derived, off);
+          const rawPayouts: FortPayoutSlotSpec[] = Array.isArray(action.payload?.payout_slots)
+            ? action.payload.payout_slots.map((s: any) => ({
+                byte_offset: Number(s.byte_offset),
+                encoding: "fip115_sealed" as const,
+                amount_base_units: BigInt(String(s.amount_base_units)),
+                ...(s.memo ? { memo: String(s.memo) } : {}),
+              }))
+            : [];
+          const patched = await patchCalldataWithSlots({
+            network: targetNetwork,
+            account: activeAccount.fortitude,
+            accountId: activeAccount.id,
+            rawPayload: hexToBytes(action.calldata_hex || ""),
+            scopedTagSlots: Array.isArray(action.payload?.scoped_tag_slots)
+              ? action.payload.scoped_tag_slots
+              : undefined,
+            derivedSlots: rawDerived.length ? rawDerived : undefined,
+            payoutSlots: rawPayouts.length ? rawPayouts : undefined,
+          });
+          if (patched.savedClaimsToPersist.length > 0) {
+            await onSaveClaims?.(patched.savedClaimsToPersist);
+            extraCompleteFields.claims = patched.claims;
           }
           const tx = buildFortShieldedContractCall({
             account: activeAccount.fortitude,
             spends,
             contractAddress: action.target,
-            payload,
+            payload: patched.payload,
             attachedValue: attached,
+            // B8 FIX: FIP-115 requires disclosedValue when attaching native FORT to payable custody calls (e.g. WFORT.deposit)!
+            disclosedValue: attached > 0n ? attached : null,
             fee,
             gasLimit,
             scoped: true,
@@ -465,7 +776,7 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
       }
 
       // Build compact permit artifact for DynamoDB (< 350 KiB item cap) when sign-only
-      const completeBody: Record<string, any> = {};
+      const completeBody: Record<string, any> = { ...extraCompleteFields };
       if (hash) completeBody.tx_hash = hash;
       if (action.kind === "contract_call" || action.kind === "scoped_permit" || action.kind === "shielded_action") {
         completeBody.contract_address = action.target;
@@ -536,7 +847,12 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
       : null;
 
   const isCompleted = Boolean(
-    txHash || (action?.kind === "scoped_permit" && signedPermit) || derivedTags
+    txHash ||
+      (action?.kind === "scoped_permit" && signedPermit) ||
+      derivedTags ||
+      claimResult ||
+      balanceResult ||
+      (txHashesResult && txHashesResult.length > 0)
   );
   const permitPayload = action?.kind === "scoped_permit" ? action.payload || {} : null;
   const shieldedPayload = action?.kind === "shielded_action" ? action.payload || {} : null;
@@ -548,6 +864,22 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
     action?.kind === "contract_call" && Array.isArray(action.payload?.scoped_tag_slots)
       ? action.payload.scoped_tag_slots
       : [];
+  const callDerivedSlots: Array<any> =
+    action?.kind === "contract_call" && Array.isArray(action.payload?.derived_slots)
+      ? action.payload.derived_slots
+      : [];
+  const callPayoutSlots: Array<any> =
+    action?.kind === "contract_call" && Array.isArray(action.payload?.payout_slots)
+      ? action.payload.payout_slots
+      : [];
+  const parsedBalanceAction = useMemo(() => {
+    if (action?.kind !== "shielded_balance") return null;
+    try {
+      return normalizeShieldedBalanceRequests(action.payload);
+    } catch {
+      return null;
+    }
+  }, [action]);
   const permitCbPreview = permitPayload?.callback_data_hex
     ? decodePermitCallbackPreview(String(permitPayload.callback_data_hex))
     : null;
@@ -596,7 +928,11 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                   ? "Authorize Shielded Action"
                   : action?.kind === "scoped_tags"
                     ? "Share Scoped Contract Tags"
-                    : "Authorize Transaction"}
+                    : action?.kind === "claim_commitment"
+                      ? "Derive Claim Commitment"
+                      : action?.kind === "shielded_balance"
+                        ? "Share Shielded Balances"
+                        : "Authorize Transaction"}
             </div>
             <span className="hp-badge purple">Passkey Protected</span>
           </div>
@@ -623,10 +959,52 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                 <strong>
                   {txHash
                     ? "Transaction Confirmed & Broadcast!"
-                    : derivedTags
-                      ? "Scoped Contract Tags Shared!"
-                      : "FRC-2634 Scoped Permit Signed Locally!"}
+                    : claimResult
+                      ? "Wallet Claim Commitment Derived!"
+                      : balanceResult
+                        ? "Consented Shielded Balances Shared!"
+                        : derivedTags
+                          ? "Scoped Contract Tags Shared!"
+                          : "FRC-2634 Scoped Permit Signed Locally!"}
                 </strong>
+                {claimResult && (
+                  <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
+                    <div className="hp-mono" style={{ fontSize: "0.71rem", wordBreak: "break-all" }}>
+                      Commitment: 0x{String(claimResult.claim_commitment_hex)}
+                    </div>
+                    <div className="hp-mono" style={{ fontSize: "0.71rem", wordBreak: "break-all" }}>
+                      Nonce: 0x{String(claimResult.claim_nonce_hex)}
+                    </div>
+                  </div>
+                )}
+                {balanceResult && (
+                  <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
+                    {balanceResult.length === 0 ? (
+                      <div className="hp-muted" style={{ fontSize: "0.74rem" }}>
+                        No balances consented (empty list returned).
+                      </div>
+                    ) : (
+                      balanceResult.map((b, i) => (
+                        <div key={i} className="hp-mono" style={{ fontSize: "0.71rem", wordBreak: "break-all" }}>
+                          {b.kind}
+                          {b.contract_address ? ` (${b.contract_address.slice(0, 12)}…)` : ""}:{" "}
+                          {b.sufficient !== undefined
+                            ? `sufficient=${String(b.sufficient)}`
+                            : `bal=${b.balance_base_units}, maxSpendable=${b.max_spendable_base_units}`}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+                {txHashesResult && txHashesResult.length > 1 && (
+                  <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 3 }}>
+                    {txHashesResult.map((h, i) => (
+                      <div key={i} className="hp-mono" style={{ fontSize: "0.71rem", wordBreak: "break-all" }}>
+                        Step {i + 1} Tx: {h}
+                      </div>
+                    ))}
+                  </div>
+                )}
                 {derivedTags && (
                   <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
                     {Object.entries(derivedTags).map(([addr, tag]) => (
@@ -711,7 +1089,11 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                           ? `Shielded L2 · ${String(shieldedPayload?.action_type || "")}`
                           : action.kind === "scoped_tags"
                             ? `Scoped Tags (${scopedTagsList.length})`
-                            : "Contract Call"}
+                            : action.kind === "claim_commitment"
+                              ? "Wallet Claim Commitment"
+                              : action.kind === "shielded_balance"
+                                ? "Shielded Balance Read"
+                                : "Contract Call"}
                   </span>
                 </div>
 
@@ -857,16 +1239,60 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                               : "Scoped contract tag"}
                           </span>
                         </div>
-                        {Object.values(
-                          (shieldedPayload.params.private_digests ?? {}) as Record<string, string>
-                        ).some((v) => typeof v === "string" && v.includes("$wallet.spendSk")) && (
-                          <div className="hp-alert error" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.74rem" }}>
-                            <AlertTriangle size={13} style={{ display: "inline", marginRight: 5 }} />
-                            <strong>Spend-Key Authority Proof:</strong> This generic circuit uses your
-                            wallet&apos;s <code>spendSk</code> privately. Raw <code>spendSk</code> is
-                            strictly blocked from public inputs, but only approve contracts you trust.
-                          </div>
-                        )}
+                        {(() => {
+                          const sp = (shieldedPayload.params || {}) as Record<string, any>;
+                          const authCheck = inspectL2RequestForSpendAuthority(sp);
+                          const fullEntries: Array<[string, string]> = [
+                            ...Object.entries((sp.args ?? {}) as Record<string, unknown>).map(
+                              ([k, v]): [string, string] => [`arg.${k}`, String(v)]
+                            ),
+                            ...Object.entries((sp.public_u128s ?? {}) as Record<string, unknown>).map(
+                              ([k, v]): [string, string] => [k, String(v)]
+                            ),
+                            ...Object.entries((sp.public_u64s ?? {}) as Record<string, unknown>).map(
+                              ([k, v]): [string, string] => [k, String(v)]
+                            ),
+                            ...Object.entries((sp.public_bytes32 ?? {}) as Record<string, unknown>).map(
+                              ([k, v]): [string, string] => [k, String(v)]
+                            ),
+                          ];
+                          return (
+                            <>
+                              {fullEntries.length > 0 && (
+                                <div
+                                  style={{
+                                    padding: "6px 8px",
+                                    borderRadius: 6,
+                                    background: "rgba(147, 64, 255, 0.06)",
+                                    fontSize: "0.71rem",
+                                    maxHeight: 170,
+                                    overflowY: "auto",
+                                    display: "flex",
+                                    flexDirection: "column",
+                                    gap: 4,
+                                  }}
+                                >
+                                  <div style={{ fontWeight: 700 }}>
+                                    Full Call &amp; Public Circuit Inputs ({fullEntries.length})
+                                  </div>
+                                  {fullEntries.map(([k, v]) => (
+                                    <div key={k} className="hp-mono" style={{ wordBreak: "break-all" }}>
+                                      <strong>{k}</strong>: {v}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                              {authCheck.touchesSpendAuthority && (
+                                <div className="hp-alert error" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.74rem" }}>
+                                  <AlertTriangle size={13} style={{ display: "inline", marginRight: 5 }} />
+                                  <strong>Spend-Key / Secret Authority Warning:</strong> This circuit
+                                  derives values from wallet secrets ({authCheck.reasons.join("; ")}).
+                                  Derived public values become visible on-chain. Only approve contracts you trust.
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
                       </>
                     )}
                     <div className="hp-alert" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.75rem" }}>
@@ -876,6 +1302,85 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                       <code>spend_sk</code> and note secrets never leave Honeypot.
                     </div>
                   </>
+                )}
+
+                {action.kind === "claim_commitment" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div>
+                      <div className="hp-muted" style={{ fontSize: "0.74rem" }}>Target Contract (Vault / FRC-34)</div>
+                      <div className="hp-mono" style={{ fontSize: "0.73rem", wordBreak: "break-all", marginTop: 2 }}>
+                        {String(action.payload?.contract_address || action.target)}
+                      </div>
+                    </div>
+                    <div className="hp-row">
+                      <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Claim Label</span>
+                      <span className="hp-mono" style={{ fontWeight: 700, fontSize: "0.78rem" }}>
+                        {String(action.payload?.claim_label || "")}
+                      </span>
+                    </div>
+                    <div className="hp-alert" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.74rem" }}>
+                      Only the public commitment &amp; nonce are returned. Your claim secret stays
+                      inside Honeypot RAM and the claim is saved in your encrypted vault.
+                    </div>
+                  </div>
+                )}
+
+                {action.kind === "shielded_balance" && parsedBalanceAction && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div className="hp-muted" style={{ fontSize: "0.74rem" }}>
+                      Select ONLY the shielded balances to disclose (mode:{" "}
+                      <code>{parsedBalanceAction.mode}</code>). All items default to{" "}
+                      <strong>off</strong>. Zero note IDs are returned.
+                    </div>
+                    {parsedBalanceAction.requests.map((item, idx) => {
+                      const k = shieldedBalanceConsentKey(item);
+                      return (
+                        <label
+                          key={`${k}-${idx}`}
+                          style={{
+                            display: "flex",
+                            alignItems: "flex-start",
+                            gap: 8,
+                            cursor: "pointer",
+                            padding: "6px 8px",
+                            borderRadius: 6,
+                            background: "rgba(147, 64, 255, 0.06)",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(consentedBalanceKeys[k])}
+                            onChange={(e) =>
+                              setConsentedBalanceKeys((prev) => ({
+                                ...prev,
+                                [k]: e.target.checked,
+                              }))
+                            }
+                            style={{ accentColor: "#9340ff", marginTop: 2 }}
+                          />
+                          <div style={{ flex: 1 }}>
+                            <div style={{ fontWeight: 700, fontSize: "0.75rem" }}>
+                              {item.kind === "native_fort"
+                                ? "Native Shielded FORT"
+                                : item.kind === "fortswap_vault"
+                                  ? "FortSwap Vault Notes"
+                                  : "Private FRC-34 Token"}
+                            </div>
+                            {item.contract_address && (
+                              <div className="hp-mono" style={{ fontSize: "0.69rem", wordBreak: "break-all" }}>
+                                Contract: {item.contract_address}
+                              </div>
+                            )}
+                            {item.asset && (
+                              <div className="hp-mono" style={{ fontSize: "0.69rem", wordBreak: "break-all" }}>
+                                Asset: {item.asset}
+                              </div>
+                            )}
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
                 )}
 
                 {action.kind === "scoped_tags" && (
@@ -937,11 +1442,57 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                         ))}
                       </div>
                     )}
+                    {callDerivedSlots.length > 0 && (
+                      <div
+                        style={{
+                          padding: "6px 8px",
+                          borderRadius: 6,
+                          background: "rgba(147, 64, 255, 0.07)",
+                          fontSize: "0.72rem",
+                        }}
+                      >
+                        <div style={{ fontWeight: 600, marginBottom: 3 }}>
+                          Wallet-Derived Claim Slots ({callDerivedSlots.length})
+                        </div>
+                        {callDerivedSlots.map((s, idx) => (
+                          <div key={idx} className="hp-mono" style={{ fontSize: "0.69rem", wordBreak: "break-all" }}>
+                            offset {s.byte_offset}:{" "}
+                            {s.claim
+                              ? `claim("${s.claim.claim_label}") @ ${s.claim.contract_address}`
+                              : `scopedTag(${s.scoped_tag_contract})`}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {callPayoutSlots.length > 0 && (
+                      <div
+                        style={{
+                          padding: "6px 8px",
+                          borderRadius: 6,
+                          background: "rgba(16, 185, 129, 0.1)",
+                          border: "1px solid rgba(16, 185, 129, 0.3)",
+                          fontSize: "0.72rem",
+                        }}
+                      >
+                        <div style={{ fontWeight: 600, marginBottom: 3 }}>
+                          Wallet-Sealed Native FORT Payout Slots ({callPayoutSlots.length})
+                        </div>
+                        {callPayoutSlots.map((s, idx) => (
+                          <div key={idx} className="hp-mono" style={{ fontSize: "0.69rem", wordBreak: "break-all" }}>
+                            offset {s.byte_offset}: {formatBaseUnitsPreview(String(s.amount_base_units), "FORT")} &rarr; sealed to your wallet
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     {action.amount && (
                       <div className="hp-row">
-                        <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Amount</span>
-                        <span className="hp-mono" style={{ fontWeight: 700 }}>
-                          {action.amount} {action.symbol || targetNetwork?.symbol || ""}
+                        <span className="hp-muted" style={{ fontSize: "0.78rem" }}>
+                          {action.kind === "contract_call" ? "Attached FORT Value (Disclosed)" : "Amount"}
+                        </span>
+                        <span className="hp-mono" style={{ fontWeight: 700, fontSize: "0.78rem" }}>
+                          {action.kind === "contract_call"
+                            ? formatBaseUnitsPreview(action.amount, "FORT")
+                            : `${action.amount} ${action.symbol || targetNetwork?.symbol || ""}`}
                         </span>
                       </div>
                     )}
@@ -996,7 +1547,11 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                   ? busyLabel
                   : action.kind === "scoped_tags"
                     ? "Confirm with Passkey & Share Consented Tags"
-                    : action.kind === "scoped_permit"
+                    : action.kind === "claim_commitment"
+                      ? "Confirm with Passkey & Derive Claim Commitment"
+                      : action.kind === "shielded_balance"
+                        ? "Confirm with Passkey & Share Selected Balances"
+                        : action.kind === "scoped_permit"
                       ? permitPayload?.auto_submit !== false
                         ? "Confirm with Passkey, Prove & Submit"
                         : "Confirm with Passkey & Sign Permit"

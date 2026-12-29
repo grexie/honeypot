@@ -1,0 +1,149 @@
+[
+  {
+    "function_name": "depositFRC20WithTagProof",
+    "signature": "depositFRC20WithTagProof(tag32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes)",
+    "selector": "0x28a6675e",
+    "verifier_id_hex": "1ad1c282545a687f47493c7512e318a5c1725db23084343fd4c47b9d69ba1bb6",
+    "descriptor_hex": "46544c324453303108080100e821fe3ea7c7ae547baa4fb3ad7ae223c2cc4c9ae5b4e17779f09e1656b25f008a765f15a4d4f1376bbbd060fd1055295e05af1f4f9dd162158ea46964a5707e317a1571b36a6377a326521e8348985911734f21bbf6b41f2508c745eba2ba51bb04435f262c9e64341b9119b70d4e12b1703024259e1e0c44fd9a669e544d17013552092d89514f86a3533a6af9152c5e43343d57afab03e5f766122d3ff973bf30cd10fca2030aa732eb420ef49a4771244c7b9e5e0d3a397ac43b29c3d34f27a308300c348179c90ea73ce4505917cf215510aacbf846ac4c5f328f15fc198ed5f201e035f843fbd393587614c615d8f00e1e9da511036ed91a5cb87dff659251324e15e13031c9bbbd2b71bc0d7a56ee7d7dfe9ddd7307d6545a35d6a12a51c1c86416327a4956227307abafaf2cf9419a366d696f430bd09247a3dfc13173d5bc11d326c44ee5dd7179b33118146536d1253387fb2b98f7a4437dbc9217f8b3fa5cb605802cf9af2245a34f7c367b53fa5412aa0719884df676795bc2274a5ae940980da20e6d3abd54969c06302c05562b5d7a161bdc04d675a1a8503c594b6950e1cc2554ff30c374a045ae661753035a38bf7063cff14b46752ef9628ecb27558caae943ef9dc2692c8dd63c8e0b0f788af8245b8865450b7e43e81866997a440b04c42d6533d9418977697a6614210aadca26111a8e2d335128c1183a1e6a35ee5a6b5e5cd52a61c5779f750055d8113abc70227303045d7807934d",
+    "log_rows": 8,
+    "proof_weight": 1,
+    "num_public_blocks": 8,
+    "public_bindings": [
+      {
+        "CanonicalDigest": {
+          "param_name": "assetHash"
+        }
+      },
+      {
+        "CanonicalDigest": {
+          "param_name": "zeroSalt"
+        }
+      },
+      {
+        "CanonicalDigest": {
+          "param_name": "tokenOwnerTag"
+        }
+      },
+      {
+        "CanonicalDigest": {
+          "param_name": "depositNf"
+        }
+      },
+      {
+        "CanonicalDigest": {
+          "param_name": "depositNonce"
+        }
+      },
+      {
+        "CanonicalDigest": {
+          "param_name": "routerHash"
+        }
+      },
+      {
+        "CanonicalDigest": {
+          "param_name": "beneficiaryHash"
+        }
+      },
+      {
+        "Uint128Limbs": {
+          "param_name": "amount"
+        }
+      }
+    ],
+    "private_bindings": [
+      {
+        "InitReg": {
+          "name": "spendSk",
+          "reg_idx": 0
+        }
+      }
+    ],
+    "program": {
+      "name": "FortSwapV2Router::depositFRC20WithTagProof",
+      "log_rows": 8,
+      "num_public_blocks": 8,
+      "num_witness_digests": 0,
+      "num_merkle_paths": 0,
+      "ops": [
+        {
+          "Poseidon2Sponge": {
+            "dom": 1179910406,
+            "inputs": [
+              {
+                "Pub": 0
+              },
+              {
+                "Pub": 1
+              }
+            ],
+            "out_reg": 1,
+            "bind_pub": null,
+            "bind_pub_if_active": null
+          }
+        },
+        {
+          "Poseidon2Sponge": {
+            "dom": 1179910407,
+            "inputs": [
+              {
+                "Reg": 0
+              },
+              {
+                "Reg": 1
+              }
+            ],
+            "out_reg": null,
+            "bind_pub": 2,
+            "bind_pub_if_active": null
+          }
+        },
+        {
+          "Poseidon2Sponge": {
+            "dom": 1179931137,
+            "inputs": [
+              {
+                "Reg": 0
+              },
+              {
+                "Pub": 4
+              }
+            ],
+            "out_reg": null,
+            "bind_pub": 3,
+            "bind_pub_if_active": null
+          }
+        },
+        {
+          "Move": {
+            "src": {
+              "Pub": 5
+            },
+            "out_reg": null,
+            "bind_pub": null,
+            "bind_pub_if_active": null
+          }
+        },
+        {
+          "Move": {
+            "src": {
+              "Pub": 6
+            },
+            "out_reg": null,
+            "bind_pub": null,
+            "bind_pub_if_active": null
+          }
+        },
+        {
+          "Move": {
+            "src": {
+              "Pub": 7
+            },
+            "out_reg": null,
+            "bind_pub": null,
+            "bind_pub_if_active": null
+          }
+        }
+      ]
+    }
+  }
+]
