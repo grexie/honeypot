@@ -21,6 +21,7 @@ import {
   zkPoseidon2Compress,
   zkPoseidon2HashBytes,
   zkPoseidon2Sponge,
+  zkProveFip114L2,
   zkU128ToLimbs5Pad8,
   type CompiledForlicaCircuitJson,
   type Fip4AbiEntry,
@@ -44,20 +45,190 @@ import scopedPermitCircuitsRaw from "./scopedPermitCircuit.json";
 
 const SCOPED_PERMIT_CIRCUITS = scopedPermitCircuitsRaw as unknown as readonly CompiledForlicaCircuitJson[];
 
-const DOM_SPEND_PK = 0x46540101;
-const DOM_CALLER_TAG = 0x46540107;
 const DOM_FRC2634_SCOPED_SCOPE = 0x46542606;
 const DOM_FRC2634_SCOPED_NF = 0x46542607;
 const DOM_FRC2634_SCOPED_DIGEST = 0x46542608;
 export const DOM_WALLET_CLAIM_SECRET = 0x46545343; // "FTSC" — deterministic wallet-held claim secret
 export const DOM_WALLET_CLAIM_NONCE = 0x46545344; // "FTSD" — deterministic seed-recoverable claim nonce
+export const DOM_CONTRACT_SPEND_SK = 0x4654534b; // "FTSK" — per-contract isolated spend key (`Grok WALLET-001`)
+/** Explicitly audited Poseidon2 domains permitted when combined with `$wallet.spendSk` in generic L2 derivations (`WALLET-006`). */
+const AUDITED_SPEND_SK_POSEIDON2_DOMAINS = new Set<number>([
+  0x46545201, // FortSwap Router tag-proof deposit nullifier: P(0x46545201, spendSk, depositNonce)
+]);
 const DOM_FS_CLAIM = 0x46545306;
 const ZERO_32 = new Uint8Array(32);
+const SHIELDED_TREE_DEPTH = 20;
+
+export interface HoneypotForlicaWitness {
+  privateDigests?: Record<string, Uint8Array | string>;
+  privateU128s?: Record<string, bigint>;
+  privateBools?: Record<string, boolean>;
+  privateMerklePaths?: Record<string, readonly L2MerklePathStep[]>;
+  publicBytes32?: Record<string, Uint8Array | string>;
+  publicU128s?: Record<string, bigint>;
+  publicU64s?: Record<string, bigint>;
+  zkBlindingSeedHex?: string;
+}
+
+function asBytes32(v: Uint8Array | string, label: string): Uint8Array {
+  const b = v instanceof Uint8Array ? v : hexToBytes(v);
+  if (b.length !== 32) {
+    throw new Error(`Expected 32 bytes for '${label}', got ${b.length}`);
+  }
+  return b;
+}
+
+function asU128(v: bigint | number | string, label: string): bigint {
+  const bi = typeof v === "bigint" ? v : BigInt(v);
+  if (bi < 0n || bi > (1n << 128n) - 1n) {
+    throw new RangeError(`uint128 '${label}' out of range: ${bi.toString()}`);
+  }
+  return bi;
+}
+
+function asU64(v: bigint | number | string, label: string): bigint {
+  const bi = typeof v === "bigint" ? v : BigInt(v);
+  if (bi < 0n || bi > (1n << 64n) - 1n) {
+    throw new RangeError(`u64 '${label}' out of range: ${bi.toString()}`);
+  }
+  return bi;
+}
+
+/**
+ * Protocol V15 (`FTL2ST02`/`FTL2PF02`, `ZK-010`) + legacy (`FTL2ST01`/`FTL2PF01`) Forlica circuit prover.
+ * When `opts.statementVersion !== 1` and a positive `opts.chainId` is provided, binds the proof
+ * cryptographically to `(chainId, contractAddress)` (`FTL2PF02`), matching all `forc 0.8.7` contracts.
+ */
+export function proveHoneypotForlicaCircuit(
+  circuit: CompiledForlicaCircuitJson,
+  contractAddress: string,
+  witness: HoneypotForlicaWitness,
+  opts?: { chainId?: number; statementVersion?: 1 | 2 }
+): ReturnType<typeof proveForlicaCircuit> {
+  const useV2 = opts?.statementVersion !== 1 && Number.isSafeInteger(opts?.chainId) && (opts?.chainId ?? 0) > 0;
+  if (!useV2) {
+    return proveForlicaCircuit(circuit, contractAddress, witness);
+  }
+
+  const zeroHex = "00".repeat(32);
+  const initRegs = Array<string>(8).fill(zeroHex);
+  const values = Array<string>(8).fill("0");
+  let activeFlag = false;
+  let maxWd = 0;
+  let maxMp = 0;
+  for (const pb of circuit.private_bindings as Array<Record<string, any>>) {
+    if ("WitnessDigest" in pb) maxWd = Math.max(maxWd, pb.WitnessDigest.witness_idx + 1);
+    if ("MerklePath20" in pb) maxMp = Math.max(maxMp, pb.MerklePath20.path_idx + 1);
+  }
+  const digests = Array<string>(maxWd).fill(zeroHex);
+  const merklePaths: Array<Array<[boolean, string]>> = Array.from({ length: maxMp }, () => []);
+
+  for (const pb of circuit.private_bindings as Array<Record<string, any>>) {
+    if ("InitReg" in pb) {
+      const { name, reg_idx } = pb.InitReg;
+      const v = witness.privateDigests?.[name];
+      if (!v) throw new Error(`missing private digest '${name}'`);
+      initRegs[reg_idx] = bytesToHex(asBytes32(v, name));
+    } else if ("WitnessDigest" in pb) {
+      const { name, witness_idx } = pb.WitnessDigest;
+      const v = witness.privateDigests?.[name];
+      if (!v) throw new Error(`missing private digest '${name}'`);
+      digests[witness_idx] = bytesToHex(asBytes32(v, name));
+    } else if ("Uint128Val" in pb) {
+      const { name, val_idx } = pb.Uint128Val;
+      if (typeof name === "string" && name.startsWith("__pub_")) {
+        const pubName = name.slice("__pub_".length);
+        const v =
+          witness.publicU128s?.[pubName] !== undefined
+            ? asU128(witness.publicU128s[pubName], pubName)
+            : witness.publicU64s?.[pubName] !== undefined
+              ? asU64(witness.publicU64s[pubName], pubName)
+              : undefined;
+        if (v === undefined) throw new Error(`missing public integer '${pubName}'`);
+        values[val_idx] = v.toString();
+      } else {
+        const v = witness.privateU128s?.[name];
+        if (v === undefined) throw new Error(`missing private uint128 '${name}'`);
+        values[val_idx] = asU128(v, name).toString();
+      }
+    } else if ("ActiveBool" in pb) {
+      const v = witness.privateBools?.[pb.ActiveBool.name];
+      if (v === undefined) throw new Error(`missing private bool '${pb.ActiveBool.name}'`);
+      activeFlag = Boolean(v);
+    } else if ("MerklePath20" in pb) {
+      const { name, path_idx } = pb.MerklePath20;
+      const p = witness.privateMerklePaths?.[name];
+      if (!p) throw new Error(`missing private merkle20 '${name}'`);
+      if (p.length !== SHIELDED_TREE_DEPTH) {
+        throw new RangeError(`merkle20 '${name}' must have ${SHIELDED_TREE_DEPTH} levels (got ${p.length})`);
+      }
+      merklePaths[path_idx] = p.map(([dir, sib], lv) => [
+        Boolean(dir),
+        bytesToHex(asBytes32(sib, `${name}[${lv}]`)),
+      ]);
+    } else {
+      throw new Error(`unrecognized Forlica private_binding variant: ${JSON.stringify(pb)}`);
+    }
+  }
+
+  const contractAddrBytes = decodeFortAddress(contractAddress);
+  const contractDigest = zkPoseidon2HashBytes(contractAddrBytes);
+  const publicBlocksHex: string[] = [];
+  for (const b of circuit.public_bindings as Array<any>) {
+    if (b === "ContractAddress") {
+      publicBlocksHex.push(bytesToHex(contractDigest));
+    } else if (typeof b === "object" && b !== null && "CanonicalDigest" in b) {
+      const pname = b.CanonicalDigest.param_name;
+      const v = witness.publicBytes32?.[pname];
+      if (!v) throw new Error(`missing public canonical bytes32 '${pname}'`);
+      publicBlocksHex.push(bytesToHex(asBytes32(v, pname)));
+    } else if (typeof b === "object" && b !== null && "HashedBytes32" in b) {
+      const pname = b.HashedBytes32.param_name;
+      const v = witness.publicBytes32?.[pname];
+      if (!v) throw new Error(`missing public hashed bytes32 '${pname}'`);
+      publicBlocksHex.push(bytesToHex(zkPoseidon2HashBytes(asBytes32(v, pname))));
+    } else if (typeof b === "object" && b !== null && "Uint128Limbs" in b) {
+      const pname = b.Uint128Limbs.param_name;
+      const v = witness.publicU128s?.[pname];
+      if (v === undefined) throw new Error(`missing public uint128 '${pname}'`);
+      publicBlocksHex.push(bytesToHex(zkU128ToLimbs5Pad8(asU128(v, pname))));
+    } else if (typeof b === "object" && b !== null && "ScalarU64Limbs" in b) {
+      const pname = b.ScalarU64Limbs.param_name;
+      const v = witness.publicU64s?.[pname];
+      if (v === undefined) throw new Error(`missing public u64 '${pname}'`);
+      publicBlocksHex.push(bytesToHex(zkU128ToLimbs5Pad8(asU64(v, pname))));
+    } else {
+      throw new Error(`unrecognized Forlica public_binding variant: ${JSON.stringify(b)}`);
+    }
+  }
+
+  const req: any = {
+    program: circuit.program,
+    init_regs_hex: initRegs,
+    digests_hex: digests,
+    values,
+    active_flag: activeFlag,
+    merkle_paths: merklePaths,
+    public_blocks_hex: publicBlocksHex,
+    zk_blinding_seed_hex: witness.zkBlindingSeedHex,
+    chain_id: opts!.chainId,
+    contract_address_hex: bytesToHex(contractAddrBytes),
+  };
+  const res = zkProveFip114L2(req);
+  if (bytesToHex(res.verifierId) !== circuit.verifier_id_hex) {
+    throw new Error(
+      `compiled verifierId mismatch for ${circuit.function_name}: expected ${circuit.verifier_id_hex}, got ${bytesToHex(res.verifierId)}`
+    );
+  }
+  return res;
+}
 
 export interface DecodedPermitCallbackPreview {
   kind: "router_deposit" | "v2_swap" | "v2_claim_swap" | "v2_add_liquidity" | "v2_swap_for_fort" | "raw";
   summary: string;
   byteLength: number;
+  rawHexPreview: string;
+  heuristicWarning?: string;
   beneficiaryTagHex?: string;
   tokenOutTagHex?: string;
   recipientTagHex?: string;
@@ -84,18 +255,31 @@ function decodeU64LeLocal(bytes: Uint8Array): bigint {
 /**
  * Decodes known FortSwap / FRC-2634 `callback_data_hex` payloads so users see the exact
  * recipient tag, output token, minimum output, and deadline before authorizing a permit.
+ * Always attaches raw hex and flags heuristic decoding when the spender contract is unverified (`WALLET-008`).
  */
-export function decodePermitCallbackPreview(rawHex?: string | null): DecodedPermitCallbackPreview | null {
+export function decodePermitCallbackPreview(
+  rawHex?: string | null,
+  verifiedSpenderName?: string | null
+): DecodedPermitCallbackPreview | null {
   if (!rawHex || typeof rawHex !== "string") return null;
   const clean = rawHex.trim().replace(/^0x/i, "");
   if (!clean || clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) return null;
   const bytes = hexToBytes(clean);
+  const rawHexPreview = `0x${clean}`;
+  const isKnownRouter =
+    typeof verifiedSpenderName === "string" &&
+    /FortSwap|ShieldedAssetVault|Router/i.test(verifiedSpenderName);
+  const heuristicWarning = !isKnownRouter
+    ? "Heuristic length-based preview for unverified spender contract — verify exact spender address and raw hex bytes below."
+    : undefined;
   if (bytes.length === 32) {
     const tagHex = bytesToHex(bytes);
     return {
       kind: "router_deposit",
       summary: `Credit Beneficiary Tag 0x${tagHex}`,
       byteLength: 32,
+      rawHexPreview,
+      heuristicWarning,
       beneficiaryTagHex: tagHex,
     };
   }
@@ -108,6 +292,8 @@ export function decodePermitCallbackPreview(rawHex?: string | null): DecodedPerm
       kind: "v2_swap",
       summary: `Atomic V2 Swap -> Recipient 0x${recipientTagHex.slice(0, 12)}… (minOut ${amountOutMin})`,
       byteLength: 104,
+      rawHexPreview,
+      heuristicWarning,
       tokenOutTagHex,
       recipientTagHex,
       amountOutMin,
@@ -126,21 +312,28 @@ export function decodePermitCallbackPreview(rawHex?: string | null): DecodedPerm
           ? `Atomic V2 Swap -> Token Escrow Claim 0x${claimHex.slice(0, 12)}… (minOut ${amountOutMin})`
           : `Atomic V2 Swap -> Vault Shielded Claim 0x${claimHex.slice(0, 12)}… (minOut ${amountOutMin})`,
       byteLength: 105,
+      rawHexPreview,
+      heuristicWarning,
       tokenOutTagHex,
       recipientTagHex: claimHex,
       amountOutMin,
       deadlineMs,
     };
   }
-  if (bytes.length === 1439 && bytes[0] === 4) {
+  if (bytes.length === 1439 && (bytes[0] === 4 || bytes[0] === 5)) {
     const benefHex = bytesToHex(bytes.slice(1, 33));
     const minOut = decodeU256LeLocal(bytes.slice(33, 65)).toString();
     const payout = decodeU256LeLocal(bytes.slice(65, 97)).toString();
     const deadlineMs = Number(decodeU64LeLocal(bytes.slice(97, 105)));
     return {
       kind: "v2_swap_for_fort",
-      summary: `Atomic Swap -> Unwrap ${payout} native FORT (minOut ${minOut})`,
+      summary:
+        bytes[0] === 5
+          ? `Atomic Swap -> Unwrap ${payout} native FORT (excess to Vault claim 0x${benefHex.slice(0, 12)}…, minOut ${minOut})`
+          : `Atomic Swap -> Unwrap ${payout} native FORT (excess to credit tag 0x${benefHex.slice(0, 12)}…, minOut ${minOut})`,
       byteLength: 1439,
+      rawHexPreview,
+      heuristicWarning,
       beneficiaryTagHex: benefHex,
       amountOutMin: minOut,
       deadlineMs,
@@ -150,27 +343,78 @@ export function decodePermitCallbackPreview(rawHex?: string | null): DecodedPerm
     kind: "raw",
     summary: `${bytes.length} bytes opaque callbackData (0x${clean.slice(0, 32)}${clean.length > 32 ? "…" : ""})`,
     byteLength: bytes.length,
+    rawHexPreview,
   };
 }
 
 /**
  * Namespaces a user/dApp `claim_label` by dApp origin so two dApps can never collide on the same
- * claim secret/nonce, while preserving direct MCP labels unchanged.
+ * claim secret/nonce (`WALLET-005`, `R4-5`).
+ *
+ * Security invariant:
+ * - Untrusted dApps/MCP callers MUST NEVER bypass origin isolation by supplying a pre-prefixed
+ *   `origin:...` label or `|` delimiter; any such label is strictly rejected unless
+ *   `opts.allowInternalPreScoped === true` (wallet-internal recovery from encrypted vault only).
  */
-export function namespaceClaimLabel(claimLabel: string, origin?: string | null): string {
+export function namespaceClaimLabel(
+  claimLabel: string,
+  origin?: string | null,
+  opts?: { allowInternalPreScoped?: boolean }
+): string {
   const clean = claimLabel.trim();
-  if (!clean || clean.length > 128) {
+  if (!clean) {
+    throw new Error("claim_label must be 1..=128 characters.");
+  }
+  const hasOriginPrefix = /^origin:/i.test(clean);
+  if (hasOriginPrefix || clean.includes("|")) {
+    if (opts?.allowInternalPreScoped && hasOriginPrefix && clean.includes("|")) {
+      // Allow pre-scoped labels up to 256 chars so valid 80..=128 char raw labels scoped
+      // under `origin:mcp:hcid_...|<label>` or `origin:https://...|<label>` are never stranded (`B2`).
+      if (clean.length > 256) {
+        throw new Error("Pre-scoped claim_label exceeds maximum length (256 characters).");
+      }
+      return clean;
+    }
+    throw new Error(
+      "Security block: untrusted claim_label must not start with 'origin:' or contain '|'."
+    );
+  }
+  if (clean.length > 128) {
     throw new Error("claim_label must be 1..=128 characters.");
   }
   if (!origin || !origin.trim()) return clean;
-  if (clean.startsWith("origin:")) return clean;
   let normOrigin = origin.trim();
   try {
-    normOrigin = new URL(normOrigin).origin.toLowerCase();
+    const parsed = new URL(normOrigin);
+    // Only extract `.origin` for standard web origins (`http:`/`https:`).
+    // Custom scheme namespaces such as `mcp:<client_id>` yield `URL.origin === "null"`,
+    // which would otherwise collapse every MCP client into `origin:null|...`!
+    if (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.origin &&
+      parsed.origin !== "null"
+    ) {
+      normOrigin = parsed.origin.toLowerCase();
+    } else {
+      normOrigin = normOrigin.replace(/\|/g, "_").toLowerCase();
+    }
   } catch {
-    normOrigin = normOrigin.toLowerCase();
+    normOrigin = normOrigin.replace(/\|/g, "_").toLowerCase();
   }
   return `origin:${normOrigin}|${clean}`;
+}
+
+/**
+ * Derives a contract-isolated spend key `P(0x4654534B, spendSk, H(contractAddress))`
+ * so generic third-party L2 circuits can authenticate wallet ownership for a specific contract
+ * without ever receiving the user's global L1/Vault/FRC-34 `spendSk` (`Grok WALLET-001`).
+ */
+export function deriveContractScopedSpendSk(
+  spendSk: Uint8Array,
+  contractAddress: string
+): Uint8Array {
+  const addrHash = zkPoseidon2HashBytes(decodeFortAddress(contractAddress));
+  return zkPoseidon2Sponge(DOM_CONTRACT_SPEND_SK, [spendSk, addrHash]);
 }
 
 /**
@@ -224,6 +468,28 @@ function randomCanonicalDigest(): Uint8Array {
   const raw = new Uint8Array(32);
   crypto.getRandomValues(raw);
   return zkPoseidon2HashBytes(raw);
+}
+
+/**
+ * Computes the FortSwap v0.8.7 `domainSeparator` folding `(contractAddr, chainId, genesisHash)`:
+ * `poseidon2Compress(poseidon2Compress(poseidon2(contractAddr), poseidon2(u64_le(chainId))), poseidon2(genesisHash))`.
+ * Contracts also expose `domainSeparator()` (`0x91e6d412`) via `fort_call`, which Honeypot queries on-chain.
+ */
+export function computeFortSwapV087DomainSeparator(
+  contractAddr: string,
+  chainId: bigint | number,
+  genesisHash: Uint8Array | string
+): Uint8Array {
+  const addrBytes = decodeFortAddress(contractAddr);
+  const genesisBytes = typeof genesisHash === "string" ? hexToBytes(genesisHash) : genesisHash;
+  if (genesisBytes.length !== 32) {
+    throw new Error("genesisHash must be 32 bytes.");
+  }
+  const baseDom = zkPoseidon2Compress(
+    zkPoseidon2HashBytes(addrBytes),
+    zkPoseidon2HashBytes(u64le(BigInt(chainId)))
+  );
+  return zkPoseidon2Compress(baseDom, zkPoseidon2HashBytes(genesisBytes));
 }
 
 export async function queryContractDomainSeparator(
@@ -284,6 +550,7 @@ export async function computeWalletClaimCommitment(args: {
   claimLabel: string;
   origin?: string | null;
   claimNonceHex?: string | null;
+  allowInternalPreScoped?: boolean;
 }): Promise<{
   claimCommitmentHex: string;
   claimNonceHex: string;
@@ -294,23 +561,31 @@ export async function computeWalletClaimCommitment(args: {
   await ensureFortZkReady();
   const domainSep = await queryContractDomainSeparator(args.network, args.contractAddress);
   const spendSk = deriveFrcKoalaSpendSk(args.account.spendKey);
-  const scopedLabel = namespaceClaimLabel(args.claimLabel, args.origin);
-  const claimSecret = deriveWalletClaimSecret(spendSk, scopedLabel);
-  const claimNonce =
-    args.claimNonceHex && args.claimNonceHex.trim()
-      ? hexToBytes(args.claimNonceHex.trim())
-      : deriveDeterministicClaimNonce(spendSk, domainSep, scopedLabel);
-  if (claimNonce.length !== 32) {
-    throw new Error("claim_nonce_hex must be 32 bytes (64 hex chars).");
+  let claimSecret: Uint8Array | null = null;
+  try {
+    const scopedLabel = namespaceClaimLabel(args.claimLabel, args.origin, {
+      allowInternalPreScoped: args.allowInternalPreScoped,
+    });
+    claimSecret = deriveWalletClaimSecret(spendSk, scopedLabel);
+    const claimNonce =
+      args.claimNonceHex && args.claimNonceHex.trim()
+        ? hexToBytes(args.claimNonceHex.trim())
+        : deriveDeterministicClaimNonce(spendSk, domainSep, scopedLabel);
+    if (claimNonce.length !== 32) {
+      throw new Error("claim_nonce_hex must be 32 bytes (64 hex chars).");
+    }
+    const claimCommitment = zkPoseidon2Sponge(DOM_FS_CLAIM, [domainSep, claimSecret, claimNonce]);
+    return {
+      claimCommitmentHex: bytesToHex(claimCommitment),
+      claimNonceHex: bytesToHex(claimNonce),
+      claimLabel: args.claimLabel.trim(),
+      scopedLabel,
+      domainSepHex: bytesToHex(domainSep),
+    };
+  } finally {
+    spendSk.fill(0);
+    if (claimSecret) claimSecret.fill(0);
   }
-  const claimCommitment = zkPoseidon2Sponge(DOM_FS_CLAIM, [domainSep, claimSecret, claimNonce]);
-  return {
-    claimCommitmentHex: bytesToHex(claimCommitment),
-    claimNonceHex: bytesToHex(claimNonce),
-    claimLabel: args.claimLabel.trim(),
-    scopedLabel,
-    domainSepHex: bytesToHex(domainSep),
-  };
 }
 
 export interface SignedFrc2634ScopedPermit {
@@ -367,124 +642,143 @@ export async function buildFrc2634ScopedPermit(args: {
   }
 
   const spendSk = deriveFrcKoalaSpendSk(args.account.spendKey);
-  const tokenOwnerTag = await getFortShieldedContractTag(args.account, args.tokenAddress);
-  const assetHash = zkPoseidon2HashBytes(tokenRaw);
-  const spenderHash = zkPoseidon2HashBytes(spenderRaw);
-  const genesisDigest = zkPoseidon2HashBytes(genesisRaw);
+  let permitNonce: Uint8Array | null = null;
+  try {
+    const tokenOwnerTag = await getFortShieldedContractTag(args.account, args.tokenAddress);
+    const assetHash = zkPoseidon2HashBytes(tokenRaw);
+    const spenderHash = zkPoseidon2HashBytes(spenderRaw);
+    const genesisDigest = zkPoseidon2HashBytes(genesisRaw);
 
-  const callbackBytes = args.callbackDataHex
-    ? hexToBytes(args.callbackDataHex)
-    : new Uint8Array(0);
-  const operationHash = args.operationHashHex
-    ? hexToBytes(args.operationHashHex)
-    : zkPoseidon2HashBytes(callbackBytes);
-  if (operationHash.length !== 32) {
-    throw new Error("operationHash must be 32 bytes.");
-  }
+    const callbackBytes = args.callbackDataHex
+      ? hexToBytes(args.callbackDataHex)
+      : new Uint8Array(0);
+    const computedOpHash = zkPoseidon2HashBytes(callbackBytes);
+    const operationHash = args.operationHashHex
+      ? hexToBytes(args.operationHashHex)
+      : computedOpHash;
+    if (operationHash.length !== 32) {
+      throw new Error("operationHash must be 32 bytes.");
+    }
+    // Reject mismatched operationHashHex when non-empty callbackDataHex is also supplied (`WALLET-008`).
+    if (args.operationHashHex && callbackBytes.length > 0 && !bytesEqual(operationHash, computedOpHash)) {
+      throw new Error(
+        "Security block: supplied operation_hash_hex does not match Poseidon2(callback_data_hex)."
+      );
+    }
 
-  const liveDomainSep = await tryQueryDomainSeparator(args.network, args.tokenAddress);
-  const baseDom = computeFrcDomainSeparator(tokenRaw, BigInt(args.chainId));
-  const domainSep = liveDomainSep ?? zkPoseidon2Compress(baseDom, genesisDigest);
+    const liveDomainSep = await tryQueryDomainSeparator(args.network, args.tokenAddress);
+    const baseDom = computeFrcDomainSeparator(tokenRaw, BigInt(args.chainId));
+    const domainSep = liveDomainSep ?? zkPoseidon2Compress(baseDom, genesisDigest);
 
-  const permitNonce = randomCanonicalDigest();
-  const scopeHash = zkPoseidon2Sponge(DOM_FRC2634_SCOPED_SCOPE, [
-    domainSep,
-    genesisDigest,
-    assetHash,
-    spenderHash,
-    operationHash,
-  ]);
-  const permitDigest = zkPoseidon2Sponge(DOM_FRC2634_SCOPED_DIGEST, [
-    scopeHash,
-    tokenOwnerTag,
-    zkU128ToLimbs5Pad8(args.maxAmount),
-    zkU128ToLimbs5Pad8(BigInt(args.expiryMs)),
-    permitNonce,
-  ]);
-  const permitNf = zkPoseidon2Sponge(DOM_FRC2634_SCOPED_NF, [domainSep, spendSk, permitDigest]);
-
-  const resolved = await resolveVerifiedCircuit(
-    args.network,
-    args.tokenAddress,
-    "consumeScopedPermitAndCall",
-    SCOPED_PERMIT_CIRCUITS,
-    false
-  );
-
-  const proved = proveForlicaCircuit(resolved.circuit, args.tokenAddress, {
-    privateDigests: {
-      spendSk,
-      permitNonce,
-    },
-    privateU128s: {
-      remainingCap: args.maxAmount - amount,
-    },
-    publicBytes32: {
-      assetHash,
-      zeroSalt: ZERO_32,
-      tokenOwnerTag,
+    permitNonce = randomCanonicalDigest();
+    const scopeHash = zkPoseidon2Sponge(DOM_FRC2634_SCOPED_SCOPE, [
       domainSep,
       genesisDigest,
+      assetHash,
       spenderHash,
       operationHash,
+    ]);
+    const permitDigest = zkPoseidon2Sponge(DOM_FRC2634_SCOPED_DIGEST, [
+      scopeHash,
+      tokenOwnerTag,
+      zkU128ToLimbs5Pad8(args.maxAmount),
+      zkU128ToLimbs5Pad8(BigInt(args.expiryMs)),
+      permitNonce,
+    ]);
+    const permitNf = zkPoseidon2Sponge(DOM_FRC2634_SCOPED_NF, [domainSep, spendSk, permitDigest]);
+
+    const resolved = await resolveVerifiedCircuit(
+      args.network,
+      args.tokenAddress,
+      "consumeScopedPermitAndCall",
+      SCOPED_PERMIT_CIRCUITS,
+      false
+    );
+
+    const proved = proveHoneypotForlicaCircuit(
+      resolved.circuit,
+      args.tokenAddress,
+      {
+        privateDigests: {
+          spendSk,
+          permitNonce,
+        },
+        privateU128s: {
+          remainingCap: args.maxAmount - amount,
+        },
+        publicBytes32: {
+          assetHash,
+          zeroSalt: ZERO_32,
+          tokenOwnerTag,
+          domainSep,
+          genesisDigest,
+          spender: spenderRaw,
+          spenderHash,
+          operationHash,
+          permitDigest,
+          permitNf,
+        },
+        publicU128s: {
+          maxAmount: args.maxAmount,
+          amount,
+        },
+        publicU64s: {
+          expiryMs: BigInt(args.expiryMs),
+        },
+        zkBlindingSeedHex: bytesToHex(randomCanonicalDigest()),
+      },
+      { chainId: args.chainId, statementVersion: resolved.statementVersion }
+    );
+
+    const sel = fip4Selector(
+      "consumeScopedPermitAndCall(bytes32,tag32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,uint128,u64,bytes,bytes)"
+    );
+    const calldata = concatBytes(
+      sel,
+      tokenOwnerTag,
+      spenderRaw,
+      spenderHash,
+      operationHash,
+      genesisDigest,
+      assetHash,
+      domainSep,
+      ZERO_32,
       permitDigest,
       permitNf,
-    },
-    publicU128s: {
-      maxAmount: args.maxAmount,
-      amount,
-    },
-    publicU64s: {
-      expiryMs: BigInt(args.expiryMs),
-    },
-    zkBlindingSeedHex: bytesToHex(randomCanonicalDigest()),
-  });
+      u128le(args.maxAmount),
+      u128le(amount),
+      u64le(BigInt(args.expiryMs)),
+      encodeFip4Bytes(callbackBytes),
+      encodeL2Proof(proved.proof)
+    );
 
-  const sel = fip4Selector(
-    "consumeScopedPermitAndCall(bytes32,tag32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,uint128,u64,bytes,bytes)"
-  );
-  const calldata = concatBytes(
-    sel,
-    tokenOwnerTag,
-    spenderRaw,
-    spenderHash,
-    operationHash,
-    genesisDigest,
-    assetHash,
-    domainSep,
-    ZERO_32,
-    permitDigest,
-    permitNf,
-    u128le(args.maxAmount),
-    u128le(amount),
-    u64le(BigInt(args.expiryMs)),
-    encodeFip4Bytes(callbackBytes),
-    encodeL2Proof(proved.proof)
-  );
-
-  return {
-    standard: "FRC-2634-scoped-v1",
-    chain_id: args.chainId,
-    genesis_hash_hex: args.genesisHashHex.replace(/^0x/i, "").toLowerCase(),
-    token_address: args.tokenAddress,
-    spender_address: args.spenderAddress,
-    token_owner_tag_hex: bytesToHex(tokenOwnerTag),
-    spender_hash_hex: bytesToHex(spenderHash),
-    asset_hash_hex: bytesToHex(assetHash),
-    genesis_digest_hex: bytesToHex(genesisDigest),
-    domain_sep_hex: bytesToHex(domainSep),
-    operation_hash_hex: bytesToHex(operationHash),
-    permit_digest_hex: bytesToHex(permitDigest),
-    permit_nf_hex: bytesToHex(permitNf),
-    max_amount: args.maxAmount.toString(),
-    amount: amount.toString(),
-    expiry_ms: args.expiryMs,
-    callback_data_hex: bytesToHex(callbackBytes),
-    zk_proof_hex: bytesToHex(proved.proof),
-    verifier_id_hex: bytesToHex(proved.verifierId),
-    circuit_source: resolved.source,
-    calldata_hex: bytesToHex(calldata),
-  };
+    return {
+      standard: "FRC-2634-scoped-v1",
+      chain_id: args.chainId,
+      genesis_hash_hex: args.genesisHashHex.replace(/^0x/i, "").toLowerCase(),
+      token_address: args.tokenAddress,
+      spender_address: args.spenderAddress,
+      token_owner_tag_hex: bytesToHex(tokenOwnerTag),
+      spender_hash_hex: bytesToHex(spenderHash),
+      asset_hash_hex: bytesToHex(assetHash),
+      genesis_digest_hex: bytesToHex(genesisDigest),
+      domain_sep_hex: bytesToHex(domainSep),
+      operation_hash_hex: bytesToHex(operationHash),
+      permit_digest_hex: bytesToHex(permitDigest),
+      permit_nf_hex: bytesToHex(permitNf),
+      max_amount: args.maxAmount.toString(),
+      amount: amount.toString(),
+      expiry_ms: args.expiryMs,
+      callback_data_hex: bytesToHex(callbackBytes),
+      zk_proof_hex: bytesToHex(proved.proof),
+      verifier_id_hex: bytesToHex(proved.verifierId),
+      circuit_source: resolved.source,
+      calldata_hex: bytesToHex(calldata),
+    };
+  } finally {
+    spendSk.fill(0);
+    if (permitNonce) permitNonce.fill(0);
+  }
 }
 
 export interface CalldataSlotSpec {
@@ -513,19 +807,29 @@ export interface GenericVerifiedL2CallParams {
   attachedValue?: bigint;
   /** Optional dApp origin for claim_label namespacing. */
   origin?: string | null;
+  /** Explicit user opt-in allowing global `$wallet.spendSk` in generic L2 proving (`Grok WALLET-001`). */
+  allowGlobalSpendSk?: boolean;
+  /** Explicitly consented cross-contract `$wallet.scopedTag:<other>` targets (`WALLET-006`). */
+  allowedScopedTagContracts?: string[];
 }
 
 export function inspectL2RequestForSpendAuthority(sp: Record<string, any>): {
   touchesSpendAuthority: boolean;
+  usesGlobalSpendSk: boolean;
   reasons: string[];
 } {
   const reasons: string[] = [];
+  let usesGlobalSpendSk = false;
   const checkMap = (label: string, obj: Record<string, unknown> | undefined) => {
     if (!obj || typeof obj !== "object") return;
     for (const [k, v] of Object.entries(obj)) {
       if (typeof v !== "string") continue;
       if (v.includes("$wallet.spendSk")) {
-        reasons.push(`${label}.${k} references $wallet.spendSk`);
+        usesGlobalSpendSk = true;
+        reasons.push(`${label}.${k} references global $wallet.spendSk`);
+      }
+      if (v.includes("$wallet.contractSpendSk")) {
+        reasons.push(`${label}.${k} references contract-scoped $wallet.contractSpendSk`);
       }
       if (v.includes("$wallet.ownerPk")) {
         reasons.push(`${label}.${k} references $wallet.ownerPk`);
@@ -538,11 +842,41 @@ export function inspectL2RequestForSpendAuthority(sp: Record<string, any>): {
   checkMap("private_digests", sp.private_digests ?? sp.privateDigests);
   checkMap("public_bytes32", sp.public_bytes32 ?? sp.publicBytes32);
   checkMap("args", sp.args);
-  return { touchesSpendAuthority: reasons.length > 0, reasons };
+  return { touchesSpendAuthority: reasons.length > 0, usesGlobalSpendSk, reasons };
+}
+
+/**
+ * Extracts all foreign `fort1...` contract addresses referenced via `$wallet.scopedTag:<addr>`
+ * in a `verified_l2_call` request that differ from `targetContractAddress` (`WALLET-006`).
+ */
+export function extractCrossContractTagTargets(
+  sp: Record<string, any>,
+  targetContractAddress: string
+): string[] {
+  const targetLower = targetContractAddress.trim().toLowerCase();
+  const foreign = new Set<string>();
+  const scanStr = (s: string) => {
+    const re = /\$wallet\.scopedTag:\s*(fort1[a-z0-9]{58})/gi;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(s)) !== null) {
+      const addr = m[1].toLowerCase();
+      if (addr !== targetLower) foreign.add(addr);
+    }
+  };
+  const scanObj = (obj: Record<string, unknown> | undefined) => {
+    if (!obj || typeof obj !== "object") return;
+    for (const v of Object.values(obj)) {
+      if (typeof v === "string") scanStr(v);
+    }
+  };
+  scanObj(sp.private_digests ?? sp.privateDigests);
+  scanObj(sp.public_bytes32 ?? sp.publicBytes32);
+  scanObj(sp.args);
+  return Array.from(foreign);
 }
 
 function splitTopLevelArgs(inner: string): string[] {
-  const parts: string[] = [];
+  const out: string[] = [];
   let depth = 0;
   let start = 0;
   for (let i = 0; i < inner.length; i++) {
@@ -550,37 +884,58 @@ function splitTopLevelArgs(inner: string): string[] {
     if (ch === "(") depth++;
     else if (ch === ")") {
       depth--;
-      if (depth < 0) throw new Error("Unbalanced parentheses in wallet derivation expression.");
+      if (depth < 0) throw new Error("Unbalanced ')' in wallet derivation expression.");
     } else if (ch === "," && depth === 0) {
-      parts.push(inner.slice(start, i).trim());
+      out.push(inner.slice(start, i).trim());
       start = i + 1;
     }
   }
-  if (depth !== 0) throw new Error("Unbalanced parentheses in wallet derivation expression.");
+  if (depth !== 0) throw new Error("Unbalanced '(' in wallet derivation expression.");
   const tail = inner.slice(start).trim();
-  if (tail) parts.push(tail);
-  return parts;
+  if (tail.length > 0) out.push(tail);
+  return out;
+}
+
+function exprReferencesSecret(raw: string): {
+  spendSk: boolean;
+  contractSpendSk: boolean;
+  ownerPk: boolean;
+  claimSecret: boolean;
+} {
+  return {
+    spendSk: raw.includes("$wallet.spendSk"),
+    contractSpendSk: raw.includes("$wallet.contractSpendSk"),
+    ownerPk: raw.includes("$wallet.ownerPk"),
+    claimSecret: raw.includes("$wallet.claimSecret:"),
+  };
 }
 
 export interface WalletDerivationContext {
   spendSk: Uint8Array;
   ownerPk: Uint8Array;
+  contractSpendSk?: Uint8Array;
+  targetContractAddress?: string;
+  allowGlobalSpendSk?: boolean;
+  allowedScopedTagContracts?: readonly string[];
+  /** Internal marker set ONLY by `proveAndBuildVerifiedL2Payload` when the verified circuit binds `routerHash == H(targetContractAddress)`. */
+  verifiedRouterDepositBinding?: boolean;
   deriveScopedTag: (contractAddress: string) => Promise<Uint8Array>;
   resolveDomainSeparator?: (contractAddress: string) => Promise<Uint8Array>;
   origin?: string | null;
 }
 
 /**
- * Pure, testable B1 derivation evaluator:
- * - Supports `$wallet.spendSk`, `$wallet.ownerPk`, `$wallet.claimSecret:<label>` (strictly forbidden as top-level public outputs)
- * - Supports `$wallet.scopedTag:<fort1...>`, `$wallet.claimCommitment:<domHex_or_fort1>:<label>[:<nonceHex>]`,
- *   `$wallet.claimNonce:<domHex_or_fort1>:<label>`, `$wallet.hash(<expr>)`, `$wallet.compress(<a>, <b>)`,
- *   `$wallet.poseidon2(<domain>, <arg1>, ...)`, and `u128:<value>` operands
- * - Nesting depth up to 8 (B1 requires >= 6)
- * - Denies reserved domains in generic `$wallet.poseidon2(...)`:
- *   - `0x46540107` (`DOM_CALLER_TAG` — must use `$wallet.scopedTag:<addr>`)
- *   - `0x46540101` (`DOM_SPEND_PK`) with 1 operand
- *   - `0x46545343` (`DOM_WALLET_CLAIM_SECRET`)
+ * Pure, testable B1 derivation evaluator (`WALLET-006`, `Grok WALLET-001`):
+ * - Supports `$wallet.spendSk`, `$wallet.contractSpendSk`, `$wallet.ownerPk`, `$wallet.claimSecret:<label>`
+ *   (strictly forbidden as top-level public outputs AND inside `$wallet.hash(...)` / `$wallet.compress(...)`)
+ * - Supports `$wallet.scopedTag:<fort1...>` (cross-contract targets gated on `allowedScopedTagContracts`),
+ *   `$wallet.claimCommitment:<domHex_or_fort1>:<label>[:<nonceHex>]`, `$wallet.claimNonce:...`,
+ *   `$wallet.hash(<expr>)`, `$wallet.compress(<a>, <b>)`, `$wallet.poseidon2(<domain>, <arg1>, ...)`,
+ *   and `u128:<value>` operands up to nesting depth 8.
+ * - Strict semantic allowlist for `$wallet.poseidon2` with secrets:
+ *   - `$wallet.ownerPk` and `$wallet.claimSecret:*` are STRICTLY FORBIDDEN inside generic `$wallet.poseidon2`.
+ *   - `$wallet.spendSk` inside generic `$wallet.poseidon2` is ONLY permitted with explicitly audited
+ *     contract-bound domains (`0x46545201` Router deposit nullifier) and requires `ctx.allowGlobalSpendSk !== false`.
  */
 export async function resolveWalletDigestExpr(
   raw: string,
@@ -595,15 +950,33 @@ export async function resolveWalletDigestExpr(
   if (trimmed === "$wallet.spendSk") {
     if (!allowTopLevelSecrets) {
       throw new Error(
-        "Security block: `$wallet.spendSk` is strictly forbidden in public inputs (private_digests or hashed inside $wallet.poseidon2 only)."
+        "Security block: `$wallet.spendSk` is strictly forbidden in public inputs or $wallet.hash/$wallet.compress."
+      );
+    }
+    // Fail-closed: require explicit `allowGlobalSpendSk === true` (`WALLET-006` B5)
+    if (ctx.allowGlobalSpendSk !== true) {
+      throw new Error(
+        "Security block: generic L2 proving with raw global `$wallet.spendSk` requires explicit user consent (or use `$wallet.contractSpendSk`)."
       );
     }
     return ctx.spendSk;
   }
+  if (trimmed === "$wallet.contractSpendSk") {
+    if (!allowTopLevelSecrets) {
+      throw new Error(
+        "Security block: `$wallet.contractSpendSk` is strictly forbidden in public inputs."
+      );
+    }
+    if (ctx.contractSpendSk) return ctx.contractSpendSk;
+    if (ctx.targetContractAddress) {
+      return deriveContractScopedSpendSk(ctx.spendSk, ctx.targetContractAddress);
+    }
+    throw new Error("`$wallet.contractSpendSk` requires a target contract address.");
+  }
   if (trimmed === "$wallet.ownerPk") {
     if (!allowTopLevelSecrets) {
       throw new Error(
-        "Security block: `$wallet.ownerPk` is forbidden in public inputs to prevent cross-protocol linking (use `$wallet.scopedTag:<addr>` or `$wallet.poseidon2(...)`)."
+        "Security block: `$wallet.ownerPk` is forbidden in public inputs to prevent cross-protocol linking (use `$wallet.scopedTag:<addr>`)."
       );
     }
     return ctx.ownerPk;
@@ -619,6 +992,19 @@ export async function resolveWalletDigestExpr(
   }
   if (trimmed.startsWith("$wallet.scopedTag:")) {
     const target = trimmed.slice("$wallet.scopedTag:".length).trim();
+    if (ctx.targetContractAddress) {
+      const targetLower = target.toLowerCase();
+      const callLower = ctx.targetContractAddress.trim().toLowerCase();
+      const allowed = ctx.allowedScopedTagContracts ?? [];
+      if (
+        targetLower !== callLower &&
+        !allowed.some((a) => a.trim().toLowerCase() === targetLower)
+      ) {
+        throw new Error(
+          `Security block: cross-contract $wallet.scopedTag:${target} was not consented by the user.`
+        );
+      }
+    }
     return await ctx.deriveScopedTag(target);
   }
   if (trimmed.startsWith("u128:")) {
@@ -631,6 +1017,13 @@ export async function resolveWalletDigestExpr(
       throw new Error(`u128 operand out of range: ${numStr}`);
     }
     return zkU128ToLimbs5Pad8(val);
+  }
+  if (trimmed.startsWith("$wallet.domainSeparator:")) {
+    const target = trimmed.slice("$wallet.domainSeparator:".length).trim();
+    if (!ctx.resolveDomainSeparator) {
+      throw new Error("`$wallet.domainSeparator:<fort1...>` requires a domainSeparator resolver.");
+    }
+    return await ctx.resolveDomainSeparator(target);
   }
   if (trimmed.startsWith("$wallet.claimNonce:")) {
     const parts = trimmed.slice("$wallet.claimNonce:".length).split(":");
@@ -661,16 +1054,21 @@ export async function resolveWalletDigestExpr(
         : hexToBytes(domPart);
     const scopedLabel = namespaceClaimLabel(parts[1].trim(), ctx.origin);
     const claimSecret = deriveWalletClaimSecret(ctx.spendSk, scopedLabel);
-    const claimNonce =
-      parts.length === 3 && parts[2].trim()
-        ? hexToBytes(parts[2].trim())
-        : deriveDeterministicClaimNonce(ctx.spendSk, domainSep, scopedLabel);
-    return zkPoseidon2Sponge(DOM_FS_CLAIM, [domainSep, claimSecret, claimNonce]);
+    try {
+      const claimNonce =
+        parts.length === 3 && parts[2].trim()
+          ? hexToBytes(parts[2].trim())
+          : deriveDeterministicClaimNonce(ctx.spendSk, domainSep, scopedLabel);
+      return zkPoseidon2Sponge(DOM_FS_CLAIM, [domainSep, claimSecret, claimNonce]);
+    } finally {
+      claimSecret.fill(0);
+    }
   }
   if (trimmed.startsWith("$wallet.hash(") && trimmed.endsWith(")")) {
     const inner = trimmed.slice("$wallet.hash(".length, -1).trim();
     if (!inner) throw new Error("`$wallet.hash(...)` requires exactly 1 argument.");
-    const argBytes = await resolveWalletDigestExpr(inner, ctx, true, depth + 1);
+    // Never pass allowTopLevelSecrets=true into $wallet.hash() (`WALLET-006`)!
+    const argBytes = await resolveWalletDigestExpr(inner, ctx, false, depth + 1);
     return zkPoseidon2HashBytes(argBytes);
   }
   if (trimmed.startsWith("$wallet.compress(") && trimmed.endsWith(")")) {
@@ -679,8 +1077,9 @@ export async function resolveWalletDigestExpr(
     if (args.length !== 2) {
       throw new Error("`$wallet.compress(a, b)` requires exactly 2 digest arguments.");
     }
-    const a = await resolveWalletDigestExpr(args[0], ctx, true, depth + 1);
-    const b = await resolveWalletDigestExpr(args[1], ctx, true, depth + 1);
+    // Never pass allowTopLevelSecrets=true into $wallet.compress() (`WALLET-006`)!
+    const a = await resolveWalletDigestExpr(args[0], ctx, false, depth + 1);
+    const b = await resolveWalletDigestExpr(args[1], ctx, false, depth + 1);
     if (a.length !== 32 || b.length !== 32) {
       throw new Error("`$wallet.compress(a, b)` operands must each be 32 bytes.");
     }
@@ -700,25 +1099,51 @@ export async function resolveWalletDigestExpr(
     if (!Number.isSafeInteger(domain) || domain < 0 || domain > 0xffffffff) {
       throw new Error(`Invalid Poseidon2 domain separator: ${domStr}`);
     }
-    // B1 Guard Rail: deny reserved domains in generic derivations
-    if (domain === DOM_CALLER_TAG) {
+    // Strict semantic allowlist for secret-bearing $wallet.poseidon2 derivations (`WALLET-006`, `Grok WALLET-001`):
+    const operandStr = args.slice(1).join(",");
+    const refs = exprReferencesSecret(operandStr);
+    if (refs.ownerPk) {
       throw new Error(
-        "Security block: domain 0x46540107 (DOM_CALLER_TAG) is forbidden in generic $wallet.poseidon2 derivations (use $wallet.scopedTag:<fort1...>)."
+        "Security block: `$wallet.ownerPk` is forbidden inside generic $wallet.poseidon2 derivations to prevent cross-protocol note/account linking."
       );
     }
-    if (domain === DOM_WALLET_CLAIM_SECRET) {
+    if (refs.claimSecret) {
       throw new Error(
-        "Security block: domain 0x46545343 (DOM_WALLET_CLAIM_SECRET) is forbidden in generic $wallet.poseidon2 derivations."
+        "Security block: `$wallet.claimSecret:*` is forbidden inside generic $wallet.poseidon2 derivations (use `$wallet.claimCommitment:...`)."
       );
     }
-    if (domain === DOM_SPEND_PK && args.length === 2) {
-      throw new Error(
-        "Security block: 1-operand domain 0x46540101 (DOM_SPEND_PK) is forbidden in generic $wallet.poseidon2 derivations."
-      );
+    if (refs.spendSk) {
+      if (!AUDITED_SPEND_SK_POSEIDON2_DOMAINS.has(domain)) {
+        throw new Error(
+          `Security block: Poseidon2 domain 0x${domain.toString(16).padStart(8, "0")} is not allowlisted for raw $wallet.spendSk derivations.`
+        );
+      }
+      // Fail-closed: require explicit `allowGlobalSpendSk === true` (`WALLET-006` B5)
+      if (ctx.allowGlobalSpendSk !== true) {
+        throw new Error(
+          "Security block: $wallet.poseidon2 with global $wallet.spendSk requires explicit user consent."
+        );
+      }
+      // Restrict 0x46545201 with $wallet.spendSk to private_digests ONLY, unless an operand binds
+      // `ctx.targetContractAddress` or the verified FortSwap Router deposit circuit binds `routerHash == H(targetContractAddress)` (`WALLET-006` B5).
+      if (!allowTopLevelSecrets) {
+        const targetLower = (ctx.targetContractAddress ?? "").trim().toLowerCase();
+        const operandBindsTarget =
+          targetLower.length > 0 && operandStr.toLowerCase().includes(targetLower);
+        if (!operandBindsTarget && !ctx.verifiedRouterDepositBinding) {
+          throw new Error(
+            "Security block: $wallet.poseidon2(0x46545201, $wallet.spendSk, ...) in public inputs requires contract binding to targetContractAddress (or use private_digests)."
+          );
+        }
+      }
     }
+    const allowSecretsForArgs =
+      (refs.spendSk && AUDITED_SPEND_SK_POSEIDON2_DOMAINS.has(domain)) || refs.contractSpendSk;
     const resolvedArgs: Uint8Array[] = [];
     for (let i = 1; i < args.length; i++) {
-      resolvedArgs.push(await resolveWalletDigestExpr(args[i], ctx, true, depth + 1));
+      resolvedArgs.push(
+        await resolveWalletDigestExpr(args[i], ctx, allowSecretsForArgs, depth + 1)
+      );
     }
     return zkPoseidon2Sponge(domain, resolvedArgs);
   }
@@ -799,6 +1224,9 @@ export async function proveAndBuildVerifiedL2Payload(args: {
   contractAddress: string;
   params: GenericVerifiedL2CallParams;
   ctx: WalletDerivationContext;
+  /** Protocol V15 `FTL2ST02`/`FTL2PF02` chainId (when set with `statementVersion !== 1`, emits domain-bound `FTL2PF02`). */
+  chainId?: number;
+  statementVersion?: 1 | 2;
 }): Promise<{
   payload: Uint8Array;
   verifierIdHex: string;
@@ -828,9 +1256,31 @@ export async function proveAndBuildVerifiedL2Payload(args: {
   checkDeclared("public_u128s", params.publicU128s);
   checkDeclared("public_u64s", params.publicU64s);
 
+  // Determine whether this call is a verified FortSwap Router `depositFRC20WithTagProof` whose
+  // public `routerHash` is cryptographically bound to `H(contractAddress)` (`WALLET-006` B5).
+  let verifiedRouterDepositBinding = false;
+  if (
+    circuit.function_name === "depositFRC20WithTagProof" &&
+    params.publicBytes32?.routerHash
+  ) {
+    try {
+      const expectedRouterHash = zkPoseidon2HashBytes(decodeFortAddress(contractAddress));
+      const suppliedRouterHash = hexToBytes(params.publicBytes32.routerHash);
+      verifiedRouterDepositBinding = bytesEqual(expectedRouterHash, suppliedRouterHash);
+    } catch {
+      verifiedRouterDepositBinding = false;
+    }
+  }
+  const effectiveCtx: WalletDerivationContext = {
+    ...ctx,
+    targetContractAddress: ctx.targetContractAddress ?? contractAddress,
+    allowedScopedTagContracts: ctx.allowedScopedTagContracts ?? [],
+    verifiedRouterDepositBinding: ctx.verifiedRouterDepositBinding ?? verifiedRouterDepositBinding,
+  };
+
   const privateDigests: Record<string, Uint8Array> = {};
   for (const [k, v] of Object.entries(params.privateDigests ?? {})) {
-    privateDigests[k] = await resolveWalletDigestExpr(v, ctx, true);
+    privateDigests[k] = await resolveWalletDigestExpr(v, effectiveCtx, true);
   }
   const privateU128s: Record<string, bigint> = {};
   for (const [k, v] of Object.entries(params.privateU128s ?? {})) {
@@ -847,7 +1297,7 @@ export async function proveAndBuildVerifiedL2Payload(args: {
   const publicBytes32: Record<string, Uint8Array> = {};
   const publicInputsOut: Record<string, string> = {};
   for (const [k, v] of Object.entries(params.publicBytes32 ?? {})) {
-    const resolved = await resolveWalletDigestExpr(v, ctx, false);
+    const resolved = await resolveWalletDigestExpr(v, effectiveCtx, false);
     if (resolved.length !== 32) {
       throw new Error(`Public input "${k}" must resolve to 32 bytes (got ${resolved.length}).`);
     }
@@ -882,7 +1332,7 @@ export async function proveAndBuildVerifiedL2Payload(args: {
           if (typeof rawVal !== "string") {
             throw new Error(`Circuit public digest arg "${pn}" must be a hex/wallet string.`);
           }
-          const resolved = await resolveWalletDigestExpr(rawVal, ctx, false);
+          const resolved = await resolveWalletDigestExpr(rawVal, effectiveCtx, false);
           if (resolved.length !== 32) {
             throw new Error(`Circuit public digest arg "${pn}" must resolve to 32 bytes.`);
           }
@@ -907,7 +1357,8 @@ export async function proveAndBuildVerifiedL2Payload(args: {
           !Object.prototype.hasOwnProperty.call(publicU64s, pn) &&
           Object.prototype.hasOwnProperty.call(params.args, pn)
         ) {
-          const bi = BigInt(String(params.args[pn]));
+          const rawVal = params.args[pn];
+          const bi = typeof rawVal === "boolean" ? (rawVal ? 1n : 0n) : BigInt(String(rawVal));
           publicU64s[pn] = bi;
           publicInputsOut[pn] = bi.toString();
         }
@@ -915,31 +1366,61 @@ export async function proveAndBuildVerifiedL2Payload(args: {
     }
   }
 
-  const proved = proveForlicaCircuit(circuit, contractAddress, {
-    privateDigests,
-    privateU128s,
-    privateBools: params.privateBools,
-    privateMerklePaths: Object.keys(privateMerklePaths).length > 0 ? privateMerklePaths : undefined,
-    publicBytes32,
-    publicU128s,
-    publicU64s,
-    zkBlindingSeedHex: bytesToHex(randomCanonicalDigest()),
-  });
-
   const abiEntries: readonly Fip4AbiEntry[] = Array.isArray(abi)
     ? (abi as readonly Fip4AbiEntry[])
     : Array.isArray((abi as Fip4ContractAbi | null | undefined)?.entries)
       ? (abi as Fip4ContractAbi).entries
       : [];
+  const normSelector = (s?: string | null) =>
+    (s ?? "").trim().replace(/^0x/i, "").toLowerCase();
+  const circuitSelHex = normSelector(circuit.selector);
   const abiEntry = abiEntries.find(
-    (e) => e.name === circuit.function_name || e.selector === circuit.selector
+    (e) =>
+      (e.name === circuit.function_name &&
+        (!e.selector || normSelector(e.selector) === circuitSelHex)) ||
+      (Boolean(e.selector) && normSelector(e.selector) === circuitSelHex)
+  );
+
+  // Fail closed BEFORE spending CPU on STARK proving if Mode 1 ABI is missing or selector-mismatched (`B5`).
+  if (!params.calldataPrefixHex) {
+    if (!abi || !abiEntry) {
+      throw new Error(
+        `Verified ABI entry matching selector 0x${circuitSelHex} for ${circuit.function_name} is required when calldata_prefix_hex is omitted.`
+      );
+    }
+    if (abiEntry.selector && normSelector(abiEntry.selector) !== circuitSelHex) {
+      throw new Error(
+        `Security block: ABI entry selector (0x${normSelector(abiEntry.selector)}) does not match verified circuit selector (0x${circuitSelHex}).`
+      );
+    }
+  }
+
+  const proved = proveHoneypotForlicaCircuit(
+    circuit,
+    contractAddress,
+    {
+      privateDigests,
+      privateU128s,
+      privateBools: params.privateBools,
+      privateMerklePaths: Object.keys(privateMerklePaths).length > 0 ? privateMerklePaths : undefined,
+      publicBytes32,
+      publicU128s,
+      publicU64s,
+      zkBlindingSeedHex: bytesToHex(randomCanonicalDigest()),
+    },
+    { chainId: args.chainId, statementVersion: args.statementVersion }
   );
 
   // Mode 1 (Preferred B1 API): Encode calldata directly from verified ABI + resolved public inputs + args!
   if (!params.calldataPrefixHex) {
     if (!abi || !abiEntry) {
       throw new Error(
-        `Verified ABI entry for ${circuit.function_name} is required when calldata_prefix_hex is omitted.`
+        `Verified ABI entry matching selector 0x${circuitSelHex} for ${circuit.function_name} is required when calldata_prefix_hex is omitted.`
+      );
+    }
+    if (abiEntry.selector && normSelector(abiEntry.selector) !== circuitSelHex) {
+      throw new Error(
+        `Security block: ABI entry selector (0x${normSelector(abiEntry.selector)}) does not match verified circuit selector (0x${circuitSelHex}).`
       );
     }
     const abiInputs = abiEntry.inputs ?? [];
@@ -983,7 +1464,7 @@ export async function proveAndBuildVerifiedL2Payload(args: {
         if (typeof rawArg === "string") {
           const trimmed = rawArg.trim();
           if (trimmed.startsWith("$wallet.")) {
-            argVal = await resolveWalletDigestExpr(trimmed, ctx, false);
+            argVal = await resolveWalletDigestExpr(trimmed, effectiveCtx, false);
           } else if ((ptype === "tag32" || ptype === "address") && /^fort1[a-z0-9]{58}$/i.test(trimmed)) {
             argVal = decodeFortAddress(trimmed);
           } else {
@@ -1010,6 +1491,11 @@ export async function proveAndBuildVerifiedL2Payload(args: {
       ...encodedValues,
       proved.proof,
     ]);
+    if (circuitSelHex.length === 8 && bytesToHex(payload.subarray(0, 4)) !== circuitSelHex) {
+      throw new Error(
+        `Security block: encoded calldata selector (0x${bytesToHex(payload.subarray(0, 4))}) does not match verified circuit selector (0x${circuitSelHex}).`
+      );
+    }
     return {
       payload,
       verifierIdHex: bytesToHex(proved.verifierId),
@@ -1084,9 +1570,13 @@ export async function proveAndBuildVerifiedL2Payload(args: {
             );
           }
         } else if (Object.prototype.hasOwnProperty.call(publicU64s, param.name)) {
-          if (!bytesEqual(slice, u64le(publicU64s[param.name]))) {
+          const expectedBytes =
+            ptype === "bool"
+              ? new Uint8Array([publicU64s[param.name] ? 1 : 0])
+              : u64le(publicU64s[param.name]);
+          if (!bytesEqual(slice, expectedBytes)) {
             throw new Error(
-              `Calldata mismatch for public u64 "${param.name}" at offset ${cursor}.`
+              `Calldata mismatch for public ${ptype} "${param.name}" at offset ${cursor}.`
             );
           }
         }
@@ -1141,42 +1631,54 @@ export async function buildVerifiedGenericL2CallEnvelope(args: {
 
   const spendSk = deriveFrcKoalaSpendSk(args.account.spendKey);
   const ownerPk = deriveFrcOwnerPk(spendSk);
+  const contractSpendSk = deriveContractScopedSpendSk(spendSk, args.params.contractAddress);
+  try {
+    const built = await proveAndBuildVerifiedL2Payload({
+      circuit: resolved.circuit,
+      abi: resolved.abi,
+      contractAddress: args.params.contractAddress,
+      params: args.params,
+      chainId: args.chainId,
+      statementVersion: resolved.statementVersion,
+      ctx: {
+        spendSk,
+        ownerPk,
+        contractSpendSk,
+        targetContractAddress: args.params.contractAddress,
+        allowGlobalSpendSk: args.params.allowGlobalSpendSk === true,
+        allowedScopedTagContracts: args.params.allowedScopedTagContracts ?? [],
+        deriveScopedTag: (target) => getFortShieldedContractTag(args.account, target),
+        resolveDomainSeparator: (target) => queryContractDomainSeparator(args.network, target),
+        origin: args.params.origin,
+      },
+    });
 
-  const built = await proveAndBuildVerifiedL2Payload({
-    circuit: resolved.circuit,
-    abi: resolved.abi,
-    contractAddress: args.params.contractAddress,
-    params: args.params,
-    ctx: {
-      spendSk,
-      ownerPk,
-      deriveScopedTag: (target) => getFortShieldedContractTag(args.account, target),
-      resolveDomainSeparator: (target) => queryContractDomainSeparator(args.network, target),
-      origin: args.params.origin,
-    },
-  });
+    const gasLimit = Math.min(10_000_000, Math.max(100_000, args.params.gasLimit ?? 6_000_000));
+    const attachedValue = args.params.attachedValue ?? 0n;
+    const envelope = buildFortShieldedContractCall({
+      account: args.account,
+      spends: args.l1Spends,
+      contractAddress: args.params.contractAddress,
+      payload: built.payload,
+      attachedValue,
+      disclosedValue: attachedValue > 0n ? attachedValue : null,
+      fee: fortShieldedCallFee(gasLimit),
+      gasLimit,
+      scoped: args.params.scoped !== false,
+      anchorRoot: args.l1AnchorRoot,
+      chainId: args.chainId,
+      genesisHash: args.genesisHash,
+    });
 
-  const gasLimit = Math.min(10_000_000, Math.max(100_000, args.params.gasLimit ?? 6_000_000));
-  const attachedValue = args.params.attachedValue ?? 0n;
-  const envelope = buildFortShieldedContractCall({
-    account: args.account,
-    spends: args.l1Spends,
-    contractAddress: args.params.contractAddress,
-    payload: built.payload,
-    attachedValue,
-    disclosedValue: attachedValue > 0n ? attachedValue : null,
-    fee: fortShieldedCallFee(gasLimit),
-    gasLimit,
-    scoped: args.params.scoped !== false,
-    anchorRoot: args.l1AnchorRoot,
-    chainId: args.chainId,
-    genesisHash: args.genesisHash,
-  });
-
-  return {
-    envelope,
-    verifierIdHex: built.verifierIdHex,
-    codeHash: resolved.codeHash ?? "",
-    publicInputs: built.publicInputs,
-  };
+    return {
+      envelope,
+      verifierIdHex: built.verifierIdHex,
+      codeHash: resolved.codeHash ?? "",
+      publicInputs: built.publicInputs,
+    };
+  } finally {
+    spendSk.fill(0);
+    ownerPk.fill(0);
+    contractSpendSk.fill(0);
+  }
 }

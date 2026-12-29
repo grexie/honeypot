@@ -1,22 +1,36 @@
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
+import path from "node:path";
 import test from "node:test";
-import {
+import { pathToFileURL } from "node:url";
+
+const compiledDir = process.env.HP_WC_TEST_DIR;
+if (!compiledDir) {
+  throw new Error("HP_WC_TEST_DIR env var pointing to compiled ESM modules is required");
+}
+
+const {
+  confirmPasskeyAction,
+  createRevealPassphraseVerifier,
   decryptVaultWithPassphrase,
   decryptVaultWithPrf,
   encryptVaultWithPassphrase,
   encryptVaultWithPrf,
+  MIN_NEW_PASSPHRASE_LEN,
   toBase64Url,
   unwrapSessionSecrets,
+  verifyRevealPassphrase,
   wrapSessionSecrets,
-} from "../src/crypto/passkey.js";
-import { reconcileVaultRecords } from "../src/services/vaultApi.js";
+} = await import(pathToFileURL(path.join(compiledDir, "crypto/passkey.js")).href);
+const { reconcileVaultRecords } = await import(
+  pathToFileURL(path.join(compiledDir, "services/vaultApi.js")).href
+);
 
 if (!globalThis.crypto) {
   globalThis.crypto = webcrypto;
 }
 
-function samplePayload() {
+function samplePayload(tag = "A".repeat(170)) {
   return {
     version: 1,
     createdAt: 1700000000000,
@@ -34,7 +48,7 @@ function samplePayload() {
         id: "fort_1",
         label: "Grexie Treasury",
         kind: "fortitude",
-        privateKeyHex: "fortk1:" + "A".repeat(170),
+        privateKeyHex: "fortk1:" + tag,
         importedAt: 1700000100000,
       },
       {
@@ -65,7 +79,7 @@ function samplePayload() {
         name: "My Custom Token",
         decimals: 18,
         address: "fort1" + "q".repeat(58),
-        standard: "FRC20",
+        kind: "frc20",
       },
     ],
     customNetworks: [],
@@ -86,41 +100,71 @@ function samplePayload() {
   };
 }
 
-test("PRF vault encryption uses gzip compression, stays compact, and round-trips all imported data", async () => {
+test("WALLET-018: PRF vault encryption uses fixed-bucket padded-v1 (no CRIME gzip oracle) and round-trips", async () => {
   const prf = new Uint8Array(32);
   globalThis.crypto.getRandomValues(prf);
-  const payload = samplePayload();
+  const repetitivePayload = samplePayload("A".repeat(170));
+  const highEntropyTag = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(85)))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  const highEntropyPayload = samplePayload(highEntropyTag);
 
-  const envelope = await encryptVaultWithPrf(payload, prf);
-  assert.equal(envelope.encoding, "gzip");
-  const rawJsonLen = new TextEncoder().encode(JSON.stringify(payload)).length;
-  const serializedEnvLen = JSON.stringify(envelope).length;
-  assert.ok(
-    serializedEnvLen < rawJsonLen * 0.65,
-    `expected gzipped envelope (${serializedEnvLen}B) to be much smaller than raw JSON (${rawJsonLen}B)`
-  );
+  const envRep = await encryptVaultWithPrf(repetitivePayload, prf);
+  const envRand = await encryptVaultWithPrf(highEntropyPayload, prf);
+  assert.equal(envRep.encoding, "padded-v1");
+  assert.equal(envRand.encoding, "padded-v1");
+  // Same-bucket plaintexts of wildly different entropy MUST produce IDENTICAL ciphertext lengths (no CRIME leak!)
+  assert.equal(envRep.ciphertextB64.length, envRand.ciphertextB64.length);
 
-  const decrypted = await decryptVaultWithPrf(envelope, prf);
-  assert.deepEqual(decrypted, payload);
+  const decrypted = await decryptVaultWithPrf(envRep, prf);
+  assert.deepEqual(decrypted, repetitivePayload);
   assert.equal(decrypted.activeAccountId, "imp_fort:fort_1");
   assert.equal(decrypted.importedKeys.length, 2);
   assert.equal(decrypted.customTokens.length, 1);
 
   const wrongPrf = prf.slice();
   wrongPrf[0] ^= 0xff;
-  await assert.rejects(() => decryptVaultWithPrf(envelope, wrongPrf));
+  await assert.rejects(() => decryptVaultWithPrf(envRep, wrongPrf));
 });
 
-test("Passphrase vault encryption uses gzip compression and round-trips", async () => {
+test("Grok WALLET-005 / WALLET-018: Passphrase vault uses Argon2id, enforces 12-char min, and round-trips", async () => {
+  assert.equal(MIN_NEW_PASSPHRASE_LEN, 12);
   const payload = samplePayload();
+
+  // Short passphrase (< 12 chars) MUST be rejected for new vaults
+  await assert.rejects(
+    () => encryptVaultWithPassphrase(payload, "short-11-ch"),
+    /at least 12 characters/
+  );
+
+  // Strong passphrase defaults to Argon2id + padded-v1
   const envelope = await encryptVaultWithPassphrase(payload, "correct-horse-battery-staple");
-  assert.equal(envelope.encoding, "gzip");
+  assert.equal(envelope.scheme, "passphrase-argon2id-hkdf-aes256gcm");
+  assert.equal(envelope.encoding, "padded-v1");
+  assert.ok(envelope.kdfParams && envelope.kdfParams.m >= 19_456);
+
   const decrypted = await decryptVaultWithPassphrase(envelope, "correct-horse-battery-staple");
   assert.deepEqual(decrypted, payload);
-  await assert.rejects(() => decryptVaultWithPassphrase(envelope, "wrong-passphrase"));
+  await assert.rejects(() => decryptVaultWithPassphrase(envelope, "wrong-passphrase-value"));
+
+  // Legacy PBKDF2-HKDF scheme remains decryptable for transparent migration
+  const legacyEnv = await encryptVaultWithPassphrase(payload, "legacy88", undefined, {
+    scheme: "passphrase-pbkdf2-hkdf-aes256gcm",
+    enforceMinLength: false,
+  });
+  assert.equal(legacyEnv.scheme, "passphrase-pbkdf2-hkdf-aes256gcm");
+  const legacyDec = await decryptVaultWithPassphrase(legacyEnv, "legacy88");
+  assert.deepEqual(legacyDec, payload);
+
+  // Reveal passphrase verifier enforces >= 12 chars and uses argon2id-v1
+  await assert.rejects(() => createRevealPassphraseVerifier("only11chars"), /at least 12/);
+  const verifier = await createRevealPassphraseVerifier("strong-reveal-passphrase");
+  assert.equal(verifier.scheme, "argon2id-v1");
+  assert.equal(await verifyRevealPassphrase("strong-reveal-passphrase", verifier), true);
+  assert.equal(await verifyRevealPassphrase("wrong-reveal-passphrase", verifier), false);
 });
 
-test("Legacy uncompressed envelopes (encoding omitted) still decrypt seamlessly", async () => {
+test("Legacy uncompressed and gzip PRF envelopes still decrypt seamlessly", async () => {
   const prf = new Uint8Array(32).fill(7);
   const payload = samplePayload();
   const salt = new Uint8Array(16).fill(3);
@@ -150,14 +194,75 @@ test("Legacy uncompressed envelopes (encoding omitted) still decrypt seamlessly"
 
   const decrypted = await decryptVaultWithPrf(legacyEnv, prf);
   assert.deepEqual(decrypted, payload);
+
+  // Also test legacy gzip envelope decryption
+  const gzStream = new CompressionStream("gzip");
+  const writer = gzStream.writable.getWriter();
+  const wp = writer.write(pt).then(() => writer.close());
+  const reader = gzStream.readable.getReader();
+  const chunks = [];
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+  }
+  await wp;
+  const gzPt = Buffer.concat(chunks);
+  const gzCt = await globalThis.crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, gzPt);
+  const gzEnv = {
+    ...legacyEnv,
+    encoding: "gzip",
+    ciphertextB64: toBase64Url(new Uint8Array(gzCt)),
+  };
+  const decryptedGz = await decryptVaultWithPrf(gzEnv, prf);
+  assert.deepEqual(decryptedGz, payload);
 });
 
-test("Split-key session wrapping binds wrapSecret + sessionToken + sessionId and hides raw keys", async () => {
+test("WALLET-011: confirmPasskeyAction fails CLOSED when authenticator omits expected PRF output", async () => {
+  const prevWindow = globalThis.window;
+  const prevNav = globalThis.navigator;
+  const credRaw = new Uint8Array(16).fill(0x5a);
+  const credId = toBase64Url(credRaw);
+  const expectedPrf = new Uint8Array(32).fill(0x33);
+
+  try {
+    globalThis.window = {
+      PublicKeyCredential: function () {},
+      location: { hostname: "honeypot.grexie.com" },
+    };
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        credentials: {
+          create: async () => null,
+          get: async () => ({
+            rawId: credRaw.buffer,
+            getClientExtensionResults: () => ({ prf: {} }), // omits prf.results.first!
+          }),
+        },
+      },
+    });
+    await assert.rejects(
+      () => confirmPasskeyAction(credId, expectedPrf),
+      /did not return required WebAuthn PRF/
+    );
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevNav !== undefined) {
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: prevNav });
+    }
+  }
+});
+
+test("Split-key session wrapping binds wrapSecret + sessionToken + sessionId and preserves KDF metadata", async () => {
   const wrapSecret = "aa".repeat(32);
   const sessionToken = "bb".repeat(32);
   const sessionId = "cc".repeat(16);
   const secrets = {
     prfSecretB64: toBase64Url(new Uint8Array(32).fill(0x42)),
+    passphraseScheme: "passphrase-argon2id-hkdf-aes256gcm",
+    passphraseKdfParams: { t: 3, m: 32768, p: 1 },
     authToken: "dd".repeat(32),
     authHash: "ee".repeat(32),
   };
@@ -190,12 +295,10 @@ test("reconcileVaultRecords keeps newer local state and never clobbers with stal
   assert.equal(r2.record, newerCloud);
   assert.equal(r2.needsCloudPush, false);
 
-  // Different passkey credential must never inherit another passkey's local cache
   const r3 = reconcileVaultRecords(null, newerLocal, "cred_other");
   assert.equal(r3.record, null);
   assert.equal(r3.needsCloudPush, false);
 
-  // Same passkey with cloud missing uses local cache and marks needsCloudPush
   const r4 = reconcileVaultRecords(null, newerLocal, "cred_1");
   assert.equal(r4.record, newerLocal);
   assert.equal(r4.needsCloudPush, true);

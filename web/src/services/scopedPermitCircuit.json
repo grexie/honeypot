@@ -3,11 +3,11 @@
     "function_name": "consumeScopedPermitAndCall",
     "signature": "consumeScopedPermitAndCall(bytes32,tag32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,uint128,u64,bytes,bytes)",
     "selector": "0x82f27f17",
-    "verifier_id_hex": "8bb6945bc05ae6a09d2380bc26c3b282ca0278dfbe76b1b7b144e24d434f57be",
-    "descriptor_hex": "46544c3244533031080c010071198a884bbd1f75da0498a38718344bb85ce20a8be0a1b2b5052f37462daa8ece24c13916b386258e58744e4db7c177400eec70138e4f65db883f43d709ea0da8d866082da1cd52b13caa1b9f548c70869123195626c106e62cdd116b590b4ec7ee801691e17062280e9e4bf06caa227d7d192f75312c0cddd7ae6d24bcb739df08947d98ec003684a595524cb9ed799e5099448ab13b1040e27321fa3606664ec0f05e5ae55c709d20b573f4ca4d695478ee2ac21a674b2c78c077b88ef773db389a2900261227b31ba403df295012c991c05359de223205308d71178a3304029d835207f9637ebeb1323e4f8e1c02a0bbc257ceed5b72dd9b2252815fd07dea27f61361d2956503fcbd243165b2644b8fec3d239a2b0ad61d127e6632730eaefec03a54ced335917eed290d839b6b36dd1d04b2549419721ba0791413b51468fbe524608bc115ed404a09bf54602ef451a6600c0876444e75c4385d98780bc0b3282fccf28e66a08cd120932b9e16200819598bddcb448e2e6e507ca1bd6c8b7841158d9a2915ed609972f42eb327d8ad500c5b14c54bc568772da741b25a96404a6bd8e208217bf7db32e80b20445657a572eb5b6d295e5bba7cf545816716da6a15a9bd9c61fd8c3c2ed39d4b42334fe9157026236cb14b6c4d42897d01e8c4b20672643f5fde6dbf5a280acf2293c9e46986ebcc6243c9164fc6e1165242821d13398a891c2926da41ddf7f832bd455021679acb479ea46e5614cded45",
+    "verifier_id_hex": "8cf64c3b1ad09df90ac7e55e9cb7eca5d10cf1e3f406c3c333348000d7e1c46e",
+    "descriptor_hex": "46544c3244533031080d010065f6595fdfbb2e92a672c5af19a2ac3863bb3c6d9049dfff371895117f10de82f5b09b46f90cb5398375c258e587ff7041cf7f2a4587ad3f36215b44f22e5c5a1770f143d0f4930a27213d548f68350cf7d11b5b6196f50a5c8e7d7a404cb83ad61c461a210e12641da4d051285d6f59f395875720bba82468829f7240544942efe4bb79911cf7455827e55b56b4d311d7f94b5dd0c9145b3e155f197740a81bb6d1db0e42685031cb4b823a6c73fb455c310435e5cdd3436f6f35411c4f5204df3a2f020c52d721b17e5a458948bf7998fc0b4b16be2b1c0e973f5b4669c6622026016101519115e827d2104d123a41d129782dca03e6195467bd3215445b0a62ff4819b4260a395fb08c372eaa28662b8ea60450229d14dc8d73641bc37f2b127d8a401c4cb936be67657c30e294453bc3a77584bb516a380bdb0437dcbf7e6d23157295edbf40d0387d0868818360078c8568830e310d0479ce25fad27f13b0e09830cc883f344bcb2777d13dcc6c9e5655590364441432513010502c0b0d1427b9546844cb51b923f95565fa8a06e5c9142a3b4661636aa99367a53a111a15f01b41c6467e0ef4b6ec37cdd531319628b34f69d36d5d432f3051d3cd5d4e1a91867786ec8d701544773063ec86463fbcf621d82b5f37367a8c4bb0184f1029bab5198992ce79346d5002bd200c55aa359c6469c72d73d1b646458cfbaa3309aed141531ea6132a711a0bcb1ccd5185943d3f208909538074c611d43c376b",
     "log_rows": 8,
     "proof_weight": 1,
-    "num_public_blocks": 12,
+    "num_public_blocks": 13,
     "public_bindings": [
       {
         "CanonicalDigest": {
@@ -68,6 +68,11 @@
         "Uint128Limbs": {
           "param_name": "amount"
         }
+      },
+      {
+        "HashedBytes32": {
+          "param_name": "spender"
+        }
       }
     ],
     "private_bindings": [
@@ -103,9 +108,9 @@
       }
     ],
     "program": {
-      "name": "ScopedPermitFRC20::consumeScopedPermitAndCall",
+      "name": "IFRC2634ScopedPermit::consumeScopedPermitAndCall",
       "log_rows": 8,
-      "num_public_blocks": 12,
+      "num_public_blocks": 13,
       "num_witness_digests": 1,
       "num_merkle_paths": 0,
       "ops": [
@@ -243,6 +248,16 @@
               0
             ],
             "const_limb0": 0
+          }
+        },
+        {
+          "Move": {
+            "src": {
+              "Pub": 12
+            },
+            "out_reg": null,
+            "bind_pub": null,
+            "bind_pub_if_active": null
           }
         }
       ]

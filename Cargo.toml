@@ -1,13 +1,13 @@
 [package]
 name = "honeypot-server"
-version = "1.0.0"
+version = "0.8.7"
 edition = "2021"
 publish = false
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
-[dependencies]
+[target.'cfg(target_arch = "wasm32")'.dependencies]
 wasi = { version = "0.14", default-features = false }
 wit-bindgen = { version = "0.41", default-features = false, features = ["macros"] }
 

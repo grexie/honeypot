@@ -38,9 +38,11 @@ import { syncFrc34AccountState } from "./frc34";
 import {
   getVolatileAccountNoteState,
   loadCachedCommitments,
+  loadCachedPublicNullifiers,
   MAX_EPOCH_LEAVES,
   NOTE_SYNC_PAGE_LIMIT,
   saveCachedCommitments,
+  saveCachedPublicNullifiers,
 } from "./noteSyncCache";
 import { DEFAULT_FORT_TFRC20_ADDR, type TokenConfig } from "./tokens";
 
@@ -138,6 +140,7 @@ export async function getEvmTxParams(
 ): Promise<{
   nonce: number;
   gas: bigint;
+  gasEstimated: boolean;
   maxFeePerGas: bigint;
   maxPriorityFeePerGas: bigint;
 }> {
@@ -148,6 +151,7 @@ export async function getEvmTxParams(
   const nonce = Number(BigInt(nonceHex || "0x0"));
   const basePrice = BigInt(gasPriceHex || "0x3b9aca00");
   let gas = 21_000n;
+  let gasEstimated = false;
   try {
     const estHex = await evmRpcCall<string>(network, "eth_estimateGas", [
       {
@@ -158,8 +162,10 @@ export async function getEvmTxParams(
       },
     ]);
     gas = (BigInt(estHex) * 125n) / 100n; // +25% safety margin
+    gasEstimated = true;
   } catch {
     gas = tx.data && tx.data !== "0x" ? 180_000n : 21_000n;
+    gasEstimated = false;
   }
 
   let priority = 1_000_000_000n;
@@ -170,7 +176,7 @@ export async function getEvmTxParams(
     priority = basePrice / 10n > 0n ? basePrice / 10n : 1_000_000_000n;
   }
   const maxFeePerGas = (basePrice * 135n) / 100n + priority;
-  return { nonce, gas, maxFeePerGas, maxPriorityFeePerGas: priority };
+  return { nonce, gas, gasEstimated, maxFeePerGas, maxPriorityFeePerGas: priority };
 }
 
 export async function broadcastEvmRawTx(
@@ -245,14 +251,27 @@ export async function fortitudeApi<T = any>(
       try {
         data = parseJsonSafeBigInt(text);
       } catch {
-        throw new Error(sanitizeHttpError("Fortitude RPC", res.status, text));
+        const err = new Error(sanitizeHttpError("Fortitude RPC", res.status, text)) as Error & {
+          status?: number;
+        };
+        err.status = res.status;
+        throw err;
       }
       if (!res.ok) {
-        throw new Error(data?.error || data?.message || `Fortitude RPC HTTP ${res.status}`);
+        const err = new Error(
+          data?.error || data?.message || `Fortitude RPC HTTP ${res.status}`
+        ) as Error & { status?: number };
+        err.status = res.status;
+        throw err;
       }
       return data as T;
     } catch (err: any) {
       lastErr = err instanceof Error ? err : new Error(String(err));
+      const status = Number(err?.status ?? 0);
+      // Fail fast on deterministic client/policy errors (400/401/403/405) instead of retrying
+      if (status === 400 || status === 401 || status === 403 || status === 405) {
+        throw lastErr;
+      }
       if (attempt + 1 < maxAttempts) {
         await new Promise((r) => setTimeout(r, 450 * (1 << attempt)));
         continue;
@@ -351,9 +370,12 @@ async function listFortitudeNotesCursorPage<T extends { leaf_index: number }>(
   network: NetworkConfig,
   cursor: number,
   limit: number,
-  compact: boolean
+  compact: boolean,
+  explicitEpoch?: number
 ): Promise<{ notes: T[]; nextCursor: number; hasMore: boolean; epoch?: number }> {
-  const qs = `/notes?cursor=${cursor}&from=${cursor}&limit=${limit}${compact ? "&compact=1" : ""}&envelope=1`;
+  const basePath =
+    explicitEpoch !== undefined ? `/notes/epoch/${explicitEpoch}` : `/notes`;
+  const qs = `${basePath}?cursor=${cursor}&from=${cursor}&limit=${limit}${compact ? "&compact=1" : ""}&envelope=1`;
   const resp = await fortitudeApi<T[] | NotesEnvelopeResponse<T>>(network, qs);
   if (Array.isArray(resp)) {
     const nextCursor = resp.length > 0 ? resp[resp.length - 1].leaf_index + 1 : cursor;
@@ -361,6 +383,7 @@ async function listFortitudeNotesCursorPage<T extends { leaf_index: number }>(
       notes: resp,
       nextCursor,
       hasMore: resp.length >= limit && nextCursor > cursor,
+      epoch: explicitEpoch,
     };
   }
   const notes = Array.isArray(resp?.notes) ? resp.notes : [];
@@ -374,18 +397,106 @@ async function listFortitudeNotesCursorPage<T extends { leaf_index: number }>(
     notes,
     nextCursor,
     hasMore: Boolean(resp?.has_more) && nextCursor > cursor,
-    epoch: typeof resp?.epoch === "number" ? resp.epoch : undefined,
+    epoch: typeof resp?.epoch === "number" ? resp.epoch : explicitEpoch,
   };
+}
+
+function normalizeNullifierEntry(raw: unknown): string | null {
+  if (typeof raw === "string") {
+    const c = raw.trim().replace(/^0x/i, "").toLowerCase();
+    return /^[0-9a-f]{64}$/.test(c) ? c : null;
+  }
+  if (Array.isArray(raw) && raw.length === 32) {
+    let out = "";
+    for (const b of raw) {
+      if (typeof b !== "number" || b < 0 || b > 255) return null;
+      out += b.toString(16).padStart(2, "0");
+    }
+    return out;
+  }
+  return null;
+}
+
+/**
+ * Syncs ALL public spent L1 shielded nullifiers in bulk from finalized blocks
+ * (`GET /blocks?from=H&to=H+99&witnesses=false`) and caches them in IndexedDB.
+ * Eliminates per-note `/nullifier/<nf>` RPC probes that deanonymize wallet nullifier sets (`WALLET-014`, `Grok WALLET-004`).
+ */
+export async function syncPublicSpentNullifiers(
+  network: NetworkConfig,
+  tipHeight: number
+): Promise<Set<string>> {
+  const { lastHeight, nullifiers } = await loadCachedPublicNullifiers(
+    network.chainId,
+    network.genesisHash
+  );
+  if (!Number.isSafeInteger(tipHeight) || tipHeight <= lastHeight) {
+    return nullifiers;
+  }
+
+  let fromH = lastHeight + 1;
+  let updated = false;
+  let syncedTo = lastHeight;
+  const MAX_BLOCK_BATCH = 100;
+  let batchesSinceSave = 0;
+
+  // Paginate until fully caught up to `tipHeight` with NO 50k-block truncation (`WALLET-014` M1).
+  while (fromH <= tipHeight) {
+    const toH = Math.min(fromH + MAX_BLOCK_BATCH - 1, tipHeight);
+    const resp = await fortitudeApi<any>(
+      network,
+      `/blocks?from=${fromH}&to=${toH}&witnesses=false`
+    );
+    const blocks: any[] = Array.isArray(resp)
+      ? resp
+      : Array.isArray(resp?.blocks)
+        ? resp.blocks
+        : [];
+    for (const blk of blocks) {
+      const txs: any[] = Array.isArray(blk?.txs)
+        ? blk.txs
+        : Array.isArray(blk?.transactions)
+          ? blk.transactions
+          : [];
+      for (const tx of txs) {
+        const shielded = tx?.body?.kind?.Shielded ?? tx?.kind?.Shielded ?? tx?.Shielded;
+        const nfs: unknown[] = Array.isArray(shielded?.nullifiers) ? shielded.nullifiers : [];
+        for (const nf of nfs) {
+          const hex = normalizeNullifierEntry(nf);
+          if (hex) {
+            nullifiers.add(hex);
+            updated = true;
+          }
+        }
+      }
+      const bh = Number(blk?.height ?? blk?.header?.height ?? toH);
+      if (bh > syncedTo) syncedTo = bh;
+    }
+    if (toH > syncedTo) syncedTo = toH;
+    fromH = toH + 1;
+    batchesSinceSave++;
+    if (batchesSinceSave >= 50) {
+      await saveCachedPublicNullifiers(network.chainId, network.genesisHash, syncedTo, nullifiers);
+      batchesSinceSave = 0;
+      updated = false;
+    }
+  }
+
+  if (updated || syncedTo > lastHeight) {
+    await saveCachedPublicNullifiers(network.chainId, network.genesisHash, syncedTo, nullifiers);
+  }
+  return nullifiers;
 }
 
 /**
  * Incrementally syncs all public note commitments past 40,000+ notes using persistent IndexedDB
- * cursor checkpointing (`noteSyncCache.ts`) in 1,000-note pages up to full depth-20 epoch capacity.
+ * cursor checkpointing (`noteSyncCache.ts`) up to full depth-20 epoch capacity.
  */
 async function syncAllFortNoteCommitments(
   network: NetworkConfig,
   existing?: Uint8Array[],
-  knownEpoch?: number
+  knownEpoch?: number,
+  explicitEpochPath = false
 ): Promise<Uint8Array[]> {
   let epoch = knownEpoch ?? 0;
   if (knownEpoch === undefined) {
@@ -408,14 +519,20 @@ async function syncAllFortNoteCommitments(
       network,
       cursor,
       NOTE_SYNC_PAGE_LIMIT,
-      true
+      true,
+      explicitEpochPath ? epoch : undefined
     );
-    if (page.epoch !== undefined && page.epoch !== epoch) {
-      // Active note-tree epoch rolled over: reset active-epoch cursor cleanly.
+    if (!explicitEpochPath && page.epoch !== undefined && page.epoch !== epoch) {
+      // Active note-tree epoch rolled over: persist prior epoch commitments before switching!
+      if (appended) {
+        await saveCachedCommitments(network.chainId, network.genesisHash, epoch, commitments);
+      }
       epoch = page.epoch;
+      const nextCached = await loadCachedCommitments(network.chainId, network.genesisHash, epoch);
       commitments.length = 0;
-      cursor = 0;
-      appended = true;
+      commitments.push(...nextCached);
+      cursor = commitments.length;
+      appended = false;
       continue;
     }
     if (page.notes.length === 0) break;
@@ -438,21 +555,40 @@ async function syncAllFortNoteCommitments(
 }
 
 /**
- * Incrementally scans shielded notes for `account` using a volatile RAM session cursor +
- * persistent IndexedDB public commitment cache (supports >40,000 notes with zero 40k cap
- * and zero private data persisted to disk).
+ * Incrementally scans shielded notes for `account` across ALL epochs (`0..activeEpoch`),
+ * retaining prior-epoch notes on note-tree rollover (`WALLET-015`) and checking spent nullifiers
+ * purely locally from bulk `/blocks?...&witnesses=false` sync (ZERO `/nullifier/<nf>` probes — `WALLET-014`, `Grok WALLET-004`).
  */
 export async function getFortitudeUnspentNotes(
   network: NetworkConfig,
   account: FortitudeAccount
-): Promise<{ notes: OwnedShieldedNote[]; totalBalance: bigint; commitments: Uint8Array[] }> {
+): Promise<{
+  notes: Array<OwnedShieldedNote & { epoch?: number }>;
+  totalBalance: bigint;
+  commitments: Uint8Array[];
+  commitmentsByEpoch: Record<number, Uint8Array[]>;
+  activeEpoch: number;
+}> {
   await ensureFortZkReady();
   let epoch = 0;
+  let tipHeight = 0;
   try {
     const st = await getFortitudeStatus(network);
     if (typeof st?.note_tree_epoch === "number") epoch = st.note_tree_epoch;
+    tipHeight = Number((st as any)?.finalized_height ?? st?.height ?? 0);
   } catch {
-    // Fallback to epoch 0
+    // Fallback to finality endpoint below
+  }
+  if (tipHeight === 0) {
+    try {
+      const fin = await getFortitudeFinalityLatest(network);
+      if (typeof (fin as any)?.note_epoch === "number" && epoch === 0) {
+        epoch = Number((fin as any).note_epoch);
+      }
+      tipHeight = Number((fin as any)?.height ?? 0);
+    } catch {
+      // Non-fatal
+    }
   }
 
   const acctState = getVolatileAccountNoteState(
@@ -461,87 +597,135 @@ export async function getFortitudeUnspentNotes(
     account.address,
     epoch
   );
-  const commitments = await loadCachedCommitments(network.chainId, network.genesisHash, epoch);
 
-  let cursor = acctState.lastScannedCursor;
-  let commitsChanged = false;
-  while (cursor < MAX_EPOCH_LEAVES) {
-    const page = await listFortitudeNotesCursorPage<ShieldedNoteRecord>(
-      network,
-      cursor,
-      NOTE_SYNC_PAGE_LIMIT,
-      false
+  const scanEpoch = async (
+    targetEpoch: number,
+    isHistorical: boolean
+  ): Promise<{ commitments: Uint8Array[]; rolledToEpoch?: number }> => {
+    const commitments = await loadCachedCommitments(
+      network.chainId,
+      network.genesisHash,
+      targetEpoch
     );
-    if (page.epoch !== undefined && page.epoch !== epoch) {
-      epoch = page.epoch;
-      commitments.length = 0;
-      acctState.epoch = epoch;
-      acctState.lastScannedCursor = 0;
-      acctState.ownedNotes.clear();
-      cursor = 0;
-      commitsChanged = true;
-      continue;
-    }
-    if (page.notes.length === 0) break;
+    let cursor = acctState.lastScannedCursorByEpoch.get(targetEpoch) ?? 0;
+    let commitsChanged = false;
+    while (cursor < MAX_EPOCH_LEAVES) {
+      const page = await listFortitudeNotesCursorPage<ShieldedNoteRecord>(
+        network,
+        cursor,
+        NOTE_SYNC_PAGE_LIMIT,
+        false,
+        isHistorical ? targetEpoch : undefined
+      );
+      if (!isHistorical && page.epoch !== undefined && page.epoch !== targetEpoch) {
+        if (commitsChanged) {
+          await saveCachedCommitments(network.chainId, network.genesisHash, targetEpoch, commitments);
+        }
+        return { commitments, rolledToEpoch: page.epoch };
+      }
+      if (page.notes.length === 0) break;
 
-    for (const rec of page.notes) {
-      const parsedCm = parseNoteCommitmentBytes(rec.commitment as any);
-      if (rec.leaf_index < commitments.length) {
-        if (!bytesEqual32(parsedCm, commitments[rec.leaf_index])) {
-          // Self-heal commitment cache on chain reset / divergence
-          commitments.length = rec.leaf_index;
+      for (const rec of page.notes) {
+        const parsedCm = parseNoteCommitmentBytes(rec.commitment as any);
+        if (rec.leaf_index < commitments.length) {
+          if (!bytesEqual32(parsedCm, commitments[rec.leaf_index])) {
+            commitments.length = rec.leaf_index;
+            commitments.push(parsedCm);
+            commitsChanged = true;
+          }
+        } else if (rec.leaf_index === commitments.length) {
           commitments.push(parsedCm);
           commitsChanged = true;
         }
-      } else if (rec.leaf_index === commitments.length) {
-        commitments.push(parsedCm);
-        commitsChanged = true;
       }
+      const newlyOwned = scanFortOwnedNotes(account, page.notes);
+      for (const owned of newlyOwned) {
+        const noteKey = `${targetEpoch}:${owned.leaf_index}`;
+        acctState.ownedNotes.set(noteKey, { ...owned, epoch: targetEpoch });
+      }
+      acctState.lastScannedCursorByEpoch.set(targetEpoch, page.nextCursor);
+      if (!page.hasMore || page.nextCursor <= cursor) break;
+      cursor = page.nextCursor;
     }
-    const newlyOwned = scanFortOwnedNotes(account, page.notes);
-    for (const owned of newlyOwned) {
-      acctState.ownedNotes.set(owned.leaf_index, owned);
+    if (commitsChanged) {
+      await saveCachedCommitments(network.chainId, network.genesisHash, targetEpoch, commitments);
     }
-    acctState.lastScannedCursor = page.nextCursor;
-    if (!page.hasMore || page.nextCursor <= cursor) break;
-    cursor = page.nextCursor;
+    return { commitments };
+  };
+
+  // Scan active epoch; if it rolled over mid-scan, update `epoch` without clearing prior-epoch notes!
+  let activeRes = await scanEpoch(epoch, false);
+  if (activeRes.rolledToEpoch !== undefined && activeRes.rolledToEpoch > epoch) {
+    epoch = activeRes.rolledToEpoch;
+    acctState.epoch = epoch;
+    activeRes = await scanEpoch(epoch, false);
   }
 
-  if (commitsChanged) {
-    await saveCachedCommitments(network.chainId, network.genesisHash, epoch, commitments);
+  // Ensure all prior epochs `0 .. epoch-1` are also scanned via `/notes/epoch/<ep>` (`WALLET-015`)!
+  const commitmentsByEpoch: Record<number, Uint8Array[]> = {};
+  for (let priorEp = 0; priorEp < epoch; priorEp++) {
+    try {
+      const priorRes = await scanEpoch(priorEp, true);
+      commitmentsByEpoch[priorEp] = priorRes.commitments;
+    } catch {
+      // Non-fatal if older RPC node does not serve historical epoch endpoint
+    }
   }
-  // Ensure commitment array is complete if account scanned ahead of or behind public cache
+
+  const activeCursor = acctState.lastScannedCursorByEpoch.get(epoch) ?? 0;
   const fullCommitments =
-    commitments.length < acctState.lastScannedCursor
-      ? await syncAllFortNoteCommitments(network, commitments, epoch)
-      : commitments;
+    activeRes.commitments.length < activeCursor
+      ? await syncAllFortNoteCommitments(network, activeRes.commitments, epoch)
+      : activeRes.commitments;
+  commitmentsByEpoch[epoch] = fullCommitments;
 
-  const unspent: OwnedShieldedNote[] = [];
+  // Bulk public nullifier sync via `/blocks?from=...&to=...&witnesses=false` — ZERO `/nullifier/<nf>` probes (`WALLET-014`, `Grok WALLET-004`)!
+  const publicSpentNullifiers = await syncPublicSpentNullifiers(network, tipHeight);
+
+  const unspent: Array<OwnedShieldedNote & { epoch?: number }> = [];
   let totalBalance = 0n;
   for (const n of acctState.ownedNotes.values()) {
-    if (n.value <= 0n || acctState.spentNullifiers.has(n.nullifier_hex)) continue;
-    const spent = await isFortitudeNullifierSpent(network, n.nullifier_hex);
-    if (spent) {
-      acctState.spentNullifiers.add(n.nullifier_hex);
+    const nfNorm = n.nullifier_hex.replace(/^0x/i, "").toLowerCase();
+    if (n.value <= 0n || acctState.spentNullifiers.has(nfNorm)) continue;
+    if (publicSpentNullifiers.has(nfNorm)) {
+      acctState.spentNullifiers.add(nfNorm);
     } else {
       unspent.push(n);
       totalBalance += n.value;
     }
   }
   unspent.sort((a, b) => (b.value > a.value ? 1 : b.value < a.value ? -1 : 0));
-  return { notes: unspent, totalBalance, commitments: fullCommitments };
+  return {
+    notes: unspent,
+    totalBalance,
+    commitments: fullCommitments,
+    commitmentsByEpoch,
+    activeEpoch: epoch,
+  };
 }
 
 export function selectFortNotesForSpend(
-  notes: OwnedShieldedNote[],
+  notes: Array<OwnedShieldedNote & { epoch?: number }>,
   needed: bigint
-): OwnedShieldedNote[] {
+): Array<OwnedShieldedNote & { epoch?: number }> {
   const single = notes.find((n) => n.value >= needed);
   if (single) return [single];
-  if (notes.length >= 2 && notes[0].value + notes[1].value >= needed) {
-    return [notes[0], notes[1]];
+  // Never mix notes from different note-tree epochs in a single L1 spend (`WALLET-015` M2)!
+  const byEpoch = new Map<number, Array<OwnedShieldedNote & { epoch?: number }>>();
+  for (const n of notes) {
+    const ep = n.epoch ?? 0;
+    const arr = byEpoch.get(ep) ?? [];
+    arr.push(n);
+    byEpoch.set(ep, arr);
   }
-  throw new Error("Insufficient shielded FORT note balance (max 2 notes per ZK-STARK spend).");
+  for (const epNotes of byEpoch.values()) {
+    if (epNotes.length >= 2 && epNotes[0].value + epNotes[1].value >= needed) {
+      return [epNotes[0], epNotes[1]];
+    }
+  }
+  throw new Error(
+    "Insufficient single-epoch shielded FORT note balance (max 2 same-epoch notes per ZK-STARK spend)."
+  );
 }
 
 function bytesEqual32(a: Uint8Array, b: Uint8Array | number[] | string): boolean {
@@ -593,19 +777,56 @@ export async function getFortitudeFinalityAtHeight(
   return cert;
 }
 
+export function resolveCertifiedRootForEpoch(
+  cert: FinalityCertificateJson,
+  targetEpoch?: number
+): { root: Uint8Array | number[] | string; isHistorical: boolean } | null {
+  const activeEpoch =
+    typeof (cert as any)?.note_epoch === "number"
+      ? Number((cert as any).note_epoch)
+      : typeof (cert as any)?.note_tree_epoch === "number"
+        ? Number((cert as any).note_tree_epoch)
+        : undefined;
+  if (targetEpoch === undefined || activeEpoch === undefined || targetEpoch === activeEpoch) {
+    return { root: cert.roots.note_root, isHistorical: false };
+  }
+  const retained =
+    (cert as any)?.retained_epoch_note_roots ?? (cert as any)?.roots?.retained_epoch_note_roots;
+  if (Array.isArray(retained)) {
+    // Support either array of `{ epoch, root }` / `[epoch, root]` or indexed by epoch
+    for (const entry of retained) {
+      if (entry && typeof entry === "object" && !Array.isArray(entry) && Number(entry.epoch) === targetEpoch) {
+        const r = entry.note_root ?? entry.root;
+        if (r) return { root: r, isHistorical: true };
+      } else if (Array.isArray(entry) && entry.length === 2 && Number(entry[0]) === targetEpoch) {
+        return { root: entry[1], isHistorical: true };
+      }
+    }
+    if (retained[targetEpoch] && (typeof retained[targetEpoch] === "string" || Array.isArray(retained[targetEpoch]))) {
+      return { root: retained[targetEpoch], isHistorical: true };
+    }
+  } else if (retained && typeof retained === "object") {
+    const r = retained[String(targetEpoch)] ?? retained[targetEpoch];
+    if (r) return { root: r, isHistorical: true };
+  }
+  return null;
+}
+
 /**
  * Computes consistent depth-20 KoalaBear Poseidon2 note Merkle paths locally from compact
  * `/notes?compact=1` commitments and authenticates the resulting `note_root` against a
- * quorum-verified `FinalityCertificate` (`[L-04]`, `[HP-05]`):
+ * quorum-verified `FinalityCertificate` (`[L-04]`, `[HP-05]`, `WALLET-015` M2):
  * - NEVER queries `/note-path/{leafIndex}`, preventing an untrusted RPC node from learning
  *   which leaf indices the wallet intends to spend.
- * - Verifies every locally computed path against the quorum-certified `note_root`.
+ * - Forbids mixing notes from different note-tree epochs in a single transaction.
+ * - Resolves prior-epoch notes against `retained_epoch_note_roots` and `/notes/epoch/<ep>`.
  */
 export async function fetchFortConsistentMerklePaths(
   network: NetworkConfig,
-  chosenNotes: OwnedShieldedNote[],
+  chosenNotes: Array<OwnedShieldedNote & { epoch?: number }>,
   verifiedFinality?: FinalityCertificateJson,
-  preloadedCommitments?: Uint8Array[]
+  preloadedCommitments?: Uint8Array[],
+  preloadedCommitmentsByEpoch?: Record<number, Uint8Array[]>
 ): Promise<{
   anchorRoot: Uint8Array;
   spends: Array<{ note: OwnedShieldedNote; merklePath: NoteMerklePath }>;
@@ -613,19 +834,38 @@ export async function fetchFortConsistentMerklePaths(
   if (chosenNotes.length === 0) {
     throw new Error("At least one shielded note is required to build Merkle paths.");
   }
+  // Reject mixed-epoch note spends explicitly (`WALLET-015` M2)
+  const noteEpochs = new Set(chosenNotes.map((n) => n.epoch).filter((e): e is number => e !== undefined));
+  if (noteEpochs.size > 1) {
+    throw new Error(
+      `Cannot mix shielded notes from different note-tree epochs (${Array.from(noteEpochs).join(", ")}) in a single L1 transaction.`
+    );
+  }
+  const targetEpoch = noteEpochs.size === 1 ? Array.from(noteEpochs)[0] : undefined;
+
   await ensureFortZkReady();
   let latestCert = verifiedFinality ?? (await getFortitudeFinalityLatest(network));
   assertVerifiedFinalityCert(network, latestCert, "/finality/latest");
 
+  const resolvedRootInfo = resolveCertifiedRootForEpoch(latestCert, targetEpoch);
+  if (!resolvedRootInfo) {
+    throw new Error(
+      `Cannot prove historical note from epoch ${String(targetEpoch)}: epoch root is not present in quorum-verified retained_epoch_note_roots.`
+    );
+  }
+  const isHistoricalEpoch = resolvedRootInfo.isHistorical;
+
   let commitments =
-    preloadedCommitments && preloadedCommitments.length > 0
-      ? preloadedCommitments.slice()
-      : await syncAllFortNoteCommitments(network);
+    targetEpoch !== undefined && preloadedCommitmentsByEpoch?.[targetEpoch]?.length
+      ? preloadedCommitmentsByEpoch[targetEpoch].slice()
+      : !isHistoricalEpoch && preloadedCommitments && preloadedCommitments.length > 0
+        ? preloadedCommitments.slice()
+        : await syncAllFortNoteCommitments(network, undefined, targetEpoch, isHistoricalEpoch);
 
   for (let attempt = 0; attempt < 3; attempt++) {
     const maxLeaf = chosenNotes.reduce((m, n) => Math.max(m, n.leaf_index), 0);
     if (commitments.length <= maxLeaf) {
-      commitments = await syncAllFortNoteCommitments(network, commitments);
+      commitments = await syncAllFortNoteCommitments(network, commitments, targetEpoch, isHistoricalEpoch);
     }
     if (commitments.length <= maxLeaf) {
       throw new Error(
@@ -638,16 +878,18 @@ export async function fetchFortConsistentMerklePaths(
     );
     const anchorRoot = computed[0].noteRoot;
 
-    // Bind locally computed noteRoot to quorum-verified FinalityCertificate ([HP-05]).
-    let rootCertified = bytesEqual32(anchorRoot, latestCert.roots.note_root);
+    // Bind locally computed noteRoot to quorum-verified FinalityCertificate (`note_root` or `retained_epoch_note_roots`).
+    const certRootInfo = resolveCertifiedRootForEpoch(latestCert, targetEpoch);
+    let rootCertified = Boolean(certRootInfo && bytesEqual32(anchorRoot, certRootInfo.root));
     if (!rootCertified && attempt < 2) {
       // A block may have landed while scanning; refresh compact tail commitments and finality cert.
-      commitments = await syncAllFortNoteCommitments(network, commitments);
+      commitments = await syncAllFortNoteCommitments(network, commitments, targetEpoch, isHistoricalEpoch);
       await new Promise((r) => setTimeout(r, 400));
       latestCert = await getFortitudeFinalityLatest(network);
       assertVerifiedFinalityCert(network, latestCert, "/finality/latest");
+      const retriedRootInfo = resolveCertifiedRootForEpoch(latestCert, targetEpoch);
       const retriedFirst = computeLocalNoteMerklePath(commitments, chosenNotes[0].leaf_index);
-      if (bytesEqual32(retriedFirst.noteRoot, latestCert.roots.note_root)) {
+      if (retriedRootInfo && bytesEqual32(retriedFirst.noteRoot, retriedRootInfo.root)) {
         const retried = chosenNotes.map((note) =>
           computeLocalNoteMerklePath(commitments, note.leaf_index)
         );
@@ -869,49 +1111,65 @@ export async function fetchAllTokenBalances(
 ): Promise<{ balances: Record<string, bigint>; errors: Record<string, string> }> {
   const balances: Record<string, bigint> = {};
   const errors: Record<string, string> = {};
-  await Promise.all(
-    tokens.map(async (tok) => {
-      try {
-        if (network.kind === "fortitude") {
-          if (!fortAccount) {
-            balances[tok.address] = 0n;
-            return;
-          }
-          if (tok.kind === "native") {
-            const { totalBalance } = await getFortitudeUnspentNotes(network, fortAccount);
-            balances[tok.address] = totalBalance;
-          } else if (tok.kind === "frc34") {
-            const { totalBalance } = await syncFrc34AccountState(network, tok.address, fortAccount);
-            balances[tok.address] = totalBalance;
-          } else if (tok.kind === "reputation") {
-            balances[tok.address] = await getFortitudeGrantsReputation(
-              network,
-              tok.address,
-              fortAccount
-            );
-          } else {
-            balances[tok.address] = await getFortitudeFrc20Balance(network, tok.address, fortAccount);
-          }
-        } else {
-          if (!evmAddress) {
-            balances[tok.address] = 0n;
-            return;
-          }
-          if (tok.kind === "native") {
-            balances[tok.address] = await getEvmNativeBalance(network, evmAddress);
-          } else {
-            balances[tok.address] = await getErc20Balance(
-              network,
-              tok.address as `0x${string}`,
-              evmAddress
-            );
-          }
+
+  const fetchOne = async (tok: TokenConfig) => {
+    try {
+      if (network.kind === "fortitude") {
+        if (!fortAccount) {
+          balances[tok.address] = 0n;
+          return;
         }
-      } catch (err: any) {
-        errors[tok.address] = err instanceof Error ? err.message : String(err || "RPC error");
+        if (tok.kind === "native") {
+          const { totalBalance } = await getFortitudeUnspentNotes(network, fortAccount);
+          balances[tok.address] = totalBalance;
+        } else if (tok.kind === "frc34") {
+          const { totalBalance } = await syncFrc34AccountState(network, tok.address, fortAccount);
+          balances[tok.address] = totalBalance;
+        } else if (tok.kind === "reputation") {
+          balances[tok.address] = await getFortitudeGrantsReputation(
+            network,
+            tok.address,
+            fortAccount
+          );
+        } else {
+          balances[tok.address] = await getFortitudeFrc20Balance(network, tok.address, fortAccount);
+        }
+      } else {
+        if (!evmAddress) {
+          balances[tok.address] = 0n;
+          return;
+        }
+        if (tok.kind === "native") {
+          balances[tok.address] = await getEvmNativeBalance(network, evmAddress);
+        } else {
+          balances[tok.address] = await getErc20Balance(
+            network,
+            tok.address as `0x${string}`,
+            evmAddress
+          );
+        }
       }
-    })
-  );
+    } catch (err: any) {
+      errors[tok.address] = err instanceof Error ? err.message : String(err || "RPC error");
+    }
+  };
+
+  if (network.kind === "fortitude") {
+    // Decouple shielded sync (native/FRC-34) from per-contract callerTag queries and stagger
+    // public contract reads with randomized jitter to reduce RPC burst correlation (`WALLET-014`).
+    const shieldedTokens = tokens.filter((t) => t.kind === "native" || t.kind === "frc34");
+    const publicTokens = tokens.filter((t) => t.kind !== "native" && t.kind !== "frc34");
+    await Promise.all(shieldedTokens.map(fetchOne));
+    for (let i = 0; i < publicTokens.length; i++) {
+      if (i > 0) {
+        const jitterMs = 40 + (crypto.getRandomValues(new Uint8Array(1))[0] % 110);
+        await new Promise((r) => setTimeout(r, jitterMs));
+      }
+      await fetchOne(publicTokens[i]);
+    }
+  } else {
+    await Promise.all(tokens.map(fetchOne));
+  }
   return { balances, errors };
 }
 
@@ -979,8 +1237,17 @@ export async function waitForFortitudeTxReceipt(
       }
     } catch (err: any) {
       const msg = String(err?.message || "");
-      // Re-throw explicit on-chain revert failures immediately; keep polling on transient 404/mempool lag
-      if (msg.includes("reverted") || msg.includes("failed on-chain")) {
+      const status = Number(err?.status ?? 0);
+      // Fail fast on explicit on-chain revert failures AND deterministic 400/401/403/405 proxy errors (`WALLET-001`)!
+      if (
+        status === 400 ||
+        status === 401 ||
+        status === 403 ||
+        status === 405 ||
+        msg.toLowerCase().includes("disallowed") ||
+        msg.includes("reverted") ||
+        msg.includes("failed on-chain")
+      ) {
         throw err;
       }
     }

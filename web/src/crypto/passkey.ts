@@ -14,6 +14,7 @@
  *   and immediately bind a fresh Passkey to re-encrypt their cloud vault.
  */
 
+import { argon2id } from "@noble/hashes/argon2";
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex, hexToBytes } from "./bip";
 
@@ -26,15 +27,21 @@ const HKDF_AUTH_INFO = te.encode("honeypot:cloud:auth:v1");
 const SESSION_WRAP_INFO = te.encode("honeypot:session:wrap:v1");
 const PASSPHRASE_ENC_INFO = te.encode("honeypot:vault:passphrase:enc:v2");
 const PASSPHRASE_AUTH_INFO = te.encode("honeypot:vault:passphrase:auth:v2");
+const PASSPHRASE_ARGON2_ENC_INFO = te.encode("honeypot:vault:passphrase:enc:v3");
+const PASSPHRASE_ARGON2_AUTH_INFO = te.encode("honeypot:vault:passphrase:auth:v3");
 const PBKDF2_ITERATIONS = 210_000;
+export const MIN_NEW_PASSPHRASE_LEN = 12;
+export const DEFAULT_ARGON2_PARAMS = { t: 2, m: 19_456, p: 1 } as const; // OWASP 2024 Argon2id (19 MiB, t=2, p=1)
 
 export interface EncryptedVaultEnvelope {
   version: 1;
   scheme:
     | "webauthn-prf-aes256gcm"
     | "passphrase-pbkdf2-aes256gcm"
-    | "passphrase-pbkdf2-hkdf-aes256gcm";
-  encoding?: "gzip";
+    | "passphrase-pbkdf2-hkdf-aes256gcm"
+    | "passphrase-argon2id-hkdf-aes256gcm";
+  encoding?: "gzip" | "padded-v1";
+  kdfParams?: { t: number; m: number; p: number };
   saltB64: string;
   ivB64: string;
   ciphertextB64: string;
@@ -50,6 +57,8 @@ export interface SessionSecretsPlaintext {
   prfSecretB64?: string;
   passphrase?: string;
   passphraseSaltB64?: string;
+  passphraseScheme?: EncryptedVaultEnvelope["scheme"];
+  passphraseKdfParams?: EncryptedVaultEnvelope["kdfParams"];
   authToken: string;
   authHash: string;
 }
@@ -98,8 +107,10 @@ export interface VaultPayload {
   activeAccountId: string;
   activeChainKey: string;
   showTestnets: boolean;
-  /** Optional inactivity auto-lock duration in minutes (default 15, min 1, max 120). */
+  /** Optional inactivity auto-lock duration in minutes (default 15, min 1, max 60). */
   autoLockMinutes?: number;
+  /** Per-vault opt-in flag indicating MCP public directory sync is authorized for THIS vault (`WALLET-015`). */
+  mcpLinked?: boolean;
   customTokens: {
     chainKey: string;
     address: string;
@@ -119,12 +130,13 @@ export interface VaultPayload {
     isTestnet: boolean;
     kind: "evm" | "fortitude";
   }[];
-  /** Optional PBKDF2-SHA256 verifier required before revealing or copying the seed phrase. */
+  /** Optional passphrase verifier required before revealing or copying the seed phrase. */
   revealPassphrase?: {
-    scheme: "pbkdf2-sha256-v1";
+    scheme: "pbkdf2-sha256-v1" | "argon2id-v1";
     saltB64: string;
     hashB64: string;
     iterations: number;
+    kdfParams?: { t: number; m: number; p: number };
     updatedAt: number;
   };
   /** Persisted wallet-held shielded claim descriptors (B2: recoverable even if dApp storage is cleared). */
@@ -133,6 +145,8 @@ export interface VaultPayload {
     chainId: number;
     accountId: string;
     contractAddress: string;
+    /** FortSwap v0.8.7 sender contract/pool that opened the claim (`fromPool` for Vault, `fromContract` for FRC-34 escrow). */
+    fromContract?: string;
     kind: "vault" | "frc34";
     origin?: string;
     claimLabel: string;
@@ -149,6 +163,8 @@ export interface VaultPayload {
     chainId: number;
     accountId: string;
     vaultAddress: string;
+    /** FortSwap v0.8.7 pool/router address that opened the Vault claim (`fromPool`). */
+    fromPool?: string;
     claimLabel: string;
     scopedLabel: string;
     claimCommitmentHex: string;
@@ -429,14 +445,76 @@ export async function derivePassphraseVaultKeys(
   }
 }
 
+/**
+ * Derives per-vault Argon2id (memory-hard) master key, then expands with HKDF-SHA256
+ * using distinct domain separation for AES-256-GCM encryption vs cloud write-auth token (`WALLET-018`, `Grok WALLET-005`).
+ */
+export async function derivePassphraseVaultKeysV3(
+  passphrase: string,
+  salt: Uint8Array,
+  params: { t: number; m: number; p: number } = DEFAULT_ARGON2_PARAMS
+): Promise<{ encKey: CryptoKey; authToken: string; authHash: string }> {
+  const t = Math.max(2, Math.min(8, Math.floor(params.t || DEFAULT_ARGON2_PARAMS.t)));
+  const m = Math.max(16_384, Math.min(131_072, Math.floor(params.m || DEFAULT_ARGON2_PARAMS.m)));
+  const p = Math.max(1, Math.min(4, Math.floor(params.p || DEFAULT_ARGON2_PARAMS.p)));
+  const passBytes = te.encode(passphrase);
+  let masterBits: Uint8Array | null = null;
+  let authArr: Uint8Array | null = null;
+  try {
+    masterBits = argon2id(passBytes, salt, { t, m, p, dkLen: 32 });
+    const hkdfKey = await crypto.subtle.importKey(
+      "raw",
+      masterBits as BufferSource,
+      "HKDF",
+      false,
+      ["deriveKey", "deriveBits"]
+    );
+    const [encKey, authBits] = await Promise.all([
+      crypto.subtle.deriveKey(
+        {
+          name: "HKDF",
+          hash: "SHA-256",
+          salt: salt as BufferSource,
+          info: PASSPHRASE_ARGON2_ENC_INFO,
+        },
+        hkdfKey,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+      ),
+      crypto.subtle.deriveBits(
+        {
+          name: "HKDF",
+          hash: "SHA-256",
+          salt: salt as BufferSource,
+          info: PASSPHRASE_ARGON2_AUTH_INFO,
+        },
+        hkdfKey,
+        256
+      ),
+    ]);
+    authArr = new Uint8Array(authBits);
+    const authToken = bytesToHex(authArr);
+    const authHash = bytesToHex(sha256(te.encode(authToken)));
+    return { encKey, authToken, authHash };
+  } finally {
+    passBytes.fill(0);
+    if (masterBits) masterBits.fill(0);
+    if (authArr) authArr.fill(0);
+  }
+}
+
 export async function derivePassphraseCloudAuth(
   passphrase: string,
-  saltB64: string
+  saltB64: string,
+  scheme: EncryptedVaultEnvelope["scheme"] = "passphrase-argon2id-hkdf-aes256gcm",
+  kdfParams?: EncryptedVaultEnvelope["kdfParams"]
 ): Promise<{ authToken: string; authHash: string }> {
-  const { authToken, authHash } = await derivePassphraseVaultKeys(
-    passphrase,
-    fromBase64Url(saltB64)
-  );
+  const salt = fromBase64Url(saltB64);
+  const { authToken, authHash } =
+    scheme === "passphrase-argon2id-hkdf-aes256gcm"
+      ? await derivePassphraseVaultKeysV3(passphrase, salt, kdfParams ?? DEFAULT_ARGON2_PARAMS)
+      : await derivePassphraseVaultKeys(passphrase, salt);
   return { authToken, authHash };
 }
 
@@ -506,30 +584,28 @@ async function readTransformStream(
   }
 }
 
-async function maybeGzipPayload(pt: Uint8Array): Promise<{ bytes: Uint8Array; compressed: boolean }> {
-  if (typeof CompressionStream !== "function" || pt.byteLength < 256) {
-    return { bytes: pt, compressed: false };
+/**
+ * Pads UTF-8 JSON plaintext with trailing ASCII spaces (0x20) to fixed power-of-two / 2 KiB
+ * buckets before AES-GCM encryption, eliminating CRIME-style gzip compression length side channels
+ * when untrusted dApp labels/origins share the encrypted vault with seed phrases (`WALLET-018`).
+ */
+export function padPlaintextToBucket(pt: Uint8Array): Uint8Array {
+  let bucket = 2048;
+  while (bucket < pt.byteLength) {
+    bucket *= 2;
   }
-  try {
-    const gz = await readTransformStream(
-      pt,
-      new CompressionStream("gzip") as unknown as TransformStream<Uint8Array, Uint8Array>
-    );
-    if (gz.byteLength > 0 && gz.byteLength < pt.byteLength) {
-      return { bytes: gz, compressed: true };
-    }
-    gz.fill(0);
-  } catch {
-    // Fall back to uncompressed JSON if runtime lacks gzip CompressionStream
-  }
-  return { bytes: pt, compressed: false };
+  const padded = new Uint8Array(bucket);
+  padded.set(pt, 0);
+  padded.fill(0x20, pt.byteLength);
+  return padded;
 }
 
 async function decodeDecryptedPayload(
   ptBytes: Uint8Array,
-  encoding?: "gzip"
+  encoding?: "gzip" | "padded-v1"
 ): Promise<VaultPayload> {
   if (encoding === "gzip") {
+    // Legacy backward-compatibility for pre-v0.8.7 gzip envelopes
     if (typeof DecompressionStream !== "function") {
       throw new Error("This browser does not support gzip DecompressionStream needed to unlock this vault.");
     }
@@ -556,28 +632,24 @@ export async function encryptVaultWithPrf(
   crypto.getRandomValues(iv);
   const key = await deriveAesKeyFromPrf(prfSecret, salt);
   const pt = te.encode(JSON.stringify(payload));
-  let toEncrypt: Uint8Array = pt;
-  let compressed = false;
+  const padded = padPlaintextToBucket(pt);
   try {
-    const packed = await maybeGzipPayload(pt);
-    toEncrypt = packed.bytes;
-    compressed = packed.compressed;
     const ct = await crypto.subtle.encrypt(
       { name: "AES-GCM", iv: iv as BufferSource },
       key,
-      toEncrypt as BufferSource
+      padded as BufferSource
     );
     return {
       version: 1,
       scheme: "webauthn-prf-aes256gcm",
-      ...(compressed ? { encoding: "gzip" as const } : {}),
+      encoding: "padded-v1",
       saltB64: toBase64Url(salt),
       ivB64: toBase64Url(iv),
       ciphertextB64: toBase64Url(new Uint8Array(ct)),
     };
   } finally {
     pt.fill(0);
-    if (toEncrypt !== pt) toEncrypt.fill(0);
+    padded.fill(0);
   }
 }
 
@@ -605,78 +677,78 @@ export async function decryptVaultWithPrf(
 export async function encryptVaultWithPassphrase(
   payload: VaultPayload,
   passphrase: string,
-  existingSaltB64?: string
+  existingSaltB64?: string,
+  opts?: {
+    scheme?: "passphrase-argon2id-hkdf-aes256gcm" | "passphrase-pbkdf2-hkdf-aes256gcm";
+    kdfParams?: { t: number; m: number; p: number };
+    enforceMinLength?: boolean;
+  }
 ): Promise<EncryptedVaultEnvelope> {
+  const enforceMin = opts?.enforceMinLength ?? !existingSaltB64;
+  if (enforceMin && passphrase.length < MIN_NEW_PASSPHRASE_LEN) {
+    throw new Error(`Passphrase must be at least ${MIN_NEW_PASSPHRASE_LEN} characters long.`);
+  }
+  const scheme = opts?.scheme ?? "passphrase-argon2id-hkdf-aes256gcm";
+  const kdfParams = scheme === "passphrase-argon2id-hkdf-aes256gcm"
+    ? (opts?.kdfParams ?? { ...DEFAULT_ARGON2_PARAMS })
+    : undefined;
   const salt = existingSaltB64 ? fromBase64Url(existingSaltB64) : new Uint8Array(16);
   if (!existingSaltB64) {
     crypto.getRandomValues(salt);
   }
   const iv = new Uint8Array(12);
   crypto.getRandomValues(iv);
-  const { encKey } = await derivePassphraseVaultKeys(passphrase, salt);
+  const { encKey } =
+    scheme === "passphrase-argon2id-hkdf-aes256gcm"
+      ? await derivePassphraseVaultKeysV3(passphrase, salt, kdfParams)
+      : await derivePassphraseVaultKeys(passphrase, salt);
   const pt = te.encode(JSON.stringify(payload));
-  let toEncrypt: Uint8Array = pt;
-  let compressed = false;
+  const padded = padPlaintextToBucket(pt);
   try {
-    const packed = await maybeGzipPayload(pt);
-    toEncrypt = packed.bytes;
-    compressed = packed.compressed;
     const ct = await crypto.subtle.encrypt(
       { name: "AES-GCM", iv: iv as BufferSource },
       encKey,
-      toEncrypt as BufferSource
+      padded as BufferSource
     );
     return {
       version: 1,
-      scheme: "passphrase-pbkdf2-hkdf-aes256gcm",
-      ...(compressed ? { encoding: "gzip" as const } : {}),
+      scheme,
+      encoding: "padded-v1",
+      ...(kdfParams ? { kdfParams } : {}),
       saltB64: toBase64Url(salt),
       ivB64: toBase64Url(iv),
       ciphertextB64: toBase64Url(new Uint8Array(ct)),
     };
   } finally {
     pt.fill(0);
-    if (toEncrypt !== pt) toEncrypt.fill(0);
+    padded.fill(0);
   }
 }
 
 export async function createRevealPassphraseVerifier(
   passphrase: string
 ): Promise<NonNullable<VaultPayload["revealPassphrase"]>> {
-  if (passphrase.length < 8) {
-    throw new Error("Passphrase must be at least 8 characters long.");
+  if (passphrase.length < MIN_NEW_PASSPHRASE_LEN) {
+    throw new Error(`Passphrase must be at least ${MIN_NEW_PASSPHRASE_LEN} characters long.`);
   }
-  const iterations = 210_000;
+  const kdfParams = { ...DEFAULT_ARGON2_PARAMS };
   const salt = new Uint8Array(16);
   crypto.getRandomValues(salt);
   const passBytes = te.encode(passphrase);
+  let derived: Uint8Array | null = null;
   try {
-    const baseKey = await crypto.subtle.importKey(
-      "raw",
-      passBytes as BufferSource,
-      "PBKDF2",
-      false,
-      ["deriveBits"]
-    );
-    const bits = await crypto.subtle.deriveBits(
-      {
-        name: "PBKDF2",
-        hash: "SHA-256",
-        salt: salt as BufferSource,
-        iterations,
-      },
-      baseKey,
-      256
-    );
+    derived = argon2id(passBytes, salt, { ...kdfParams, dkLen: 32 });
     return {
-      scheme: "pbkdf2-sha256-v1",
+      scheme: "argon2id-v1",
       saltB64: toBase64Url(salt),
-      hashB64: toBase64Url(new Uint8Array(bits)),
-      iterations,
+      hashB64: toBase64Url(derived),
+      iterations: kdfParams.t,
+      kdfParams,
       updatedAt: Date.now(),
     };
   } finally {
     passBytes.fill(0);
+    if (derived) derived.fill(0);
   }
 }
 
@@ -684,30 +756,37 @@ export async function verifyRevealPassphrase(
   passphrase: string,
   verifier: NonNullable<VaultPayload["revealPassphrase"]>
 ): Promise<boolean> {
-  if (!passphrase || verifier.scheme !== "pbkdf2-sha256-v1") return false;
+  if (!passphrase) return false;
   const salt = fromBase64Url(verifier.saltB64);
   const expected = fromBase64Url(verifier.hashB64);
   const passBytes = te.encode(passphrase);
   let actual: Uint8Array | null = null;
   try {
-    const baseKey = await crypto.subtle.importKey(
-      "raw",
-      passBytes as BufferSource,
-      "PBKDF2",
-      false,
-      ["deriveBits"]
-    );
-    const bits = await crypto.subtle.deriveBits(
-      {
-        name: "PBKDF2",
-        hash: "SHA-256",
-        salt: salt as BufferSource,
-        iterations: verifier.iterations,
-      },
-      baseKey,
-      256
-    );
-    actual = new Uint8Array(bits);
+    if (verifier.scheme === "argon2id-v1") {
+      const p = verifier.kdfParams ?? DEFAULT_ARGON2_PARAMS;
+      actual = argon2id(passBytes, salt, { t: p.t, m: p.m, p: p.p, dkLen: 32 });
+    } else if (verifier.scheme === "pbkdf2-sha256-v1") {
+      const baseKey = await crypto.subtle.importKey(
+        "raw",
+        passBytes as BufferSource,
+        "PBKDF2",
+        false,
+        ["deriveBits"]
+      );
+      const bits = await crypto.subtle.deriveBits(
+        {
+          name: "PBKDF2",
+          hash: "SHA-256",
+          salt: salt as BufferSource,
+          iterations: verifier.iterations,
+        },
+        baseKey,
+        256
+      );
+      actual = new Uint8Array(bits);
+    } else {
+      return false;
+    }
     if (actual.length !== expected.length) return false;
     let diff = 0;
     for (let i = 0; i < actual.length; i++) {
@@ -728,9 +807,11 @@ export async function decryptVaultWithPassphrase(
   const iv = fromBase64Url(envelope.ivB64);
   const ct = fromBase64Url(envelope.ciphertextB64);
   const key =
-    envelope.scheme === "passphrase-pbkdf2-hkdf-aes256gcm"
-      ? (await derivePassphraseVaultKeys(passphrase, salt)).encKey
-      : await deriveLegacyAesKeyFromPassphrase(passphrase, salt);
+    envelope.scheme === "passphrase-argon2id-hkdf-aes256gcm"
+      ? (await derivePassphraseVaultKeysV3(passphrase, salt, envelope.kdfParams)).encKey
+      : envelope.scheme === "passphrase-pbkdf2-hkdf-aes256gcm"
+        ? (await derivePassphraseVaultKeys(passphrase, salt)).encKey
+        : await deriveLegacyAesKeyFromPassphrase(passphrase, salt);
   const ptBuf = await crypto.subtle.decrypt(
     { name: "AES-GCM", iv: iv as BufferSource },
     key,
@@ -840,8 +921,9 @@ export async function unwrapSessionSecrets(
 }
 
 /**
- * Requires live hardware Passkey verification (matching the bound credentialId and PRF output
- * when available) before any destructive, signing, payment, or secret-reveal action.
+ * Requires live hardware Passkey verification (matching the bound credentialId and PRF output;
+ * fails CLOSED if expectedPrfSecret is set and authenticator omits PRF — `WALLET-011`)
+ * before any destructive, signing, payment, or secret-reveal action.
  */
 export async function confirmPasskeyAction(
   credentialId?: string,
@@ -853,7 +935,12 @@ export async function confirmPasskeyAction(
     if (auth.credentialId !== credentialId) {
       throw new Error("Passkey credential did not match the unlocked Honeypot vault.");
     }
-    if (expectedPrfSecret && auth.prfSecret) {
+    if (expectedPrfSecret) {
+      if (!auth.prfSecret) {
+        throw new Error(
+          "Passkey verification failed: authenticator did not return required WebAuthn PRF output."
+        );
+      }
       if (auth.prfSecret.length !== expectedPrfSecret.length) {
         throw new Error("Passkey PRF verification mismatch.");
       }

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowRight,
   Check,
@@ -13,6 +13,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Sparkles,
+  Trash2,
   X,
 } from "lucide-react";
 import {
@@ -32,9 +33,16 @@ import {
 } from "../crypto/fortitude";
 import {
   createRevealPassphraseVerifier,
+  MIN_NEW_PASSPHRASE_LEN,
   verifyRevealPassphrase,
   type VaultPayload,
 } from "../crypto/passkey";
+import {
+  deleteMcpProfileAndTokens,
+  listMcpTokens,
+  revokeMcpTokens,
+  type McpTokenInfo,
+} from "../services/vaultApi";
 import type { NetworkConfig } from "../services/networks";
 import {
   broadcastEvmRawTx,
@@ -51,6 +59,8 @@ import { normalizeGenesisHash, resolveLiveFortitudeIdentity } from "../services/
 interface SeedVaultModalProps {
   payload: VaultPayload;
   cloudSynced: boolean;
+  vaultId?: string;
+  authToken?: string;
   activeNetwork: NetworkConfig;
   activeAccount: DerivedWalletAccount;
   primaryAccount: DerivedWalletAccount;
@@ -77,7 +87,7 @@ async function encryptExportBundleWithPassword(
     ["deriveKey"]
   );
   const aesKey = await crypto.subtle.deriveKey(
-    { name: "PBKDF2", salt, iterations: 210_000, hash: "SHA-256" },
+    { name: "PBKDF2", salt, iterations: 600_000, hash: "SHA-256" },
     baseKey,
     { name: "AES-GCM", length: 256 },
     false,
@@ -97,7 +107,7 @@ async function encryptExportBundleWithPassword(
     {
       format: "honeypot-encrypted-private-key-v1",
       kdf: "PBKDF2-SHA256",
-      iterations: 210_000,
+      iterations: 600_000,
       cipher: "AES-256-GCM",
       salt: toB64(salt),
       iv: toB64(iv),
@@ -122,6 +132,8 @@ function constantTimeStringEqual(a: string, b: string): boolean {
 export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
   payload,
   cloudSynced,
+  vaultId,
+  authToken,
   activeNetwork,
   activeAccount,
   primaryAccount,
@@ -133,6 +145,8 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
   onClose,
 }) => {
   const [tab, setTab] = useState<"seed" | "export" | "upgrade12" | "cloud">("seed");
+  const [mcpTokens, setMcpTokens] = useState<McpTokenInfo[]>([]);
+  const [mcpLoading, setMcpLoading] = useState(false);
   const [revealed, setRevealed] = useState(false);
   const [copied, setCopied] = useState(false);
   const [passPrompt, setPassPrompt] = useState<"reveal" | "copy" | null>(null);
@@ -191,6 +205,22 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
   const check12 = import12.trim() ? isValidMnemonic(import12) : null;
 
   const hasExistingPassphrase = Boolean(payload.revealPassphrase || sessionPassphrase);
+
+  useEffect(() => {
+    if (tab !== "cloud" || !vaultId || !authToken) return;
+    let cancelled = false;
+    setMcpLoading(true);
+    listMcpTokens({ vaultId, authToken })
+      .then((list) => {
+        if (!cancelled) setMcpTokens(list);
+      })
+      .finally(() => {
+        if (!cancelled) setMcpLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, vaultId, authToken]);
 
   const clearPassPrompt = () => {
     setPassPrompt(null);
@@ -269,8 +299,8 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
           await onAuthorizeAction(`Export private key for "${activeAccount.label}"`);
         }
       } else {
-        if (exportAuthPass.length < 8) {
-          setError("Password must be at least 8 characters long.");
+        if (exportAuthPass.length < MIN_NEW_PASSPHRASE_LEN) {
+          setError(`Password must be at least ${MIN_NEW_PASSPHRASE_LEN} characters long.`);
           return;
         }
         if (exportAuthPass !== exportAuthConfirm) {
@@ -299,8 +329,8 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
     e.preventDefault();
     if (!exportUnlocked) return;
     setError(null);
-    if (exportEncryptPass.length < 8) {
-      setError("Encryption password must be at least 8 characters long.");
+    if (exportEncryptPass.length < MIN_NEW_PASSPHRASE_LEN) {
+      setError(`Encryption password must be at least ${MIN_NEW_PASSPHRASE_LEN} characters long.`);
       return;
     }
     if (exportEncryptPass !== exportEncryptConfirm) {
@@ -323,7 +353,7 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
       setEncryptedExportJson(jsonStr);
       setExportEncryptPass("");
       setExportEncryptConfirm("");
-      setMessage("Created PBKDF2-SHA256 + AES-256-GCM password-encrypted keystore bundle.");
+      setMessage("Created PBKDF2-SHA256 (600k rounds) + AES-256-GCM password-encrypted keystore bundle.");
     } catch (err: any) {
       setError(err?.message || "Failed to encrypt key bundle.");
     } finally {
@@ -341,7 +371,10 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
         .then((cur) => {
           if (cur === value) return navigator.clipboard.writeText("");
         })
-        .catch(() => {});
+        .catch(() => {
+          // Best-effort clear when readText() permission is denied (`WALLET-017`)
+          void navigator.clipboard.writeText("").catch(() => {});
+        });
     }, 45_000);
   };
 
@@ -424,8 +457,8 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
           await onAuthorizeAction("Reveal seed phrase");
         }
       } else {
-        if (passInput.length < 8) {
-          setError("Passphrase must be at least 8 characters long.");
+        if (passInput.length < MIN_NEW_PASSPHRASE_LEN) {
+          setError(`Passphrase must be at least ${MIN_NEW_PASSPHRASE_LEN} characters long.`);
           return;
         }
         if (passInput !== passConfirm) {
@@ -594,7 +627,7 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
           throw new Error("Primary account has no Fortitude account to sweep into.");
         }
         await ensureFortZkReady();
-        const [{ notes, commitments }, status, finality] = await Promise.all([
+        const [{ notes, commitments, commitmentsByEpoch }, status, finality] = await Promise.all([
           getFortitudeUnspentNotes(activeNetwork, legacyAcct.fortitude),
           getFortitudeStatus(activeNetwork),
           getFortitudeFinalityLatest(activeNetwork),
@@ -628,7 +661,8 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
           activeNetwork,
           spendable,
           finality,
-          commitments
+          commitments,
+          commitmentsByEpoch
         );
         const recipientStr = await getFortShieldedAddressString(primaryAccount.fortitude);
         const sendVal = totalIn - fee;
@@ -760,7 +794,7 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                       ? passPrompt === "copy"
                         ? "Enter passphrase to copy seed phrase"
                         : "Enter passphrase to reveal seed words"
-                      : "Set a passphrase to protect your seed phrase (min 8 characters)"}
+                      : `Set a passphrase to protect your seed phrase (min ${MIN_NEW_PASSPHRASE_LEN} characters)`}
                   </div>
                   {!hasExistingPassphrase && credentialId && (
                     <div className="hp-muted" style={{ fontSize: "0.73rem", marginBottom: 8 }}>
@@ -771,7 +805,11 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                     className="hp-input"
                     type="password"
                     autoFocus
-                    placeholder={hasExistingPassphrase ? "Vault reveal passphrase" : "New passphrase (min 8 chars)"}
+                    placeholder={
+                      hasExistingPassphrase
+                        ? "Vault reveal passphrase"
+                        : `New passphrase (min ${MIN_NEW_PASSPHRASE_LEN} chars)`
+                    }
                     value={passInput}
                     onChange={(e) => setPassInput(e.target.value)}
                     autoComplete={hasExistingPassphrase ? "current-password" : "new-password"}
@@ -862,12 +900,16 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                   <div style={{ fontWeight: 650, fontSize: "0.84rem", marginBottom: 6 }}>
                     {hasExistingPassphrase
                       ? "Enter vault password to unlock private key export"
-                      : "Set a vault password (min 8 characters) to protect key export"}
+                      : `Set a vault password (min ${MIN_NEW_PASSPHRASE_LEN} characters) to protect key export`}
                   </div>
                   <input
                     className="hp-input"
                     type="password"
-                    placeholder={hasExistingPassphrase ? "Vault password" : "New vault password (min 8 chars)"}
+                    placeholder={
+                      hasExistingPassphrase
+                        ? "Vault password"
+                        : `New vault password (min ${MIN_NEW_PASSPHRASE_LEN} chars)`
+                    }
                     value={exportAuthPass}
                     onChange={(e) => setExportAuthPass(e.target.value)}
                     autoComplete={hasExistingPassphrase ? "current-password" : "new-password"}
@@ -902,13 +944,13 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                       1. Password-Encrypted Backup (Recommended)
                     </div>
                     <div className="hp-muted" style={{ fontSize: "0.74rem", marginBottom: 8 }}>
-                      Encrypts this account&apos;s private key(s) with PBKDF2-SHA256 (210k rounds) +
+                      Encrypts this account&apos;s private key(s) with PBKDF2-SHA256 (600k rounds) +
                       AES-256-GCM using an export password.
                     </div>
                     <input
                       className="hp-input"
                       type="password"
-                      placeholder="Export encryption password (min 8 chars)"
+                      placeholder={`Export encryption password (min ${MIN_NEW_PASSPHRASE_LEN} chars)`}
                       value={exportEncryptPass}
                       onChange={(e) => setExportEncryptPass(e.target.value)}
                       autoComplete="new-password"
@@ -1243,7 +1285,7 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                   disabled={busy}
                   onChange={async (e) => {
                     const mins = Number(e.target.value);
-                    if (!Number.isInteger(mins) || mins < 1 || mins > 120) return;
+                    if (!Number.isInteger(mins) || mins < 1 || mins > 60) return;
                     setBusy(true);
                     try {
                       await onUpdatePayload({ ...payload, autoLockMinutes: mins });
@@ -1292,6 +1334,117 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                 <Fingerprint size={17} />
                 {busy ? "Binding Passkey..." : "Register New / Replacement Passkey"}
               </button>
+
+              {vaultId && authToken && (
+                <div className="hp-card-box" style={{ marginTop: 14 }}>
+                  <div className="hp-row" style={{ marginBottom: 8 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <ShieldCheck size={16} color="#9340ff" />
+                      <strong>MCP Agent Access &amp; Public Profile</strong>
+                    </div>
+                    <span className={`hp-badge ${payload.mcpLinked ? "green" : ""}`}>
+                      {payload.mcpLinked ? "Linked" : "Not Linked"}
+                    </span>
+                  </div>
+                  <p style={{ margin: "0 0 8px", fontSize: "0.76rem", color: "var(--text-muted)", lineHeight: 1.45 }}>
+                    MCP clients can only read your public account labels and receiving addresses when
+                    this vault is explicitly linked. You can revoke individual OAuth tokens or
+                    delete your public MCP profile anytime.
+                  </p>
+                  {mcpLoading ? (
+                    <div className="hp-muted" style={{ fontSize: "0.74rem", marginBottom: 8 }}>
+                      Loading active MCP tokens...
+                    </div>
+                  ) : mcpTokens.length > 0 ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
+                      {mcpTokens.map((tok) => (
+                        <div
+                          key={tok.tokenHash}
+                          className="hp-row"
+                          style={{
+                            padding: "6px 8px",
+                            borderRadius: 6,
+                            background: "var(--bg-surface-soft)",
+                            border: "1px solid var(--border)",
+                            fontSize: "0.73rem",
+                          }}
+                        >
+                          <div>
+                            <div className="hp-mono" style={{ fontWeight: 600 }}>
+                              {tok.client_id}
+                            </div>
+                            <div className="hp-muted" style={{ fontSize: "0.69rem" }}>
+                              Expires {new Date(tok.expiresAtMs).toLocaleDateString()}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            className="hp-icon-btn"
+                            title="Revoke MCP token"
+                            disabled={busy}
+                            onClick={async () => {
+                              setBusy(true);
+                              setError(null);
+                              try {
+                                const res = await revokeMcpTokens({
+                                  vaultId,
+                                  authToken,
+                                  tokenHash: tok.tokenHash,
+                                });
+                                if (!res.ok) throw new Error("Failed to revoke MCP token.");
+                                setMcpTokens((prev) =>
+                                  prev.filter((x) => x.tokenHash !== tok.tokenHash)
+                                );
+                                setMessage(`Revoked MCP OAuth token for ${tok.client_id}.`);
+                              } catch (e: any) {
+                                setError(e?.message || "Failed to revoke MCP token.");
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                          >
+                            <Trash2 size={14} color="#f87171" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="hp-muted" style={{ fontSize: "0.74rem", marginBottom: 8 }}>
+                      No active MCP OAuth tokens for this vault.
+                    </div>
+                  )}
+                  {(payload.mcpLinked || mcpTokens.length > 0) && (
+                    <button
+                      type="button"
+                      className="hp-btn-secondary"
+                      disabled={busy}
+                      style={{ color: "#f87171", borderColor: "rgba(248,113,113,0.4)", fontSize: "0.78rem" }}
+                      onClick={async () => {
+                        setBusy(true);
+                        setError(null);
+                        setMessage(null);
+                        try {
+                          await onAuthorizeAction("Revoke all MCP tokens & delete public MCP profile");
+                          const res = await deleteMcpProfileAndTokens({ vaultId, authToken });
+                          if (!res.ok) throw new Error("Failed to delete MCP profile.");
+                          setMcpTokens([]);
+                          await onUpdatePayload((prev) => ({ ...prev, mcpLinked: false }));
+                          setMessage(
+                            `Unlinked MCP, deleted public profile, and revoked ${res.revokedTokens} token(s).`
+                          );
+                        } catch (e: any) {
+                          setError(e?.message || "Failed to unlink MCP.");
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      <Trash2 size={14} />
+                      Unlink MCP, Revoke All Tokens &amp; Delete Public Profile
+                    </button>
+                  )}
+                </div>
+              )}
             </>
           )}
         </div>

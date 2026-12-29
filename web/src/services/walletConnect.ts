@@ -15,15 +15,19 @@
 
 import {
   buildWcUri,
+  deriveHybridSessionKeyAsDapp,
+  deriveHybridSessionKeyAsWallet,
   deriveRelayAuthHex,
   deriveSessionKeyHex,
   deriveTopicFromKeyHex,
   e2eDecrypt,
   e2eEncrypt,
   generateCsprngId,
+  generateMlKem768Keypair,
   generateSymKeyHex,
   generateX25519Keypair,
   parseWcUri,
+  type WcE2eSuite,
 } from "../crypto/wcCrypto";
 
 export interface WcPeerMeta {
@@ -45,8 +49,10 @@ export interface WcSessionProposal {
   pairingTopic: string;
   pairingSymKey: string;
   proposerPublicKey: string;
+  /** Optional 1,184-byte ML-KEM-768 encapsulation key hex for hybrid PQ E2E handshake (`WALLET-016`). */
+  proposerMlKemEk?: string;
   proposer: WcPeerMeta;
-  requiredChains: string[]; // e.g. ["eip155:1", "eip155:8453", "fortitude:4077"]
+  requiredChains: string[]; // e.g. ["eip155:1", "eip155:8453", "fortitude:4314"]
   methods: string[];
   contractTagTargets?: string[]; // optional Fortitude contract addresses for per-contract tag32 derivation
   ts: number;
@@ -56,6 +62,7 @@ export interface WcActiveSession {
   sessionTopic: string;
   sessionKeyHex: string;
   safetyCode: string;
+  e2eSuite?: WcE2eSuite;
   peer: WcPeerMeta;
   chains: string[];
   methods: string[];
@@ -426,11 +433,20 @@ export class HoneypotWcWalletEngine {
                   )
                 ).slice(0, 12)
               : undefined;
+            const rawKemEk =
+              typeof dec.proposerMlKemEk === "string"
+                ? dec.proposerMlKemEk.trim().replace(/^0x/i, "").toLowerCase()
+                : "";
+            const proposerMlKemEk =
+              rawKemEk.length === 1184 * 2 && /^[0-9a-f]+$/.test(rawKemEk)
+                ? rawKemEk
+                : undefined;
             const proposal: WcSessionProposal = {
               id: propId,
               pairingTopic: parsed.topic,
               pairingSymKey: parsed.symKey,
               proposerPublicKey: dec.proposerPublicKey,
+              ...(proposerMlKemEk ? { proposerMlKemEk } : {}),
               proposer,
               requiredChains: Array.isArray(dec.requiredChains)
                 ? dec.requiredChains
@@ -449,7 +465,7 @@ export class HoneypotWcWalletEngine {
     throw new Error("Timed out waiting for dApp session proposal on this WalletConnect URI.");
   }
 
-  /** Approves a dApp session proposal, completing the X25519 ECDH E2E handshake. */
+  /** Approves a dApp session proposal, completing Hybrid X25519 + ML-KEM-768 (or legacy X25519) E2E handshake (`WALLET-016`). */
   async approveProposal(
     proposal: WcSessionProposal,
     accounts: string[],
@@ -458,10 +474,32 @@ export class HoneypotWcWalletEngine {
     fortitudeMeta?: WcFortitudeMeta
   ): Promise<WcActiveSession> {
     const walletKp = generateX25519Keypair();
-    const { sessionKeyHex, sessionTopic, safetyCode } = await deriveSessionKeyHex(
-      walletKp.privateKeyHex,
-      proposal.proposerPublicKey
-    );
+    let sessionKeyHex: string;
+    let sessionTopic: string;
+    let safetyCode: string;
+    let mlKemCiphertext: string | undefined;
+    let e2eSuite: WcE2eSuite = "x25519-legacy";
+
+    if (proposal.proposerMlKemEk) {
+      const hybrid = await deriveHybridSessionKeyAsWallet(
+        walletKp.privateKeyHex,
+        proposal.proposerPublicKey,
+        proposal.proposerMlKemEk
+      );
+      sessionKeyHex = hybrid.sessionKeyHex;
+      sessionTopic = hybrid.sessionTopic;
+      safetyCode = hybrid.safetyCode;
+      mlKemCiphertext = hybrid.mlKemCiphertextHex;
+      e2eSuite = hybrid.e2eSuite;
+    } else {
+      const classical = await deriveSessionKeyHex(
+        walletKp.privateKeyHex,
+        proposal.proposerPublicKey
+      );
+      sessionKeyHex = classical.sessionKeyHex;
+      sessionTopic = classical.sessionTopic;
+      safetyCode = classical.safetyCode;
+    }
 
     const chainsFromAccounts = Array.from(
       new Set(
@@ -486,6 +524,7 @@ export class HoneypotWcWalletEngine {
       sessionTopic,
       sessionKeyHex,
       safetyCode,
+      e2eSuite,
       peer: proposal.proposer,
       chains,
       methods,
@@ -497,7 +536,7 @@ export class HoneypotWcWalletEngine {
     saveWcSessions(this.getSessions());
     this.onSessionsChanged?.(this.getSessions());
 
-    // Send encrypted session settlement back to dApp on pairing topic with wallet X25519 pubkey
+    // Send encrypted session settlement back to dApp on pairing topic
     await publishEncrypted(
       proposal.pairingTopic,
       proposal.pairingSymKey,
@@ -506,6 +545,7 @@ export class HoneypotWcWalletEngine {
         type: "wc_session_settle",
         proposalId: proposal.id,
         responderPublicKey: walletKp.publicKeyHex,
+        ...(mlKemCiphertext ? { mlKemCiphertext, e2eSuite } : { e2eSuite }),
         accounts,
         chains,
         methods,
@@ -707,9 +747,10 @@ export class HoneypotWcDappClient {
     const pairingTopic = deriveTopicFromKeyHex(symKey);
     const uri = buildWcUri(symKey);
     const proposerKp = generateX25519Keypair();
+    const proposerKem = generateMlKem768Keypair();
     const proposalId = generateCsprngId("prop", 12);
 
-    // Publish encrypted session proposal to solid:db mailbox first so the Wallet tab picks it up immediately
+    // Publish encrypted session proposal with Hybrid X25519 + ML-KEM-768 keys (`WALLET-016`)
     await publishEncrypted(
       pairingTopic,
       symKey,
@@ -718,6 +759,7 @@ export class HoneypotWcDappClient {
         type: "wc_session_propose",
         id: proposalId,
         proposerPublicKey: proposerKp.publicKeyHex,
+        proposerMlKemEk: proposerKem.publicKeyHex,
         proposer: this.dappMeta,
         requiredChains,
         methods: [...DEFAULT_WC_METHODS],
@@ -734,7 +776,7 @@ export class HoneypotWcDappClient {
     // Open Honeypot Wallet in its own dedicated tab
     this.walletWindow = window.open(walletUrl, "honeypot-wallet-tab");
 
-    // Wait for encrypted wc_session_settle (X25519 ECDH response from Wallet tab)
+    // Wait for encrypted wc_session_settle (Hybrid X25519 + ML-KEM-768 or legacy X25519 response)
     const deadline = Date.now() + 120_000;
     while (Date.now() < deadline) {
       const msgs = await pollTopic(pairingTopic, symKey, undefined, this.relayOrigin);
@@ -748,14 +790,26 @@ export class HoneypotWcDappClient {
           }
           if (dec?.type === "wc_session_settle" && dec?.responderPublicKey) {
             if (m.sk) void ackTopic(pairingTopic, symKey, [m.sk], this.relayOrigin);
-            const { sessionKeyHex, sessionTopic, safetyCode } = await deriveSessionKeyHex(
-              proposerKp.privateKeyHex,
-              dec.responderPublicKey
-            );
+            const derived =
+              typeof dec.mlKemCiphertext === "string" && dec.mlKemCiphertext.trim()
+                ? await deriveHybridSessionKeyAsDapp(
+                    proposerKp.privateKeyHex,
+                    dec.responderPublicKey,
+                    proposerKem.secretKeyHex,
+                    dec.mlKemCiphertext
+                  )
+                : {
+                    ...(await deriveSessionKeyHex(
+                      proposerKp.privateKeyHex,
+                      dec.responderPublicKey
+                    )),
+                    e2eSuite: "x25519-legacy" as WcE2eSuite,
+                  };
             this.session = {
-              sessionTopic,
-              sessionKeyHex,
-              safetyCode,
+              sessionTopic: derived.sessionTopic,
+              sessionKeyHex: derived.sessionKeyHex,
+              safetyCode: derived.safetyCode,
+              e2eSuite: derived.e2eSuite,
               peer: dec.walletMeta ?? {
                 name: "Honeypot",
                 description: "Honeypot Wallet",

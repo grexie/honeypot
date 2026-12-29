@@ -10,8 +10,21 @@
 
 import { ml_kem768 } from "@noble/post-quantum/ml-kem";
 import { sha3_256, shake256 } from "@noble/hashes/sha3";
+import {
+  computeLocalNoteMerklePath,
+  fip4Selector,
+  verifyNoteMerklePath,
+  zkDeriveSpendPk,
+  zkDeriveStealthPkHash,
+  zkNoteCommitment,
+} from "libfortitude";
 import { bytesToHex, hexToBytes } from "../crypto/bip";
-import { decodeU256Le, type FortitudeAccount } from "../crypto/fortitude";
+import {
+  decodeU256Le,
+  ensureFortZkReady,
+  isValidFortAddress,
+  type FortitudeAccount,
+} from "../crypto/fortitude";
 import type { NetworkConfig } from "./networks";
 import { syncFrc34AccountState, tryOpenFrc34NoteEnvelopes } from "./frc34";
 
@@ -297,9 +310,31 @@ export function decryptSingleNoteForAudit(
   memoUtf8: string;
   blindingHex: string;
 } | null {
+  const opened = decryptSingleNoteForAuditInternal(viewingDk, note);
+  if (!opened) return null;
+  opened.sharedSecret.fill(0);
+  return {
+    valueBaseUnits: opened.valueBaseUnits,
+    assetIdHex: opened.assetIdHex,
+    memoUtf8: opened.memoUtf8,
+    blindingHex: opened.blindingHex,
+  };
+}
+
+function decryptSingleNoteForAuditInternal(
+  viewingDk: Uint8Array,
+  note: EncryptedNoteWire
+): {
+  valueBaseUnits: string;
+  assetIdHex: string;
+  memoUtf8: string;
+  blindingHex: string;
+  sharedSecret: Uint8Array;
+} | null {
   let sharedSecret: Uint8Array | null = null;
   let ks: Uint8Array | null = null;
   let pt: Uint8Array | null = null;
+  let returnedShared = false;
   try {
     const kemCt = hexToBytes(cleanHex(note.kemCiphertextHex));
     const epTag = hexToBytes(cleanHex(note.ephemeralTagHex));
@@ -323,29 +358,246 @@ export function decryptSingleNoteForAudit(
     pt = new Uint8Array(FIXED_NOTE_PLAINTEXT_LEN);
     for (let i = 0; i < FIXED_NOTE_PLAINTEXT_LEN; i++) pt[i] = ct[i] ^ ks[i];
 
+    returnedShared = true;
     return {
       valueBaseUnits: decodeU128Le(pt.subarray(0, 16)).toString(),
       assetIdHex: bytesToHex(pt.subarray(16, 48)),
       blindingHex: bytesToHex(pt.subarray(48, 80)),
       memoUtf8: decodeMemoUtf8(pt.subarray(80, 144)),
+      sharedSecret,
     };
   } catch {
     return null;
   } finally {
-    if (sharedSecret) sharedSecret.fill(0);
+    if (!returnedShared && sharedSecret) sharedSecret.fill(0);
     if (ks) ks.fill(0);
     if (pt) pt.fill(0);
   }
 }
 
 /**
+ * Cryptographically verifies an audit receipt note opening BEFORE exporting it (`INTERCHAIN-002`):
+ * - Decrypts the ML-KEM-768 note envelope with `account.viewingDk`.
+ * - Recomputes `stealthPkHash = zkDeriveStealthPkHash(zkDeriveSpendPk(spendKey), sharedSecret, blinding)`
+ *   and `computedCommitment = zkNoteCommitment(value, stealthPkHash, assetId, blinding)`.
+ * - Verifies `computedCommitment` matches `note.commitmentHex` (if provided) AND `commitments[leafIndex]`
+ *   AND authenticates the locally computed Merkle path against `verifiedNoteRoot`!
+ */
+export async function verifyAndBuildAuditReceipt(args: {
+  account: FortitudeAccount;
+  chainId: number;
+  txHash: string;
+  blockHeight: number;
+  leafIndex: number;
+  note: EncryptedNoteWire;
+  commitments: Uint8Array[];
+  verifiedNoteRoot: Uint8Array;
+}): Promise<AuditReceiptBundle> {
+  await ensureFortZkReady();
+  const opened = decryptSingleNoteForAuditInternal(args.account.viewingDk, args.note);
+  if (!opened) {
+    throw new Error("Note does not belong to the active Fortitude account.");
+  }
+  const blindingBytes = hexToBytes(opened.blindingHex);
+  const assetIdBytes = hexToBytes(opened.assetIdHex);
+  let spendPk: Uint8Array | null = null;
+  let stealthPkHash: Uint8Array | null = null;
+  try {
+    spendPk = zkDeriveSpendPk(args.account.spendKey);
+    stealthPkHash = zkDeriveStealthPkHash(spendPk, opened.sharedSecret, blindingBytes);
+    const computedCommitment = zkNoteCommitment(
+      BigInt(opened.valueBaseUnits),
+      stealthPkHash,
+      assetIdBytes,
+      blindingBytes
+    );
+    const computedHex = bytesToHex(computedCommitment);
+
+    if (args.note.commitmentHex && cleanHex(args.note.commitmentHex) !== computedHex) {
+      throw new Error(
+        `Audit receipt verification failed: recomputed commitment (${computedHex.slice(0, 12)}…) does not match wire commitment (${cleanHex(args.note.commitmentHex).slice(0, 12)}…).`
+      );
+    }
+
+    if (
+      !Number.isSafeInteger(args.leafIndex) ||
+      args.leafIndex < 0 ||
+      args.leafIndex >= args.commitments.length
+    ) {
+      throw new Error(
+        `Audit receipt leafIndex ${args.leafIndex} out of bounds for synced commitment tree (${args.commitments.length} leaves).`
+      );
+    }
+    if (!constantTimeEqual(args.commitments[args.leafIndex], computedCommitment)) {
+      throw new Error(
+        `Audit receipt verification failed: commitment at leaf #${args.leafIndex} does not match decrypted note commitment.`
+      );
+    }
+    const { path, noteRoot } = computeLocalNoteMerklePath(args.commitments, args.leafIndex);
+    if (
+      !constantTimeEqual(noteRoot, args.verifiedNoteRoot) ||
+      !verifyNoteMerklePath(computedCommitment, path, args.verifiedNoteRoot)
+    ) {
+      throw new Error(
+        "Audit receipt Merkle path failed verification against quorum-finalized note_root."
+      );
+    }
+
+    return {
+      version: "fort-audit-receipt-v1",
+      chainId: args.chainId,
+      txHash: cleanHex(args.txHash),
+      blockHeight: args.blockHeight,
+      commitmentHex: computedHex,
+      valueBaseUnits: opened.valueBaseUnits,
+      assetIdHex: opened.assetIdHex,
+      memoUtf8: opened.memoUtf8,
+      blindingHex: opened.blindingHex,
+      merklePath: {
+        leafIndex: path.leaf_index,
+        rootHex: bytesToHex(args.verifiedNoteRoot),
+        siblingsHex: path.siblings.map((s) => bytesToHex(Uint8Array.from(s))),
+      },
+    };
+  } finally {
+    opened.sharedSecret.fill(0);
+    blindingBytes.fill(0);
+    if (spendPk) spendPk.fill(0);
+    if (stealthPkHash) stealthPkHash.fill(0);
+  }
+}
+
+export interface ValidatedWriteCall {
+  contractAddress: string;
+  methodSignature: string;
+  selectorHex: string;
+  argsHex: string;
+  fullCalldataHex: string;
+  fullCalldataBytes: Uint8Array;
+  attachedValue: bigint;
+}
+
+/**
+ * Validates and assembles a Fortscan `fort_requestWriteCall` payload (`WALLET-003`):
+ * - Verifies `contractAddress` is valid Bech32m `fort1...`.
+ * - Rejects non-empty `l2CircuitId` (fail closed until L2 bridge proving is explicitly implemented).
+ * - Verifies `selectorHex` (4 bytes) matches `fip4Selector(methodSignature)` so Fortscan cannot
+ *   display a benign signature while executing a different selector!
+ * - Concatenates `selectorHex + calldataHex` (Fortscan sends selector and args separately!) so
+ *   both dry-run simulation and on-chain signing receive complete FIP-4 calldata.
+ * - Strictly parses `attachedFortBaseUnits` as a decimal u128 integer string.
+ */
+export function assembleAndValidateWriteCall(req: WriteCallRequest): ValidatedWriteCall {
+  const contractAddress = String(req.contractAddress || "").trim();
+  if (!isValidFortAddress(contractAddress)) {
+    throw new Error("Invalid contractAddress (expected Bech32m fort1...).");
+  }
+  if (req.l2CircuitId && String(req.l2CircuitId).trim().length > 0) {
+    throw new Error(
+      `Unsupported l2CircuitId "${req.l2CircuitId}" in write bridge: use Honeypot's verified L2 prover flow instead.`
+    );
+  }
+  const methodSignature = String(req.methodSignature || "").trim();
+  if (!methodSignature || methodSignature.length > 256) {
+    throw new Error("Missing or invalid methodSignature.");
+  }
+  const selHex = cleanHex(String(req.selectorHex || ""));
+  if (!/^[0-9a-f]{8}$/.test(selHex)) {
+    throw new Error("selectorHex must be exactly 4 bytes (8 hex characters).");
+  }
+  const expectedSelHex = bytesToHex(fip4Selector(methodSignature));
+  if (selHex !== expectedSelHex) {
+    throw new Error(
+      `Security block: selectorHex 0x${selHex} does not match fip4Selector("${methodSignature}") = 0x${expectedSelHex}.`
+    );
+  }
+  const argsHex = cleanHex(String(req.calldataHex || ""));
+  if (argsHex.length > 32_768 || argsHex.length % 2 !== 0 || (argsHex.length > 0 && !/^[0-9a-f]+$/.test(argsHex))) {
+    throw new Error("Invalid calldataHex arguments payload (expected even-length hex <= 16 KiB).");
+  }
+
+  let attachedValue = 0n;
+  if (req.attachedFortBaseUnits !== undefined && req.attachedFortBaseUnits !== null && String(req.attachedFortBaseUnits).trim() !== "") {
+    const rawAmt = String(req.attachedFortBaseUnits).trim();
+    if (!/^\d+$/.test(rawAmt)) {
+      throw new Error("attachedFortBaseUnits must be a non-negative decimal integer string.");
+    }
+    attachedValue = BigInt(rawAmt);
+    if (attachedValue < 0n || attachedValue > (1n << 128n) - 1n) {
+      throw new Error("attachedFortBaseUnits out of u128 range.");
+    }
+  }
+
+  const fullCalldataHex = selHex + argsHex;
+  const fullCalldataBytes = hexToBytes(fullCalldataHex);
+  return {
+    contractAddress,
+    methodSignature,
+    selectorHex: selHex,
+    argsHex,
+    fullCalldataHex,
+    fullCalldataBytes,
+    attachedValue,
+  };
+}
+
+export interface ViewSessionScope {
+  contractAddresses?: string[];
+  minBlockHeight?: number;
+  maxBlockHeight?: number;
+}
+
+/**
+ * Enforces `ViewSession` scope constraints (`contractAddresses`, `minBlockHeight`, `maxBlockHeight`,
+ * and `MAX_NOTES_PER_DECRYPT_REQUEST`) on `fort_decryptContractActivity` (`WALLET-003`).
+ */
+export function validateContractActivityScope(
+  params: {
+    contractAddress?: string;
+    logs?: Array<{ blockHeight?: number }>;
+  },
+  scope?: ViewSessionScope
+): void {
+  const addr = String(params.contractAddress || "").trim().toLowerCase();
+  if (!isValidFortAddress(addr)) {
+    throw new Error("Invalid contractAddress for fort_decryptContractActivity.");
+  }
+  const logs = Array.isArray(params.logs) ? params.logs : [];
+  if (logs.length > MAX_NOTES_PER_DECRYPT_REQUEST) {
+    throw new Error(
+      `fort_decryptContractActivity exceeds max ${MAX_NOTES_PER_DECRYPT_REQUEST} logs per request.`
+    );
+  }
+  if (scope?.contractAddresses && scope.contractAddresses.length > 0) {
+    const allowed = scope.contractAddresses.map((a) => a.trim().toLowerCase());
+    if (!allowed.includes(addr)) {
+      throw new Error(
+        `Contract ${addr} is outside the approved view session contractAddresses scope.`
+      );
+    }
+  }
+  for (const log of logs) {
+    const h = Number(log?.blockHeight ?? 0);
+    if (scope?.minBlockHeight !== undefined && h < scope.minBlockHeight) {
+      throw new Error(`Log blockHeight ${h} is below approved session minBlockHeight (${scope.minBlockHeight}).`);
+    }
+    if (scope?.maxBlockHeight !== undefined && h > scope.maxBlockHeight) {
+      throw new Error(`Log blockHeight ${h} exceeds approved session maxBlockHeight (${scope.maxBlockHeight}).`);
+    }
+  }
+}
+
+/**
  * Decrypts shielded FRC-34 / FIP-114 Level 2 contract activity locally using `viewingDk`.
+ * Strictly filters notes/events to `[scope.minBlockHeight, scope.maxBlockHeight]` when a view
+ * session block-height window is configured so full-history balances never leak (`INTERCHAIN-002` M6).
  */
 export async function decryptShieldedContractActivity(args: {
   network: NetworkConfig;
   account: FortitudeAccount;
   contractAddress: string;
   standard: "FRC-34" | "FRC-734" | "FRC-3455" | "FRC-2634" | "FRC-4634";
+  scope?: ViewSessionScope;
   logs: Array<{
     txHash: string;
     blockHeight: number;
@@ -357,8 +609,11 @@ export async function decryptShieldedContractActivity(args: {
   const items: DecryptedContractActivityView["items"] = [];
   let totalBalanceBaseUnits: string | undefined;
   let matchedNotesCount = 0;
+  const hasBlockScope =
+    args.scope?.minBlockHeight !== undefined || args.scope?.maxBlockHeight !== undefined;
 
-  if (args.standard === "FRC-34") {
+  // Only consult full-history `syncFrc34AccountState` when the view session has NO block-height restriction (`INTERCHAIN-002` M6).
+  if (args.standard === "FRC-34" && !hasBlockScope) {
     try {
       const state = await syncFrc34AccountState(args.network, args.contractAddress, args.account);
       totalBalanceBaseUnits = state.totalBalance.toString();
@@ -369,6 +624,9 @@ export async function decryptShieldedContractActivity(args: {
   }
 
   for (const log of args.logs.slice(0, MAX_NOTES_PER_DECRYPT_REQUEST)) {
+    const h = Number(log.blockHeight ?? 0);
+    if (args.scope?.minBlockHeight !== undefined && h < args.scope.minBlockHeight) continue;
+    if (args.scope?.maxBlockHeight !== undefined && h > args.scope.maxBlockHeight) continue;
     try {
       const raw = hexToBytes(cleanHex(log.dataHex));
       // Search for `F34\x01` envelope magic inside log data
@@ -383,7 +641,7 @@ export async function decryptShieldedContractActivity(args: {
           for (const n of opened) {
             items.push({
               txHash: cleanHex(log.txHash),
-              blockHeight: log.blockHeight,
+              blockHeight: h,
               logIndex: log.logIndex,
               direction: "in",
               valueBaseUnits: n.value.toString(),
@@ -397,7 +655,7 @@ export async function decryptShieldedContractActivity(args: {
     }
   }
 
-  if (matchedNotesCount === 0 && items.length > 0) {
+  if (hasBlockScope || (matchedNotesCount === 0 && items.length > 0)) {
     matchedNotesCount = items.length;
     let sum = 0n;
     for (const it of items) {

@@ -15,8 +15,10 @@ import {
   waitForEvmTransactionReceipt,
 } from "../services/rpc";
 import {
+  fetchBridgeStatus,
   fetchSwapOrBridgeQuote,
   isAllowedLifiRouter,
+  MAX_BRIDGE_GAS_LIMIT,
   MAX_SWAP_GAS_LIMIT,
   type SwapBridgeQuote,
 } from "../services/swapBridge";
@@ -80,7 +82,54 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
   const [quoting, setQuoting] = useState(false);
   const [executing, setExecuting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [bridgeTrack, setBridgeTrack] = useState<{
+    txHash: string;
+    fromChainId: number;
+    toChainId: number;
+    bridge?: string;
+    status: string;
+    substatus?: string;
+    receivingTxHash?: string;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Poll live cross-chain bridge settlement via `/api/bridge/status` (`INTERCHAIN-001`)
+  useEffect(() => {
+    if (!bridgeTrack || bridgeTrack.status === "DONE" || bridgeTrack.status === "FAILED") {
+      return;
+    }
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await fetchBridgeStatus({
+          txHash: bridgeTrack.txHash,
+          fromChainId: bridgeTrack.fromChainId,
+          toChainId: bridgeTrack.toChainId,
+          bridge: bridgeTrack.bridge,
+        });
+        if (!cancelled) {
+          setBridgeTrack((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: res.status,
+                  substatus: res.substatus,
+                  receivingTxHash: res.receivingTxHash ?? prev.receivingTxHash,
+                }
+              : null
+          );
+        }
+      } catch {
+        // retry on next tick
+      }
+    };
+    const timer = window.setInterval(() => void poll(), 10_000);
+    void poll();
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [bridgeTrack?.txHash, bridgeTrack?.status]);
 
   useEffect(() => {
     const fToks = getTokensForChain(fromNetwork.key, customTokens);
@@ -275,12 +324,24 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
         value: val,
         data: quote.transactionRequest.data,
       });
-      const gas = quote.transactionRequest.gasLimit
+      const maxGas = mode === "swap" ? MAX_SWAP_GAS_LIMIT : MAX_BRIDGE_GAS_LIMIT;
+      // Only prefer local RPC estimate when `eth_estimateGas` actually succeeded (NOT on the 180k
+      // pre-approval fallback), capping strictly at `maxGas` (`INTERCHAIN-001` B1)!
+      const localEstimated = txParams.gasEstimated ? (txParams.gas * 120n) / 100n : 0n;
+      const quotedGas = quote.transactionRequest.gasLimit
         ? BigInt(quote.transactionRequest.gasLimit)
-        : txParams.gas;
-      if (gas <= 0n || gas > MAX_SWAP_GAS_LIMIT) {
+        : 0n;
+      const gas =
+        localEstimated > 0n
+          ? quotedGas > 0n && localEstimated > quotedGas
+            ? quotedGas
+            : localEstimated
+          : quotedGas > 0n
+            ? quotedGas
+            : txParams.gas;
+      if (gas <= 0n || gas > maxGas) {
         throw new Error(
-          `Swap/bridge gas limit (${gas.toString()}) exceeds safe ceiling (${MAX_SWAP_GAS_LIMIT.toString()}).`
+          `Swap/bridge gas limit (${gas.toString()}) exceeds safe ceiling (${maxGas.toString()}).`
         );
       }
 
@@ -308,6 +369,15 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
         symbol: fromToken.symbol,
         txHash,
       });
+      if (mode === "bridge") {
+        setBridgeTrack({
+          txHash,
+          fromChainId: fromNetwork.chainId,
+          toChainId: toNetwork.chainId,
+          bridge: quote.tool,
+          status: "PENDING",
+        });
+      }
       setStatusMsg(`Submitted! Tx Hash: ${txHash}`);
       setQuote(null);
     } catch (e: any) {
@@ -331,6 +401,33 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
 
       {error && <div className="hp-alert error">{error}</div>}
       {statusMsg && <div className="hp-alert success">{statusMsg}</div>}
+      {bridgeTrack && (
+        <div className="hp-card-box" style={{ fontSize: "0.78rem", borderColor: "var(--border-strong)" }}>
+          <div className="hp-row">
+            <strong>Bridge Delivery Status</strong>
+            <span
+              className={`hp-badge ${
+                bridgeTrack.status === "DONE"
+                  ? "green"
+                  : bridgeTrack.status === "FAILED"
+                    ? "red"
+                    : "purple"
+              }`}
+            >
+              {bridgeTrack.status}
+              {bridgeTrack.substatus ? ` (${bridgeTrack.substatus})` : ""}
+            </span>
+          </div>
+          <div className="hp-mono hp-muted" style={{ fontSize: "0.7rem", wordBreak: "break-all", marginTop: 4 }}>
+            Source Tx: {bridgeTrack.txHash}
+          </div>
+          {bridgeTrack.receivingTxHash && (
+            <div className="hp-mono" style={{ fontSize: "0.7rem", wordBreak: "break-all", marginTop: 4, color: "var(--success)" }}>
+              Destination Tx: {bridgeTrack.receivingTxHash}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="hp-card-box">
         <div className="hp-row" style={{ marginBottom: 8 }}>
@@ -500,6 +597,24 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
                 ${quote.gasUsd} gas, ${quote.feeUsd} fee
               </span>
             </div>
+            {(() => {
+              const txVal = BigInt(quote.transactionRequest.value || "0x0");
+              const extraNative =
+                fromToken.kind === "native"
+                  ? txVal > BigInt(quote.fromAmount)
+                    ? txVal - BigInt(quote.fromAmount)
+                    : 0n
+                  : txVal;
+              if (extraNative <= 0n) return null;
+              return (
+                <div className="hp-row" style={{ color: "var(--honey-bright)", fontWeight: 600 }}>
+                  <span>Extra Native Bridge Fee</span>
+                  <span className="hp-mono">
+                    {formatTokenBalance(extraNative, 18, 6)} {fromNetwork.symbol}
+                  </span>
+                </div>
+              );
+            })()}
             <div className="hp-row">
               <span>Router Contract (to)</span>
               <span className="hp-mono" title={quote.transactionRequest.to}>

@@ -27,7 +27,6 @@ import {
   FRC34_CIRCUITS,
   FRC34_INTERFACE_ID,
   FRC20_INTERFACE_ID,
-  proveForlicaCircuit,
   ShieldedMapTree,
   u128le as libU128le,
   zkPoseidon2HashBytes,
@@ -50,6 +49,7 @@ import {
   deriveDeterministicClaimNonce,
   deriveWalletClaimSecret,
   namespaceClaimLabel,
+  proveHoneypotForlicaCircuit,
 } from "./l2Prover";
 
 const te = new TextEncoder();
@@ -140,14 +140,10 @@ function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
   return diff === 0;
 }
 
-function randomBytes32(): Uint8Array {
+function randomCanonicalDigest(): Uint8Array {
   const out = new Uint8Array(32);
   crypto.getRandomValues(out);
-  return out;
-}
-
-function randomCanonicalDigest(): Uint8Array {
-  return zkPoseidon2HashBytes(randomBytes32());
+  return zkPoseidon2HashBytes(out);
 }
 
 /** Seals a single FRC-34 note entry to a recipient's ML-KEM-768 viewing encapsulation key. */
@@ -161,18 +157,25 @@ export function sealFrc34NoteEnvelope(params: {
 }): Uint8Array {
   const { cipherText, sharedSecret } = ml_kem768.encapsulate(params.viewingEk);
   const pt = new Uint8Array(FRC34_PT_LEN);
-  pt.set(params.tweak, 0);
-  pt.set(params.mapId, 32);
-  pt.set(params.slotKey, 64);
-  pt.set(params.blinding, 96);
-  pt.set(u128le(params.value), 128);
-  const ks = shake256(concatBytes(FRC34_ENC_KEYSTREAM_DOMAIN, sharedSecret, cipherText), {
-    dkLen: FRC34_PT_LEN,
-  });
-  const ct = new Uint8Array(FRC34_PT_LEN);
-  for (let i = 0; i < FRC34_PT_LEN; i++) ct[i] = pt[i] ^ ks[i];
-  const mac = sha3_256(concatBytes(FRC34_ENC_MAC_DOMAIN, sharedSecret, cipherText, ct));
-  return concatBytes(FRC34_NOTE_MAGIC, cipherText, ct, mac);
+  let ks: Uint8Array | null = null;
+  try {
+    pt.set(params.tweak, 0);
+    pt.set(params.mapId, 32);
+    pt.set(params.slotKey, 64);
+    pt.set(params.blinding, 96);
+    pt.set(u128le(params.value), 128);
+    ks = shake256(concatBytes(FRC34_ENC_KEYSTREAM_DOMAIN, sharedSecret, cipherText), {
+      dkLen: FRC34_PT_LEN,
+    });
+    const ct = new Uint8Array(FRC34_PT_LEN);
+    for (let i = 0; i < FRC34_PT_LEN; i++) ct[i] = pt[i] ^ ks[i];
+    const mac = sha3_256(concatBytes(FRC34_ENC_MAC_DOMAIN, sharedSecret, cipherText, ct));
+    return concatBytes(FRC34_NOTE_MAGIC, cipherText, ct, mac);
+  } finally {
+    sharedSecret.fill(0);
+    pt.fill(0);
+    if (ks) ks.fill(0);
+  }
 }
 
 /** Attempts to open one or two concatenated `F34\x01` note envelopes using `viewingDk`. */
@@ -206,14 +209,17 @@ export function tryOpenFrc34NoteEnvelopes(
       off + 4 + MLKEM_CT_LEN + FRC34_PT_LEN,
       off + FRC34_SINGLE_ENV_LEN
     );
+    let sharedSecret: Uint8Array | null = null;
+    let ks: Uint8Array | null = null;
+    let pt: Uint8Array | null = null;
     try {
-      const sharedSecret = ml_kem768.decapsulate(kemCt, viewingDk);
+      sharedSecret = ml_kem768.decapsulate(kemCt, viewingDk);
       const expectedMac = sha3_256(concatBytes(FRC34_ENC_MAC_DOMAIN, sharedSecret, kemCt, ct));
       if (!constantTimeEqual(mac, expectedMac)) continue;
-      const ks = shake256(concatBytes(FRC34_ENC_KEYSTREAM_DOMAIN, sharedSecret, kemCt), {
+      ks = shake256(concatBytes(FRC34_ENC_KEYSTREAM_DOMAIN, sharedSecret, kemCt), {
         dkLen: FRC34_PT_LEN,
       });
-      const pt = new Uint8Array(FRC34_PT_LEN);
+      pt = new Uint8Array(FRC34_PT_LEN);
       for (let i = 0; i < FRC34_PT_LEN; i++) pt[i] = ct[i] ^ ks[i];
       results.push({
         slotIndex,
@@ -225,6 +231,10 @@ export function tryOpenFrc34NoteEnvelopes(
       });
     } catch {
       // Not addressed to this viewing key
+    } finally {
+      if (sharedSecret) sharedSecret.fill(0);
+      if (ks) ks.fill(0);
+      if (pt) pt.fill(0);
     }
   }
   return results;
@@ -350,14 +360,80 @@ function decodeLogArgsBytes(log: any): Uint8Array {
   return raw;
 }
 
+async function fetchDenseBlockLogsForContract(
+  network: NetworkConfig,
+  blockHeight: number,
+  contractAddr: string
+): Promise<any[]> {
+  const res = await fetch("/api/fortitude", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      rpcUrl: network.rpcUrl,
+      path: `/block/${blockHeight}/receipts`,
+      method: "GET",
+    }),
+  });
+  if (!res.ok) return [];
+  const data = await res.json().catch(() => null);
+  const targetLower = contractAddr.trim().toLowerCase();
+  const out: any[] = [];
+
+  // `fort-node` GET /block/{height}/receipts exposes top-level `decoded_logs` (`WALLET-017` B3).
+  if (Array.isArray(data?.decoded_logs)) {
+    for (let i = 0; i < data.decoded_logs.length; i++) {
+      const l = data.decoded_logs[i];
+      const addr = String(l?.address ?? l?.contract ?? "").trim().toLowerCase();
+      if (addr !== targetLower) continue;
+      out.push({
+        ...l,
+        block_height: Number(l?.block_height ?? l?.height ?? blockHeight),
+        tx_index: Number(l?.tx_index ?? 0),
+        log_index: Number(l?.log_index ?? i),
+      });
+    }
+    return out;
+  }
+
+  // Fallback for alternative response shapes nesting decoded_logs/logs inside receipts[]
+  const receipts: any[] = Array.isArray(data)
+    ? data
+    : Array.isArray(data?.receipts)
+      ? data.receipts
+      : [];
+  for (let txIdx = 0; txIdx < receipts.length; txIdx++) {
+    const r = receipts[txIdx];
+    const logs: any[] = Array.isArray(r?.decoded_logs)
+      ? r.decoded_logs
+      : Array.isArray(r?.logs)
+        ? r.logs
+        : [];
+    for (let logIdx = 0; logIdx < logs.length; logIdx++) {
+      const l = logs[logIdx];
+      const addr = String(l?.address ?? l?.contract ?? "").trim().toLowerCase();
+      if (addr && addr !== targetLower) continue;
+      out.push({
+        ...l,
+        block_height: Number(l?.block_height ?? r?.block_height ?? blockHeight),
+        tx_index: Number(l?.tx_index ?? r?.tx_index ?? txIdx),
+        log_index: Number(l?.log_index ?? logIdx),
+      });
+    }
+  }
+  return out;
+}
+
 /**
- * Incrementally scans `FRC-34` contract events (`ShieldedMint`, `ShieldedTransfer`, `ShieldedBurn`),
- * reconstructs the local `ShieldedMapTree`, decrypts notes owned by `account`, and checks nullifiers.
+ * Incrementally scans `FRC-34` contract events (`ShieldedMint`, `ShieldedTransfer`, `ShieldedBurn`,
+ * `ShieldedEscrowDeposited`, `ShieldedEscrowClaimed`), reconstructs the local `ShieldedMapTree`,
+ * decrypts notes owned by `account`, and tracks spent nullifiers purely from the public event stream
+ * (ZERO per-note `isNullified` RPC probes — `WALLET-014`; handles dense blocks >2000 logs — `WALLET-017`).
  */
 export async function syncFrc34AccountState(
   network: NetworkConfig,
   contractAddr: string,
-  account: FortitudeAccount
+  account: FortitudeAccount,
+  _isResync = false
 ): Promise<Frc34SyncState> {
   await ensureFortZkReady();
   const cacheKey = `${network.chainId}:${contractAddr.toLowerCase()}:${account.address.toLowerCase()}`;
@@ -385,151 +461,194 @@ export async function syncFrc34AccountState(
   const spendSk = deriveFrcKoalaSpendSk(account.spendKey);
   const ownerPk = deriveFrcOwnerPk(spendSk);
 
-  // Determine finalized tip height so we paginate `/logs` strictly within fort-node's
-  // MAX_LOGS_BLOCK_SPAN = 1,000 block window.
-  let tipHeight = cache.lastSyncedHeight;
   try {
-    const stRes = await fetch("/api/fortitude", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        rpcUrl: network.rpcUrl,
-        path: "/status",
-        method: "GET",
-      }),
-    });
-    if (stRes.ok) {
-      const st = await stRes.json();
-      tipHeight = Number(st?.finalized_height ?? st?.height ?? tipHeight);
+    let tipHeight = cache.lastSyncedHeight;
+    try {
+      const stRes = await fetch("/api/fortitude", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          rpcUrl: network.rpcUrl,
+          path: "/status",
+          method: "GET",
+        }),
+      });
+      if (stRes.ok) {
+        const st = await stRes.json();
+        tipHeight = Number(st?.finalized_height ?? st?.height ?? tipHeight);
+      }
+    } catch {
+      // Fallback to single bounded window if status temporarily unreachable
     }
-  } catch {
-    // Fallback to single bounded window if status temporarily unreachable
-  }
 
-  let fromBlock = cache.lastSyncedHeight + 1;
-  const maxEnd = Math.max(tipHeight, fromBlock);
-  let pages = 0;
-  while (fromBlock <= maxEnd && pages < 500) {
-    pages++;
-    const toBlock = Math.min(fromBlock + 999, maxEnd);
-    const res = await fetch("/api/fortitude", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        rpcUrl: network.rpcUrl,
-        path: `/logs?address=${encodeURIComponent(contractAddr)}&from_block=${fromBlock}&to_block=${toBlock}&limit=500`,
-        method: "GET",
-      }),
-    });
-    if (!res.ok) {
-      throw new Error(`Fortitude /logs HTTP ${res.status} while syncing FRC-34 state`);
-    }
-    const payload = await res.json();
-    const logs: any[] = Array.isArray(payload) ? payload : Array.isArray(payload?.logs) ? payload.logs : [];
+    const ingestLogs = (logs: any[]): { maxH: number; minH: number; sawNewLog: boolean } => {
+      let maxH = cache!.lastSyncedHeight;
+      let minH = Number.MAX_SAFE_INTEGER;
+      let sawNewLog = false;
+      for (const log of logs) {
+        const h = Number(log.block_height ?? log.height ?? 0);
+        const txIdx = Number(log.tx_index ?? 0);
+        const logIdx = Number(log.log_index ?? 0);
+        const logKey = `${h}:${txIdx}:${logIdx}`;
+        if (cache!.seenLogKeys.has(logKey)) continue;
+        cache!.seenLogKeys.add(logKey);
+        sawNewLog = true;
+        if (h > maxH) maxH = h;
+        if (h < minH) minH = h;
 
-    let maxH = cache.lastSyncedHeight;
-    let sawNewLog = false;
-    for (const log of logs) {
-      const h = Number(log.block_height ?? log.height ?? 0);
-      const txIdx = Number(log.tx_index ?? 0);
-      const logIdx = Number(log.log_index ?? 0);
-      const logKey = `${h}:${txIdx}:${logIdx}`;
-      if (cache.seenLogKeys.has(logKey)) continue;
-      cache.seenLogKeys.add(logKey);
-      sawNewLog = true;
-      if (h > maxH) maxH = h;
+        const evName = String(log.event_name ?? log.event ?? "");
+        const args = decodeLogArgsBytes(log);
+        let outCms: Uint8Array[] = [];
+        let spentNfs: Uint8Array[] = [];
+        let encNotes: Uint8Array = new Uint8Array(0);
 
-      const evName = String(log.event_name ?? log.event ?? "");
-      // Forlica encodes ALL event args in declaration order (including indexed params):
-      //   ShieldedMint(mintNf[32], outCm0[32], outCm1[32], amount[16], auxHash[32], encryptedNotes[u16+bytes])
-      //   ShieldedTransfer(nf0[32], nf1[32], outCm0[32], outCm1[32], auxHash[32], encryptedNotes[u16+bytes])
-      //   ShieldedBurn(nf0[32], nf1[32], changeCm[32], burnAmount[16], auxHash[32], encryptedNotes[u16+bytes])
-      //   ShieldedEscrowDeposited(target[32], depCm[32], nf0[32], nf1[32], changeCm[32], amount[16], auxHash[32], encryptedNotes[u16+bytes])
-      //   ShieldedEscrowClaimed(claimCm[32], claimNf[32], outCm0[32], outCm1[32], amount[16], auxHash[32], encryptedNotes[u16+bytes])
-      const args = decodeLogArgsBytes(log);
-      let outCms: Uint8Array[] = [];
-      let encNotes: Uint8Array = new Uint8Array(0);
+        if (evName === "ShieldedMint" && args.length >= 146) {
+          outCms = [args.slice(32, 64), args.slice(64, 96)];
+          encNotes = decodeFip4BytesAt(args, 144).bytes;
+        } else if (evName === "ShieldedTransfer" && args.length >= 162) {
+          spentNfs = [args.slice(0, 32), args.slice(32, 64)];
+          outCms = [args.slice(64, 96), args.slice(96, 128)];
+          encNotes = decodeFip4BytesAt(args, 160).bytes;
+        } else if (evName === "ShieldedBurn" && args.length >= 146) {
+          spentNfs = [args.slice(0, 32), args.slice(32, 64)];
+          outCms = [args.slice(64, 96)];
+          encNotes = decodeFip4BytesAt(args, 144).bytes;
+        } else if (evName === "ShieldedEscrowDeposited" && args.length >= 210) {
+          spentNfs = [args.slice(64, 96), args.slice(96, 128)];
+          outCms = [args.slice(128, 160)];
+          encNotes = decodeFip4BytesAt(args, 208).bytes;
+        } else if (evName === "ShieldedEscrowClaimed" && args.length >= 178) {
+          outCms = [args.slice(64, 96), args.slice(96, 128)];
+          encNotes = decodeFip4BytesAt(args, 176).bytes;
+        } else {
+          continue;
+        }
 
-      if (evName === "ShieldedMint" && args.length >= 146) {
-        outCms = [args.slice(32, 64), args.slice(64, 96)];
-        encNotes = decodeFip4BytesAt(args, 144).bytes;
-      } else if (evName === "ShieldedTransfer" && args.length >= 162) {
-        outCms = [args.slice(64, 96), args.slice(96, 128)];
-        encNotes = decodeFip4BytesAt(args, 160).bytes;
-      } else if (evName === "ShieldedBurn" && args.length >= 146) {
-        outCms = [args.slice(64, 96)];
-        encNotes = decodeFip4BytesAt(args, 144).bytes;
-      } else if (evName === "ShieldedEscrowDeposited" && args.length >= 210) {
-        outCms = [args.slice(128, 160)];
-        encNotes = decodeFip4BytesAt(args, 208).bytes;
-      } else if (evName === "ShieldedEscrowClaimed" && args.length >= 178) {
-        outCms = [args.slice(64, 96), args.slice(96, 128)];
-        encNotes = decodeFip4BytesAt(args, 176).bytes;
+        // Record all public spent nullifiers directly from the event stream (ZERO `isNullified` calls!)
+        for (const nf of spentNfs) {
+          if (nf.some((b) => b !== 0)) {
+            cache!.spentNullifiers.add(bytesToHex(nf));
+          }
+        }
+
+        const leafIndices: number[] = [];
+        for (const cm of outCms) {
+          leafIndices.push(cache!.tree.insert(cm));
+        }
+
+        const opened = tryOpenFrc34NoteEnvelopes(account.viewingDk, encNotes);
+        for (const note of opened) {
+          if (note.slotIndex >= outCms.length) continue;
+          const expectedCm = outCms[note.slotIndex];
+          const stealth = deriveFrcStealthOwner(ownerPk, note.tweak);
+          const mtag = deriveFrc34MapTag(domainSep, note.mapId, note.slotKey);
+          const computedCm = deriveFrc34EntryCommitment(mtag, stealth, note.value, note.blinding);
+          if (!constantTimeEqual(computedCm, expectedCm)) continue;
+          const nf = deriveFrc34Nullifier(domainSep, spendSk, expectedCm);
+          const leafIndex = leafIndices[note.slotIndex];
+          cache!.ownedByLeaf.set(leafIndex, {
+            leafIndex,
+            commitment: expectedCm,
+            nullifier: nf,
+            nullifierHex: bytesToHex(nf),
+            tweak: note.tweak,
+            mapId: note.mapId,
+            slotKey: note.slotKey,
+            blinding: note.blinding,
+            value: note.value,
+          });
+        }
+      }
+      return { maxH, minH, sawNewLog };
+    };
+
+    const LOG_PAGE_LIMIT = 2000;
+    let fromBlock = cache.lastSyncedHeight + 1;
+    const maxEnd = Math.max(tipHeight, fromBlock);
+    let pages = 0;
+    while (fromBlock <= maxEnd && pages < 500) {
+      pages++;
+      const toBlock = Math.min(fromBlock + 999, maxEnd);
+      const res = await fetch("/api/fortitude", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          rpcUrl: network.rpcUrl,
+          path: `/logs?address=${encodeURIComponent(contractAddr)}&from_block=${fromBlock}&to_block=${toBlock}&limit=${LOG_PAGE_LIMIT}`,
+          method: "GET",
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(`Fortitude /logs HTTP ${res.status} while syncing FRC-34 state`);
+      }
+      const payload = await res.json();
+      const logs: any[] = Array.isArray(payload)
+        ? payload
+        : Array.isArray(payload?.logs)
+          ? payload.logs
+          : [];
+      const truncated = Boolean(payload?.truncated) || logs.length >= LOG_PAGE_LIMIT;
+      const { maxH, minH } = ingestLogs(logs);
+
+      if (truncated) {
+        if (maxH > fromBlock && minH < maxH) {
+          // Multi-block window saturated LOG_PAGE_LIMIT: narrow next page to start at maxH
+          cache.lastSyncedHeight = maxH - 1;
+          fromBlock = maxH;
+        } else {
+          // Single dense block saturated LOG_PAGE_LIMIT: fetch complete block receipts (`WALLET-017`)!
+          const denseH = maxH >= fromBlock ? maxH : fromBlock;
+          const denseLogs = await fetchDenseBlockLogsForContract(network, denseH, contractAddr);
+          ingestLogs(denseLogs);
+          cache.lastSyncedHeight = denseH;
+          fromBlock = denseH + 1;
+        }
       } else {
-        continue;
-      }
-
-      const leafIndices: number[] = [];
-      for (const cm of outCms) {
-        leafIndices.push(cache.tree.insert(cm));
-      }
-
-      const opened = tryOpenFrc34NoteEnvelopes(account.viewingDk, encNotes);
-      for (const note of opened) {
-        if (note.slotIndex >= outCms.length) continue;
-        const expectedCm = outCms[note.slotIndex];
-        const stealth = deriveFrcStealthOwner(ownerPk, note.tweak);
-        const mtag = deriveFrc34MapTag(domainSep, note.mapId, note.slotKey);
-        const computedCm = deriveFrc34EntryCommitment(mtag, stealth, note.value, note.blinding);
-        if (!constantTimeEqual(computedCm, expectedCm)) continue;
-        const nf = deriveFrc34Nullifier(domainSep, spendSk, expectedCm);
-        const leafIndex = leafIndices[note.slotIndex];
-        cache.ownedByLeaf.set(leafIndex, {
-          leafIndex,
-          commitment: expectedCm,
-          nullifier: nf,
-          nullifierHex: bytesToHex(nf),
-          tweak: note.tweak,
-          mapId: note.mapId,
-          slotKey: note.slotKey,
-          blinding: note.blinding,
-          value: note.value,
-        });
+        cache.lastSyncedHeight = Math.max(maxH, toBlock);
+        fromBlock = toBlock + 1;
       }
     }
-    if (logs.length >= 500 && sawNewLog) {
-      cache.lastSyncedHeight = maxH;
-      fromBlock = maxH > fromBlock ? maxH : maxH + 1;
-    } else {
-      cache.lastSyncedHeight = Math.max(maxH, toBlock);
-      fromBlock = toBlock + 1;
-    }
-  }
 
-  // Filter unspent notes via contract `isNullified(bytes32)` (skipping already-known spent nullifiers)
-  const unspent: OwnedFrc34Note[] = [];
-  let totalBalance = 0n;
-  const selIsNull = fip4Selector("isNullified(bytes32)");
-  for (const note of cache.ownedByLeaf.values()) {
-    if (note.value <= 0n || cache.spentNullifiers.has(note.nullifierHex)) continue;
-    const ret = await callContractRaw(network, contractAddr, concatBytes(selIsNull, note.nullifier));
-    const spent = ret.length >= 1 && ret[ret.length - 1] !== 0;
-    if (spent) {
-      cache.spentNullifiers.add(note.nullifierHex);
-    } else {
+    // Verify local tree nextIndex against on-chain `nextLeafIndex()` (self-heal on drift — `WALLET-017`)
+    if (!_isResync) {
+      try {
+        const nlRet = await callContractRaw(network, contractAddr, fip4Selector("nextLeafIndex()"));
+        if (nlRet.length >= 8) {
+          let onchainNext = 0n;
+          for (let i = Math.min(nlRet.length, 8) - 1; i >= 0; i--) {
+            onchainNext = (onchainNext << 8n) | BigInt(nlRet[i]);
+          }
+          if (onchainNext > BigInt(cache.tree.leaves.length)) {
+            volatileFrc34Caches.delete(cacheKey);
+            return await syncFrc34AccountState(network, contractAddr, account, true);
+          }
+        }
+      } catch {
+        // Older contracts without nextLeafIndex() are unaffected
+      }
+    }
+
+    // Purely local unspent filter against `cache.spentNullifiers` — ZERO per-note `isNullified` calls (`WALLET-014`)!
+    const unspent: OwnedFrc34Note[] = [];
+    let totalBalance = 0n;
+    for (const note of cache.ownedByLeaf.values()) {
+      if (note.value <= 0n || cache.spentNullifiers.has(note.nullifierHex)) continue;
       unspent.push(note);
       totalBalance += note.value;
     }
-  }
-  unspent.sort((a, b) => (b.value > a.value ? 1 : b.value < a.value ? -1 : 0));
+    unspent.sort((a, b) => (b.value > a.value ? 1 : b.value < a.value ? -1 : 0));
 
-  return {
-    domainSeparator: domainSep,
-    tree: cache.tree,
-    ownedNotes: unspent,
-    totalBalance,
-    lastSyncedHeight: cache.lastSyncedHeight,
-  };
+    return {
+      domainSeparator: domainSep,
+      tree: cache.tree,
+      ownedNotes: unspent,
+      totalBalance,
+      lastSyncedHeight: cache.lastSyncedHeight,
+    };
+  } finally {
+    spendSk.fill(0);
+    ownerPk.fill(0);
+  }
 }
 
 /**
@@ -568,118 +687,137 @@ export async function buildFrc34ShieldedTransferEnvelope(args: {
 
   const spendSk = deriveFrcKoalaSpendSk(args.account.spendKey);
   const senderOwnerPk = deriveFrcOwnerPk(spendSk);
-  const domainSep = state.domainSeparator;
-  const anchorRoot = state.tree.root();
-  // Fail fast before STARK proving if the locally reconstructed FRC-34 Merkle root is not recognized on-chain.
-  const validRootRet = await callContractRaw(
-    args.network,
-    args.contractAddress,
-    concatBytes(fip4Selector("isValidRoot(bytes32)"), anchorRoot)
-  );
-  if (validRootRet.length === 0 || validRootRet[validRootRet.length - 1] === 0) {
-    throw new Error(
-      "Local FRC-34 Merkle root does not match on-chain contract state (history may be incomplete)."
+  try {
+    const domainSep = state.domainSeparator;
+    const anchorRoot = state.tree.root();
+    // Fail fast before STARK proving if the locally reconstructed FRC-34 Merkle root is not recognized on-chain.
+    const validRootRet = await callContractRaw(
+      args.network,
+      args.contractAddress,
+      concatBytes(fip4Selector("isValidRoot(bytes32)"), anchorRoot)
     );
-  }
-  const path0 = state.tree.merklePath(in0.leafIndex);
+    if (validRootRet.length === 0 || validRootRet[validRootRet.length - 1] === 0) {
+      throw new Error(
+        "Local FRC-34 Merkle root does not match on-chain contract state (history may be incomplete)."
+      );
+    }
+    const path0 = state.tree.merklePath(in0.leafIndex);
 
-  const active1 = Boolean(in1);
-  const dummyTweak1 = randomBytes32();
-  const dummyBlind1 = randomBytes32();
-  const dummyPath1 = path0;
-  const in1Tweak = in1 ? in1.tweak : dummyTweak1;
-  const in1Map = in1 ? in1.mapId : ZERO_32;
-  const in1Slot = in1 ? in1.slotKey : ZERO_32;
-  const in1Blind = in1 ? in1.blinding : dummyBlind1;
-  const in1Val = in1 ? in1.value : 0n;
-  const in1Stealth = deriveFrcStealthOwner(senderOwnerPk, in1Tweak);
-  const in1Mtag = deriveFrc34MapTag(domainSep, in1Map, in1Slot);
-  const in1Cm = in1
-    ? in1.commitment
-    : deriveFrc34EntryCommitment(in1Mtag, in1Stealth, 0n, in1Blind);
-  const nf1 = in1 ? in1.nullifier : deriveFrc34Nullifier(domainSep, spendSk, in1Cm);
-  const path1 = in1 ? state.tree.merklePath(in1.leafIndex) : dummyPath1;
+    const active1 = Boolean(in1);
+    // Use canonical KoalaBear digests for all tweaks/blindings (`WALLET-002`)!
+    const dummyTweak1 = randomCanonicalDigest();
+    const dummyBlind1 = randomCanonicalDigest();
+    const dummyPath1 = path0;
+    const in1Tweak = in1 ? in1.tweak : dummyTweak1;
+    const in1Map = in1 ? in1.mapId : ZERO_32;
+    const in1Slot = in1 ? in1.slotKey : ZERO_32;
+    const in1Blind = in1 ? in1.blinding : dummyBlind1;
+    const in1Val = in1 ? in1.value : 0n;
+    const in1Stealth = deriveFrcStealthOwner(senderOwnerPk, in1Tweak);
+    const in1Mtag = deriveFrc34MapTag(domainSep, in1Map, in1Slot);
+    const in1Cm = in1
+      ? in1.commitment
+      : deriveFrc34EntryCommitment(in1Mtag, in1Stealth, 0n, in1Blind);
+    const nf1 = in1 ? in1.nullifier : deriveFrc34Nullifier(domainSep, spendSk, in1Cm);
+    const path1 = in1 ? state.tree.merklePath(in1.leafIndex) : dummyPath1;
 
-  const totalIn = in0.value + in1Val;
-  const change = totalIn - args.amount;
+    const totalIn = in0.value + in1Val;
+    const change = totalIn - args.amount;
 
-  // Output 0: Recipient private note
-  const recipientSpendPk = Uint8Array.from(recipient.spend_pk);
-  const recipientViewingEk = Uint8Array.from(recipient.viewing_ek);
-  const outTweak0 = randomBytes32();
-  const outBlind0 = randomBytes32();
-  const outStealth0 = deriveFrcStealthOwner(recipientSpendPk, outTweak0);
-  const outMtag0 = deriveFrc34MapTag(domainSep, ZERO_32, ZERO_32);
-  const outCm0 = deriveFrc34EntryCommitment(outMtag0, outStealth0, args.amount, outBlind0);
+    // Output 0: Recipient private note
+    const recipientSpendPk = Uint8Array.from(recipient.spend_pk);
+    const recipientViewingEk = Uint8Array.from(recipient.viewing_ek);
+    const outTweak0 = randomCanonicalDigest();
+    const outBlind0 = randomCanonicalDigest();
+    const outStealth0 = deriveFrcStealthOwner(recipientSpendPk, outTweak0);
+    const outMtag0 = deriveFrc34MapTag(domainSep, ZERO_32, ZERO_32);
+    const outCm0 = deriveFrc34EntryCommitment(outMtag0, outStealth0, args.amount, outBlind0);
 
-  // Output 1: Sender change note (padded to 2 outputs even when change == 0)
-  const outTweak1 = randomBytes32();
-  const outBlind1 = randomBytes32();
-  const outStealth1 = deriveFrcStealthOwner(senderOwnerPk, outTweak1);
-  const outMtag1 = deriveFrc34MapTag(domainSep, ZERO_32, ZERO_32);
-  const outCm1 = deriveFrc34EntryCommitment(outMtag1, outStealth1, change, outBlind1);
+    // Output 1: Sender change note (padded to 2 outputs even when change == 0)
+    const outTweak1 = randomCanonicalDigest();
+    const outBlind1 = randomCanonicalDigest();
+    const outStealth1 = deriveFrcStealthOwner(senderOwnerPk, outTweak1);
+    const outMtag1 = deriveFrc34MapTag(domainSep, ZERO_32, ZERO_32);
+    const outCm1 = deriveFrc34EntryCommitment(outMtag1, outStealth1, change, outBlind1);
 
-  if (constantTimeEqual(in0.nullifier, nf1) || constantTimeEqual(outCm0, outCm1)) {
-    throw new Error("FRC-34 transfer generated colliding nullifiers or commitments; retry transfer.");
-  }
+    if (constantTimeEqual(in0.nullifier, nf1) || constantTimeEqual(outCm0, outCm1)) {
+      throw new Error("FRC-34 transfer generated colliding nullifiers or commitments; retry transfer.");
+    }
 
-  const env0 = sealFrc34NoteEnvelope({
-    viewingEk: recipientViewingEk,
-    tweak: outTweak0,
-    mapId: ZERO_32,
-    slotKey: ZERO_32,
-    blinding: outBlind0,
-    value: args.amount,
-  });
-  const env1 = sealFrc34NoteEnvelope({
-    viewingEk: args.account.viewingEk,
-    tweak: outTweak1,
-    mapId: ZERO_32,
-    slotKey: ZERO_32,
-    blinding: outBlind1,
-    value: change,
-  });
-  const encryptedNotes = concatBytes(env0, env1);
-  const auxHash = zkPoseidon2HashBytes(encryptedNotes);
+    const env0 = sealFrc34NoteEnvelope({
+      viewingEk: recipientViewingEk,
+      tweak: outTweak0,
+      mapId: ZERO_32,
+      slotKey: ZERO_32,
+      blinding: outBlind0,
+      value: args.amount,
+    });
+    const env1 = sealFrc34NoteEnvelope({
+      viewingEk: args.account.viewingEk,
+      tweak: outTweak1,
+      mapId: ZERO_32,
+      slotKey: ZERO_32,
+      blinding: outBlind1,
+      value: change,
+    });
+    const encryptedNotes = concatBytes(env0, env1);
+    const auxHash = zkPoseidon2HashBytes(encryptedNotes);
 
-  const resolvedTransfer = await resolveVerifiedCircuit(
-    args.network,
-    args.contractAddress,
-    "shieldedTransfer",
-    FRC34_CIRCUITS,
-    false
-  );
-  const transferCirc = resolvedTransfer.circuit;
+    const resolvedTransfer = await resolveVerifiedCircuit(
+      args.network,
+      args.contractAddress,
+      "shieldedTransfer",
+      FRC34_CIRCUITS,
+      false
+    );
+    const transferCirc = resolvedTransfer.circuit;
 
-  const proved = proveForlicaCircuit(transferCirc, args.contractAddress, {
-    privateDigests: {
-      spendSk,
-      tweak0: in0.tweak,
-      map0: in0.mapId,
-      slot0: in0.slotKey,
-      blind0: in0.blinding,
-      tweak1: in1Tweak,
-      map1: in1Map,
-      slot1: in1Slot,
-      blind1: in1Blind,
-      outMap0: ZERO_32,
-      outSlot0: ZERO_32,
-      outStealth0,
-      outBlind0,
-      outMap1: ZERO_32,
-      outSlot1: ZERO_32,
-      outStealth1,
-      outBlind1,
-    },
-    privateU128s: {
-      valIn0: in0.value,
-      valIn1: in1Val,
-      valOut0: args.amount,
-      valOut1: change,
-    },
-    privateBools: { active1 },
-    privateMerklePaths: { path0, path1 },
-    publicBytes32: {
+    const proved = proveHoneypotForlicaCircuit(
+      transferCirc,
+      args.contractAddress,
+      {
+        privateDigests: {
+          spendSk,
+          tweak0: in0.tweak,
+          map0: in0.mapId,
+          slot0: in0.slotKey,
+          blind0: in0.blinding,
+          tweak1: in1Tweak,
+          map1: in1Map,
+          slot1: in1Slot,
+          blind1: in1Blind,
+          outMap0: ZERO_32,
+          outSlot0: ZERO_32,
+          outStealth0,
+          outBlind0,
+          outMap1: ZERO_32,
+          outSlot1: ZERO_32,
+          outStealth1,
+          outBlind1,
+        },
+        privateU128s: {
+          valIn0: in0.value,
+          valIn1: in1Val,
+          valOut0: args.amount,
+          valOut1: change,
+        },
+        privateBools: { active1 },
+        privateMerklePaths: { path0, path1 },
+        publicBytes32: {
+          domainSep,
+          anchorRoot,
+          nf0: in0.nullifier,
+          nf1,
+          outCm0,
+          outCm1,
+          auxHash,
+        },
+        zkBlindingSeedHex: bytesToHex(randomCanonicalDigest()),
+      },
+      { chainId: args.chainId, statementVersion: resolvedTransfer.statementVersion }
+    );
+
+    const payload = encodeFrc34ShieldedTransfer({
       domainSep,
       anchorRoot,
       nf0: in0.nullifier,
@@ -687,33 +825,25 @@ export async function buildFrc34ShieldedTransferEnvelope(args: {
       outCm0,
       outCm1,
       auxHash,
-    },
-    zkBlindingSeedHex: bytesToHex(randomBytes32()),
-  });
+      encryptedNotes,
+      zkProof: proved.proof,
+    });
 
-  const payload = encodeFrc34ShieldedTransfer({
-    domainSep,
-    anchorRoot,
-    nf0: in0.nullifier,
-    nf1,
-    outCm0,
-    outCm1,
-    auxHash,
-    encryptedNotes,
-    zkProof: proved.proof,
-  });
-
-  return buildFortShieldedContractCall({
-    account: args.account,
-    spends: args.l1Spends,
-    contractAddress: args.contractAddress,
-    payload,
-    gasLimit: 5_000_000,
-    scoped: false, // Ephemeral one-time caller_tag (FRC-34 does not even import caller_tag)
-    anchorRoot: args.l1AnchorRoot,
-    chainId: args.chainId,
-    genesisHash: args.genesisHash,
-  });
+    return buildFortShieldedContractCall({
+      account: args.account,
+      spends: args.l1Spends,
+      contractAddress: args.contractAddress,
+      payload,
+      gasLimit: 5_000_000,
+      scoped: false, // Ephemeral one-time caller_tag (FRC-34 does not even import caller_tag)
+      anchorRoot: args.l1AnchorRoot,
+      chainId: args.chainId,
+      genesisHash: args.genesisHash,
+    });
+  } finally {
+    spendSk.fill(0);
+    senderOwnerPk.fill(0);
+  }
 }
 
 function encodeFip4BytesBuf(data: Uint8Array): Uint8Array {
@@ -768,154 +898,171 @@ export async function buildFrc34DepositToEscrowEnvelope(args: {
 
   const spendSk = deriveFrcKoalaSpendSk(args.account.spendKey);
   const ownerPk = deriveFrcOwnerPk(spendSk);
-  const domainSep = state.domainSeparator;
-  const anchorRoot = state.tree.root();
-  const validRootRet = await callContractRaw(
-    args.network,
-    args.tokenAddress,
-    concatBytes(fip4Selector("isValidRoot(bytes32)"), anchorRoot)
-  );
-  if (validRootRet.length === 0 || validRootRet[validRootRet.length - 1] === 0) {
-    throw new Error("Local FRC-34 Merkle root does not match on-chain contract state.");
-  }
+  try {
+    const domainSep = state.domainSeparator;
+    const anchorRoot = state.tree.root();
+    const validRootRet = await callContractRaw(
+      args.network,
+      args.tokenAddress,
+      concatBytes(fip4Selector("isValidRoot(bytes32)"), anchorRoot)
+    );
+    if (validRootRet.length === 0 || validRootRet[validRootRet.length - 1] === 0) {
+      throw new Error("Local FRC-34 Merkle root does not match on-chain contract state.");
+    }
 
-  const path0 = state.tree.merklePath(in0.leafIndex);
-  const active1 = Boolean(in1);
-  const in1Tweak = in1 ? in1.tweak : randomBytes32();
-  const in1Map = in1 ? in1.mapId : ZERO_32;
-  const in1Slot = in1 ? in1.slotKey : ZERO_32;
-  const in1Blind = in1 ? in1.blinding : randomBytes32();
-  const in1Val = in1 ? in1.value : 0n;
-  const in1Stealth = deriveFrcStealthOwner(ownerPk, in1Tweak);
-  const in1Mtag = deriveFrc34MapTag(domainSep, in1Map, in1Slot);
-  const in1Cm = in1
-    ? in1.commitment
-    : deriveFrc34EntryCommitment(in1Mtag, in1Stealth, 0n, in1Blind);
-  const nf1 = in1 ? in1.nullifier : deriveFrc34Nullifier(domainSep, spendSk, in1Cm);
-  const path1 = in1 ? state.tree.merklePath(in1.leafIndex) : path0;
+    const path0 = state.tree.merklePath(in0.leafIndex);
+    const active1 = Boolean(in1);
+    // Use canonical KoalaBear digests for all tweaks/blindings (`WALLET-002`)!
+    const in1Tweak = in1 ? in1.tweak : randomCanonicalDigest();
+    const in1Map = in1 ? in1.mapId : ZERO_32;
+    const in1Slot = in1 ? in1.slotKey : ZERO_32;
+    const in1Blind = in1 ? in1.blinding : randomCanonicalDigest();
+    const in1Val = in1 ? in1.value : 0n;
+    const in1Stealth = deriveFrcStealthOwner(ownerPk, in1Tweak);
+    const in1Mtag = deriveFrc34MapTag(domainSep, in1Map, in1Slot);
+    const in1Cm = in1
+      ? in1.commitment
+      : deriveFrc34EntryCommitment(in1Mtag, in1Stealth, 0n, in1Blind);
+    const nf1 = in1 ? in1.nullifier : deriveFrc34Nullifier(domainSep, spendSk, in1Cm);
+    const path1 = in1 ? state.tree.merklePath(in1.leafIndex) : path0;
 
-  const valChange = in0.value + in1Val - args.amount;
-  const chTweak = randomBytes32();
-  const chBlind = randomBytes32();
-  const chStealth = deriveFrcStealthOwner(ownerPk, chTweak);
-  const chMtag = deriveFrc34MapTag(domainSep, ZERO_32, ZERO_32);
-  const changeCm = deriveFrc34EntryCommitment(chMtag, chStealth, valChange, chBlind);
+    const valChange = in0.value + in1Val - args.amount;
+    const chTweak = randomCanonicalDigest();
+    const chBlind = randomCanonicalDigest();
+    const chStealth = deriveFrcStealthOwner(ownerPk, chTweak);
+    const chMtag = deriveFrc34MapTag(domainSep, ZERO_32, ZERO_32);
+    const changeCm = deriveFrc34EntryCommitment(chMtag, chStealth, valChange, chBlind);
 
-  const targetRaw = decodeFortAddress(args.targetContract);
-  const targetHash = zkPoseidon2HashBytes(targetRaw);
-  const depositCommitment = hexToBytes(args.depositCommitmentHex);
-  if (depositCommitment.length !== 32) {
-    throw new Error("depositCommitmentHex must be a 32-byte canonical KoalaBear digest.");
-  }
+    const targetRaw = decodeFortAddress(args.targetContract);
+    const targetHash = zkPoseidon2HashBytes(targetRaw);
+    const depositCommitment = hexToBytes(args.depositCommitmentHex);
+    if (depositCommitment.length !== 32) {
+      throw new Error("depositCommitmentHex must be a 32-byte canonical KoalaBear digest.");
+    }
 
-  const encryptedNotes = sealFrc34NoteEnvelope({
-    viewingEk: args.account.viewingEk,
-    tweak: chTweak,
-    mapId: ZERO_32,
-    slotKey: ZERO_32,
-    blinding: chBlind,
-    value: valChange,
-  });
-  const auxHash = zkPoseidon2HashBytes(encryptedNotes);
+    const encryptedNotes = sealFrc34NoteEnvelope({
+      viewingEk: args.account.viewingEk,
+      tweak: chTweak,
+      mapId: ZERO_32,
+      slotKey: ZERO_32,
+      blinding: chBlind,
+      value: valChange,
+    });
+    const auxHash = zkPoseidon2HashBytes(encryptedNotes);
 
-  const proved = proveForlicaCircuit(resolved.circuit, args.tokenAddress, {
-    privateDigests: {
-      spendSk,
-      tweak0: in0.tweak,
-      map0: in0.mapId,
-      slot0: in0.slotKey,
-      blind0: in0.blinding,
-      tweak1: in1Tweak,
-      map1: in1Map,
-      slot1: in1Slot,
-      blind1: in1Blind,
-      changeMap: ZERO_32,
-      changeSlot: ZERO_32,
-      changeStealth: chStealth,
-      changeBlind: chBlind,
-    },
-    privateU128s: {
-      valIn0: in0.value,
-      valIn1: in1Val,
-      valChange,
-    },
-    privateBools: { active1 },
-    privateMerklePaths: { path0, path1 },
-    publicBytes32: {
+    const proved = proveHoneypotForlicaCircuit(
+      resolved.circuit,
+      args.tokenAddress,
+      {
+        privateDigests: {
+          spendSk,
+          tweak0: in0.tweak,
+          map0: in0.mapId,
+          slot0: in0.slotKey,
+          blind0: in0.blinding,
+          tweak1: in1Tweak,
+          map1: in1Map,
+          slot1: in1Slot,
+          blind1: in1Blind,
+          changeMap: ZERO_32,
+          changeSlot: ZERO_32,
+          changeStealth: chStealth,
+          changeBlind: chBlind,
+        },
+        privateU128s: {
+          valIn0: in0.value,
+          valIn1: in1Val,
+          valChange,
+        },
+        privateBools: { active1 },
+        privateMerklePaths: { path0, path1 },
+        publicBytes32: {
+          targetContract: targetRaw,
+          targetHash,
+          depositCommitment,
+          domainSep,
+          anchorRoot,
+          nf0: in0.nullifier,
+          nf1,
+          changeCm,
+          auxHash,
+        },
+        publicU128s: {
+          escrowAmount: args.amount,
+        },
+        zkBlindingSeedHex: bytesToHex(randomCanonicalDigest()),
+      },
+      { chainId: args.chainId, statementVersion: resolved.statementVersion }
+    );
+
+    const sel = fip4Selector(
+      "shieldedDepositToEscrow(tag32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes32,bytes,bytes)"
+    );
+    const payload = concatBytes(
+      sel,
+      targetRaw,
       targetHash,
       depositCommitment,
       domainSep,
       anchorRoot,
-      nf0: in0.nullifier,
+      in0.nullifier,
       nf1,
       changeCm,
+      libU128le(args.amount),
       auxHash,
-    },
-    publicU128s: {
-      escrowAmount: args.amount,
-    },
-    zkBlindingSeedHex: bytesToHex(randomBytes32()),
-  });
+      encodeFip4BytesBuf(encryptedNotes),
+      encodeL2Proof(proved.proof)
+    );
+    const gasLimit = Math.min(10_000_000, Math.max(100_000, args.gasLimit ?? 6_000_000));
+    const envelope = buildFortShieldedContractCall({
+      account: args.account,
+      spends: args.l1Spends,
+      contractAddress: args.tokenAddress,
+      payload,
+      fee: fortShieldedCallFee(gasLimit),
+      gasLimit,
+      scoped: false,
+      anchorRoot: args.l1AnchorRoot,
+      chainId: args.chainId,
+      genesisHash: args.genesisHash,
+    });
 
-  const sel = fip4Selector(
-    "shieldedDepositToEscrow(tag32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes32,bytes,bytes)"
-  );
-  const payload = concatBytes(
-    sel,
-    targetRaw,
-    targetHash,
-    depositCommitment,
-    domainSep,
-    anchorRoot,
-    in0.nullifier,
-    nf1,
-    changeCm,
-    libU128le(args.amount),
-    auxHash,
-    encodeFip4BytesBuf(encryptedNotes),
-    encodeL2Proof(proved.proof)
-  );
-  const gasLimit = Math.min(10_000_000, Math.max(100_000, args.gasLimit ?? 6_000_000));
-  const envelope = buildFortShieldedContractCall({
-    account: args.account,
-    spends: args.l1Spends,
-    contractAddress: args.tokenAddress,
-    payload,
-    fee: fortShieldedCallFee(gasLimit),
-    gasLimit,
-    scoped: false,
-    anchorRoot: args.l1AnchorRoot,
-    chainId: args.chainId,
-    genesisHash: args.genesisHash,
-  });
-
-  return {
-    envelope,
-    verifierIdHex: bytesToHex(proved.verifierId),
-    codeHash: resolved.codeHash ?? "",
-  };
+    return {
+      envelope,
+      verifierIdHex: bytesToHex(proved.verifierId),
+      codeHash: resolved.codeHash ?? "",
+    };
+  } finally {
+    spendSk.fill(0);
+    ownerPk.fill(0);
+  }
 }
 
 /**
- * First-class external dApp `IFRC34Escrow.shieldedClaimFromEscrow(...)` prover.
- * Redeems an AMM/Vault escrow claim back into fresh unlinkable FRC-34 Merkle leaves
+ * First-class external dApp `IFRC34Escrow.shieldedClaimFromEscrow(...)` prover (`FortSwap v0.8.7`, `SWAP-009`).
+ * Redeems a sender-scoped AMM/Vault escrow claim back into fresh unlinkable FRC-34 Merkle leaves
  * encrypted to the user's own `viewingEk`.
- * B2: `amount` is optional — Honeypot reads `escrowClaimAmount(claimCommitment)` on-chain
- * before proving, and `claimNonceHex` defaults to the deterministic seed-recoverable nonce.
+ * - Checks on-chain `escrowClaimAmount(tag32 fromContract, bytes32 claimCommitment)` (`0xed8940d1`).
+ * - Computes 4-input `claimNf = P(0x46545307, domainSep, claimSecret, fromContractHash, claimCommitment)`.
+ * - Encodes 11-arg `shieldedClaimFromEscrow(tag32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes32,bytes,bytes)` (`0xdf15dee6`).
  */
 export async function buildFrc34ClaimFromEscrowEnvelope(args: {
   network: NetworkConfig;
   account: FortitudeAccount;
   tokenAddress: string;
+  /** Bech32m `fort1...` contract that opened the escrow claim (e.g. `ShieldedAssetVault` address — `SWAP-009`). */
+  fromContract: string;
   /** Optional raw 32-byte claim secret hex; prefer `claimLabel` so dApps never hold secrets. */
   claimSecretHex?: string;
   /** Wallet-local deterministic label used to derive `claimSecret` inside Honeypot RAM. */
   claimLabel?: string;
   /** Optional dApp origin for claim_label namespacing (matches B2 `fort_getClaimCommitment`). */
   origin?: string | null;
+  /** Internal-only opt-in for redeeming pre-scoped saved claims from the encrypted vault (`WALLET-005` B2). */
+  allowInternalPreScoped?: boolean;
   /** Optional 32-byte claim nonce hex; defaults to deterministic seed-recoverable nonce when `claimLabel` is used. */
   claimNonceHex?: string;
-  /** Optional expected amount; if omitted, read on-chain from `escrowClaimAmount(claimCommitment)`. */
+  /** Optional expected amount; if omitted, read on-chain from `escrowClaimAmount(fromContract, claimCommitment)`. */
   amount?: bigint;
   l1Spends: Array<{ note: OwnedShieldedNote; merklePath: NoteMerklePath }>;
   l1AnchorRoot: Uint8Array;
@@ -931,6 +1078,15 @@ export async function buildFrc34ClaimFromEscrowEnvelope(args: {
   claimNonceHex: string;
 }> {
   await ensureFortZkReady();
+  const cleanFromContract = (args.fromContract || "").trim();
+  if (!/^fort1[a-z0-9]{58}$/i.test(cleanFromContract)) {
+    throw new Error(
+      "frc34_claim_from_escrow (v0.8.7) requires a valid Bech32m `from_contract` (fort1...) address that opened the escrow claim."
+    );
+  }
+  const fromContractBytes = decodeFortAddress(cleanFromContract);
+  const fromContractHash = zkPoseidon2HashBytes(fromContractBytes);
+
   const state = await syncFrc34AccountState(args.network, args.tokenAddress, args.account);
   const resolved = await resolveVerifiedCircuit(
     args.network,
@@ -944,149 +1100,176 @@ export async function buildFrc34ClaimFromEscrowEnvelope(args: {
   const DOM_FS_CLAIM_NF = 0x46545307;
   const spendSk = deriveFrcKoalaSpendSk(args.account.spendKey);
   const ownerPk = deriveFrcOwnerPk(spendSk);
-  const domainSep = state.domainSeparator;
-  let claimSecret: Uint8Array;
-  let scopedLabel: string | null = null;
-  if (args.claimLabel && args.claimLabel.trim()) {
-    scopedLabel = namespaceClaimLabel(args.claimLabel.trim(), args.origin);
-    claimSecret = deriveWalletClaimSecret(spendSk, scopedLabel);
-  } else if (args.claimSecretHex && args.claimSecretHex.trim()) {
-    claimSecret = hexToBytes(args.claimSecretHex);
-  } else {
-    throw new Error("frc34_claim_from_escrow requires `claim_label` (recommended) or `claim_secret_hex`.");
-  }
-  const claimNonce =
-    args.claimNonceHex && args.claimNonceHex.trim()
-      ? hexToBytes(args.claimNonceHex)
-      : scopedLabel
-        ? deriveDeterministicClaimNonce(spendSk, domainSep, scopedLabel)
-        : (() => {
-            throw new Error("claim_nonce_hex is required when using raw claim_secret_hex.");
-          })();
-  if (claimNonce.length !== 32) {
-    throw new Error("claim_nonce_hex must be 32 bytes.");
-  }
-  const claimCommitment = zkPoseidon2Sponge(DOM_FS_CLAIM, [domainSep, claimSecret, claimNonce]);
-  const claimNf = zkPoseidon2Sponge(DOM_FS_CLAIM_NF, [domainSep, claimSecret, claimCommitment]);
-
-  // B2: Always check on-chain `escrowClaimAmount(claimCommitment)` before proving so `amount` is optional
-  const claimAmtRet = await callContractRaw(
-    args.network,
-    args.tokenAddress,
-    concatBytes(fip4Selector("escrowClaimAmount(bytes32)"), claimCommitment)
-  );
-  const onchainAmount = claimAmtRet.length >= 16 ? readU128le(claimAmtRet, 0) : 0n;
-  if (onchainAmount <= 0n) {
-    throw new Error(
-      `FRC-34 escrow claim 0x${bytesToHex(claimCommitment).slice(0, 16)}… has zero balance on-chain (not found or already redeemed).`
-    );
-  }
-  if (args.amount !== undefined && args.amount > 0n && args.amount !== onchainAmount) {
-    throw new Error(
-      `Escrow claim amount mismatch: requested ${args.amount.toString()} != on-chain ${onchainAmount.toString()}.`
-    );
-  }
-  const amount = onchainAmount;
-
-  const outTweak0 = randomCanonicalDigest();
-  const outBlind0 = randomCanonicalDigest();
-  const outStealth0 = deriveFrcStealthOwner(ownerPk, outTweak0);
-  const outMtag0 = deriveFrc34MapTag(domainSep, ZERO_32, ZERO_32);
-  const outCm0 = deriveFrc34EntryCommitment(outMtag0, outStealth0, amount, outBlind0);
-
-  const outTweak1 = randomCanonicalDigest();
-  const outBlind1 = randomCanonicalDigest();
-  const outStealth1 = deriveFrcStealthOwner(ownerPk, outTweak1);
-  const outMtag1 = deriveFrc34MapTag(domainSep, ZERO_32, ZERO_32);
-  const outCm1 = deriveFrc34EntryCommitment(outMtag1, outStealth1, 0n, outBlind1);
-
-  const env0 = sealFrc34NoteEnvelope({
-    viewingEk: args.account.viewingEk,
-    tweak: outTweak0,
-    mapId: ZERO_32,
-    slotKey: ZERO_32,
-    blinding: outBlind0,
-    value: amount,
-  });
-  const env1 = sealFrc34NoteEnvelope({
-    viewingEk: args.account.viewingEk,
-    tweak: outTweak1,
-    mapId: ZERO_32,
-    slotKey: ZERO_32,
-    blinding: outBlind1,
-    value: 0n,
-  });
-  const encryptedNotes = concatBytes(env0, env1);
-  const auxHash = zkPoseidon2HashBytes(encryptedNotes);
-
-  const proved = proveForlicaCircuit(resolved.circuit, args.tokenAddress, {
-    privateDigests: {
+  let claimSecret: Uint8Array | null = null;
+  try {
+    const domainSep = state.domainSeparator;
+    let scopedLabel: string | null = null;
+    if (args.claimLabel && args.claimLabel.trim()) {
+      scopedLabel = namespaceClaimLabel(args.claimLabel.trim(), args.origin, {
+        allowInternalPreScoped: args.allowInternalPreScoped,
+      });
+      claimSecret = deriveWalletClaimSecret(spendSk, scopedLabel);
+    } else if (args.claimSecretHex && args.claimSecretHex.trim()) {
+      claimSecret = hexToBytes(args.claimSecretHex);
+    } else {
+      throw new Error("frc34_claim_from_escrow requires `claim_label` (recommended) or `claim_secret_hex`.");
+    }
+    const claimNonce =
+      args.claimNonceHex && args.claimNonceHex.trim()
+        ? hexToBytes(args.claimNonceHex)
+        : scopedLabel
+          ? deriveDeterministicClaimNonce(spendSk, domainSep, scopedLabel)
+          : (() => {
+              throw new Error("claim_nonce_hex is required when using raw claim_secret_hex.");
+            })();
+    if (claimNonce.length !== 32) {
+      throw new Error("claim_nonce_hex must be 32 bytes.");
+    }
+    const claimCommitment = zkPoseidon2Sponge(DOM_FS_CLAIM, [domainSep, claimSecret, claimNonce]);
+    // FortSwap v0.8.7 (`SWAP-009`): 4-input sender-scoped claimNf binding `fromContractHash`
+    const claimNf = zkPoseidon2Sponge(DOM_FS_CLAIM_NF, [
+      domainSep,
       claimSecret,
-      claimNonce,
-      outMap0: ZERO_32,
-      outSlot0: ZERO_32,
-      outStealth0,
-      outBlind0,
-      outMap1: ZERO_32,
-      outSlot1: ZERO_32,
-      outStealth1,
-      outBlind1,
-    },
-    privateU128s: {
-      valOut0: amount,
-      valOut1: 0n,
-    },
-    publicBytes32: {
+      fromContractHash,
+      claimCommitment,
+    ]);
+
+    // Check on-chain `escrowClaimAmount(tag32 fromContract, bytes32 claimCommitment)` (`0xed8940d1`)
+    const claimAmtRet = await callContractRaw(
+      args.network,
+      args.tokenAddress,
+      concatBytes(
+        fip4Selector("escrowClaimAmount(tag32,bytes32)"),
+        fromContractBytes,
+        claimCommitment
+      )
+    );
+    const onchainAmount = claimAmtRet.length >= 16 ? readU128le(claimAmtRet, 0) : 0n;
+    if (onchainAmount <= 0n) {
+      throw new Error(
+        `FRC-34 escrow claim 0x${bytesToHex(claimCommitment).slice(0, 16)}… (from ${cleanFromContract.slice(0, 14)}…) has zero balance on-chain (not found or already redeemed).`
+      );
+    }
+    if (args.amount !== undefined && args.amount > 0n && args.amount !== onchainAmount) {
+      throw new Error(
+        `Escrow claim amount mismatch: requested ${args.amount.toString()} != on-chain ${onchainAmount.toString()}.`
+      );
+    }
+    const amount = onchainAmount;
+
+    const outTweak0 = randomCanonicalDigest();
+    const outBlind0 = randomCanonicalDigest();
+    const outStealth0 = deriveFrcStealthOwner(ownerPk, outTweak0);
+    const outMtag0 = deriveFrc34MapTag(domainSep, ZERO_32, ZERO_32);
+    const outCm0 = deriveFrc34EntryCommitment(outMtag0, outStealth0, amount, outBlind0);
+
+    const outTweak1 = randomCanonicalDigest();
+    const outBlind1 = randomCanonicalDigest();
+    const outStealth1 = deriveFrcStealthOwner(ownerPk, outTweak1);
+    const outMtag1 = deriveFrc34MapTag(domainSep, ZERO_32, ZERO_32);
+    const outCm1 = deriveFrc34EntryCommitment(outMtag1, outStealth1, 0n, outBlind1);
+
+    const env0 = sealFrc34NoteEnvelope({
+      viewingEk: args.account.viewingEk,
+      tweak: outTweak0,
+      mapId: ZERO_32,
+      slotKey: ZERO_32,
+      blinding: outBlind0,
+      value: amount,
+    });
+    const env1 = sealFrc34NoteEnvelope({
+      viewingEk: args.account.viewingEk,
+      tweak: outTweak1,
+      mapId: ZERO_32,
+      slotKey: ZERO_32,
+      blinding: outBlind1,
+      value: 0n,
+    });
+    const encryptedNotes = concatBytes(env0, env1);
+    const auxHash = zkPoseidon2HashBytes(encryptedNotes);
+
+    const proved = proveHoneypotForlicaCircuit(
+      resolved.circuit,
+      args.tokenAddress,
+      {
+        privateDigests: {
+          claimSecret,
+          claimNonce,
+          outMap0: ZERO_32,
+          outSlot0: ZERO_32,
+          outStealth0,
+          outBlind0,
+          outMap1: ZERO_32,
+          outSlot1: ZERO_32,
+          outStealth1,
+          outBlind1,
+        },
+        privateU128s: {
+          valOut0: amount,
+          valOut1: 0n,
+        },
+        publicBytes32: {
+          fromContract: fromContractBytes,
+          fromContractHash,
+          domainSep,
+          claimCommitment,
+          claimNf,
+          outCm0,
+          outCm1,
+          auxHash,
+        },
+        publicU128s: {
+          amount,
+        },
+        zkBlindingSeedHex: bytesToHex(randomCanonicalDigest()),
+      },
+      { chainId: args.chainId, statementVersion: resolved.statementVersion }
+    );
+
+    const sel = fip4Selector(
+      "shieldedClaimFromEscrow(tag32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes32,bytes,bytes)"
+    );
+    const payload = concatBytes(
+      sel,
+      fromContractBytes,
+      fromContractHash,
       domainSep,
       claimCommitment,
       claimNf,
       outCm0,
       outCm1,
+      libU128le(amount),
       auxHash,
-    },
-    publicU128s: {
+      encodeFip4BytesBuf(encryptedNotes),
+      encodeL2Proof(proved.proof)
+    );
+    const gasLimit = Math.min(10_000_000, Math.max(100_000, args.gasLimit ?? 5_000_000));
+    const envelope = buildFortShieldedContractCall({
+      account: args.account,
+      spends: args.l1Spends,
+      contractAddress: args.tokenAddress,
+      payload,
+      fee: fortShieldedCallFee(gasLimit),
+      gasLimit,
+      scoped: false,
+      anchorRoot: args.l1AnchorRoot,
+      chainId: args.chainId,
+      genesisHash: args.genesisHash,
+    });
+
+    return {
+      envelope,
+      verifierIdHex: bytesToHex(proved.verifierId),
+      codeHash: resolved.codeHash ?? "",
       amount,
-    },
-    zkBlindingSeedHex: bytesToHex(randomCanonicalDigest()),
-  });
-
-  const sel = fip4Selector(
-    "shieldedClaimFromEscrow(bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes32,bytes,bytes)"
-  );
-  const payload = concatBytes(
-    sel,
-    domainSep,
-    claimCommitment,
-    claimNf,
-    outCm0,
-    outCm1,
-    libU128le(amount),
-    auxHash,
-    encodeFip4BytesBuf(encryptedNotes),
-    encodeL2Proof(proved.proof)
-  );
-  const gasLimit = Math.min(10_000_000, Math.max(100_000, args.gasLimit ?? 5_000_000));
-  const envelope = buildFortShieldedContractCall({
-    account: args.account,
-    spends: args.l1Spends,
-    contractAddress: args.tokenAddress,
-    payload,
-    fee: fortShieldedCallFee(gasLimit),
-    gasLimit,
-    scoped: false,
-    anchorRoot: args.l1AnchorRoot,
-    chainId: args.chainId,
-    genesisHash: args.genesisHash,
-  });
-
-  return {
-    envelope,
-    verifierIdHex: bytesToHex(proved.verifierId),
-    codeHash: resolved.codeHash ?? "",
-    amount,
-    claimCommitmentHex: bytesToHex(claimCommitment),
-    claimNonceHex: bytesToHex(claimNonce),
-  };
+      claimCommitmentHex: bytesToHex(claimCommitment),
+      claimNonceHex: bytesToHex(claimNonce),
+    };
+  } finally {
+    spendSk.fill(0);
+    ownerPk.fill(0);
+    if (claimSecret) claimSecret.fill(0);
+  }
 }
 
 /**
@@ -1142,239 +1325,257 @@ export async function buildFrc34MintEnvelope(args: {
   // Determine recipient stealth/viewing keys (default: self)
   const ownSpendSk = deriveFrcKoalaSpendSk(args.account.spendKey);
   const ownOwnerPk = deriveFrcOwnerPk(ownSpendSk);
-  let recipientSpendPk = ownOwnerPk;
-  let recipientViewingEk = args.account.viewingEk;
-  if (args.recipientShieldedAddress && args.recipientShieldedAddress.trim()) {
-    const rec = decodeShieldedAddress(args.recipientShieldedAddress.trim());
-    recipientSpendPk = Uint8Array.from(rec.spend_pk);
-    recipientViewingEk = Uint8Array.from(rec.viewing_ek);
-  }
-
-  // Decide between `shieldedMint` (explicit testnet seed or own issuer key) vs `shieldedFaucet`
-  let mode: "shieldedMint" | "shieldedFaucet" = "shieldedMint";
   let minterSk: Uint8Array | null = null;
-  let minterComm: Uint8Array | null = null;
-  let amount = args.amount ?? 0n;
+  let seedBytes: Uint8Array | null = null;
+  try {
+    let recipientSpendPk = ownOwnerPk;
+    let recipientViewingEk = args.account.viewingEk;
+    if (args.recipientShieldedAddress && args.recipientShieldedAddress.trim()) {
+      const rec = decodeShieldedAddress(args.recipientShieldedAddress.trim());
+      recipientSpendPk = Uint8Array.from(rec.spend_pk);
+      recipientViewingEk = Uint8Array.from(rec.viewing_ek);
+    }
 
-  if (hasSeed) {
-    const seedBytes = hexToBytes(args.testnetMinterSeedHex!.trim());
-    if (seedBytes.length !== 32) {
-      throw new Error("testnet_minter_seed_hex must be exactly 32 bytes (64 hex characters).");
-    }
-    minterSk = deriveFrcKoalaSpendSk(seedBytes);
-    minterComm = deriveFrcOwnerPk(minterSk);
-    if (!constantTimeEqual(minterComm, onchainMinterComm)) {
-      throw new Error(
-        `Minter seed mismatch: derived minterCommitment 0x${bytesToHex(minterComm).slice(0, 16)}… does not match on-chain minterCommitment 0x${bytesToHex(onchainMinterComm).slice(0, 16)}….`
-      );
-    }
-    if (amount <= 0n) {
-      throw new Error("frc34_mint requires a positive amount_base_units.");
-    }
-  } else if (constantTimeEqual(ownOwnerPk, onchainMinterComm)) {
-    minterSk = ownSpendSk;
-    minterComm = ownOwnerPk;
-    if (amount <= 0n) {
-      throw new Error("frc34_mint requires a positive amount_base_units.");
-    }
-  } else {
-    // Check if the contract exposes a testnet `shieldedFaucet` with `faucetAmount()`
-    let onchainFaucetAmt = 0n;
-    try {
-      const faRet = await callContractRaw(
-        args.network,
-        args.contractAddress,
-        fip4Selector("faucetAmount()")
-      );
-      if (faRet.length >= 16) onchainFaucetAmt = readU128le(faRet, 0);
-    } catch {
-      onchainFaucetAmt = 0n;
-    }
-    if (onchainFaucetAmt > 0n) {
-      if (amount > 0n && amount !== onchainFaucetAmt) {
+    // Decide between `shieldedMint` (explicit testnet seed or own issuer key) vs `shieldedFaucet`
+    let mode: "shieldedMint" | "shieldedFaucet" = "shieldedMint";
+    let minterComm: Uint8Array | null = null;
+    let amount = args.amount ?? 0n;
+
+    if (hasSeed) {
+      seedBytes = hexToBytes(args.testnetMinterSeedHex!.trim());
+      if (seedBytes.length !== 32) {
+        throw new Error("testnet_minter_seed_hex must be exactly 32 bytes (64 hex characters).");
+      }
+      minterSk = deriveFrcKoalaSpendSk(seedBytes);
+      minterComm = deriveFrcOwnerPk(minterSk);
+      if (!constantTimeEqual(minterComm, onchainMinterComm)) {
         throw new Error(
-          `Contract uses open shieldedFaucet with fixed faucetAmount=${onchainFaucetAmt.toString()}, requested ${amount.toString()}.`
+          `Minter seed mismatch: derived minterCommitment 0x${bytesToHex(minterComm).slice(0, 16)}… does not match on-chain minterCommitment 0x${bytesToHex(onchainMinterComm).slice(0, 16)}….`
         );
       }
-      amount = onchainFaucetAmt;
-      mode = "shieldedFaucet";
+      if (amount <= 0n) {
+        throw new Error("frc34_mint requires a positive amount_base_units.");
+      }
+    } else if (constantTimeEqual(ownOwnerPk, onchainMinterComm)) {
+      minterSk = ownSpendSk;
+      minterComm = ownOwnerPk;
+      if (amount <= 0n) {
+        throw new Error("frc34_mint requires a positive amount_base_units.");
+      }
     } else {
+      // Check if the contract exposes a testnet `shieldedFaucet` with `faucetAmount()`
+      let onchainFaucetAmt = 0n;
+      try {
+        const faRet = await callContractRaw(
+          args.network,
+          args.contractAddress,
+          fip4Selector("faucetAmount()")
+        );
+        if (faRet.length >= 16) onchainFaucetAmt = readU128le(faRet, 0);
+      } catch {
+        onchainFaucetAmt = 0n;
+      }
+      if (onchainFaucetAmt > 0n) {
+        if (amount > 0n && amount !== onchainFaucetAmt) {
+          throw new Error(
+            `Contract uses open shieldedFaucet with fixed faucetAmount=${onchainFaucetAmt.toString()}, requested ${amount.toString()}.`
+          );
+        }
+        amount = onchainFaucetAmt;
+        mode = "shieldedFaucet";
+      } else {
+        throw new Error(
+          "Wallet is not the authorized minter for this FRC-34 token (minterCommitment mismatch), and contract does not expose shieldedFaucet."
+        );
+      }
+    }
+
+    // Enforce maxSupply BEFORE proving (B4 acceptance requirement)
+    if (maxSupply > 0n && totalSupply + amount > maxSupply) {
       throw new Error(
-        "Wallet is not the authorized minter for this FRC-34 token (minterCommitment mismatch), and contract does not expose shieldedFaucet."
+        `Mint rejected before proving: totalSupply (${totalSupply.toString()}) + amount (${amount.toString()}) exceeds maxSupply (${maxSupply.toString()}).`
       );
     }
-  }
 
-  // Enforce maxSupply BEFORE proving (B4 acceptance requirement)
-  if (maxSupply > 0n && totalSupply + amount > maxSupply) {
-    throw new Error(
-      `Mint rejected before proving: totalSupply (${totalSupply.toString()}) + amount (${amount.toString()}) exceeds maxSupply (${maxSupply.toString()}).`
-    );
-  }
+    const outTweak0 = randomCanonicalDigest();
+    const outBlind0 = randomCanonicalDigest();
+    const outStealth0 = deriveFrcStealthOwner(recipientSpendPk, outTweak0);
+    const outMtag0 = deriveFrc34MapTag(domainSep, ZERO_32, ZERO_32);
+    const outCm0 = deriveFrc34EntryCommitment(outMtag0, outStealth0, amount, outBlind0);
 
-  const outTweak0 = randomCanonicalDigest();
-  const outBlind0 = randomCanonicalDigest();
-  const outStealth0 = deriveFrcStealthOwner(recipientSpendPk, outTweak0);
-  const outMtag0 = deriveFrc34MapTag(domainSep, ZERO_32, ZERO_32);
-  const outCm0 = deriveFrc34EntryCommitment(outMtag0, outStealth0, amount, outBlind0);
+    const outTweak1 = randomCanonicalDigest();
+    const outBlind1 = randomCanonicalDigest();
+    const outStealth1 = deriveFrcStealthOwner(recipientSpendPk, outTweak1);
+    const outMtag1 = deriveFrc34MapTag(domainSep, ZERO_32, ZERO_32);
+    const outCm1 = deriveFrc34EntryCommitment(outMtag1, outStealth1, 0n, outBlind1);
 
-  const outTweak1 = randomCanonicalDigest();
-  const outBlind1 = randomCanonicalDigest();
-  const outStealth1 = deriveFrcStealthOwner(recipientSpendPk, outTweak1);
-  const outMtag1 = deriveFrc34MapTag(domainSep, ZERO_32, ZERO_32);
-  const outCm1 = deriveFrc34EntryCommitment(outMtag1, outStealth1, 0n, outBlind1);
+    const env0 = sealFrc34NoteEnvelope({
+      viewingEk: recipientViewingEk,
+      tweak: outTweak0,
+      mapId: ZERO_32,
+      slotKey: ZERO_32,
+      blinding: outBlind0,
+      value: amount,
+    });
+    const env1 = sealFrc34NoteEnvelope({
+      viewingEk: recipientViewingEk,
+      tweak: outTweak1,
+      mapId: ZERO_32,
+      slotKey: ZERO_32,
+      blinding: outBlind1,
+      value: 0n,
+    });
+    const encryptedNotes = concatBytes(env0, env1);
+    const auxHash = zkPoseidon2HashBytes(encryptedNotes);
 
-  const env0 = sealFrc34NoteEnvelope({
-    viewingEk: recipientViewingEk,
-    tweak: outTweak0,
-    mapId: ZERO_32,
-    slotKey: ZERO_32,
-    blinding: outBlind0,
-    value: amount,
-  });
-  const env1 = sealFrc34NoteEnvelope({
-    viewingEk: recipientViewingEk,
-    tweak: outTweak1,
-    mapId: ZERO_32,
-    slotKey: ZERO_32,
-    blinding: outBlind1,
-    value: 0n,
-  });
-  const encryptedNotes = concatBytes(env0, env1);
-  const auxHash = zkPoseidon2HashBytes(encryptedNotes);
+    let payload: Uint8Array;
+    let verifierIdHex: string;
+    let codeHash: string;
 
-  let payload: Uint8Array;
-  let verifierIdHex: string;
-  let codeHash: string;
-
-  if (mode === "shieldedFaucet") {
-    const resolved = await resolveVerifiedCircuit(
-      args.network,
-      args.contractAddress,
-      "shieldedFaucet",
-      undefined,
-      true
-    );
-    const faucetNonce = randomCanonicalDigest();
-    const mintNf = zkPoseidon2Sponge(DOM_FRC34_MINT_NF, [domainSep, faucetNonce]);
-    const proved = proveForlicaCircuit(resolved.circuit, args.contractAddress, {
-      privateDigests: {
-        faucetNonce,
-        outMap0: ZERO_32,
-        outSlot0: ZERO_32,
-        outStealth0,
-        outBlind0,
-        outMap1: ZERO_32,
-        outSlot1: ZERO_32,
-        outStealth1,
-        outBlind1,
-      },
-      privateU128s: {
-        valOut0: amount,
-        valOut1: 0n,
-      },
-      publicBytes32: {
+    if (mode === "shieldedFaucet") {
+      const resolved = await resolveVerifiedCircuit(
+        args.network,
+        args.contractAddress,
+        "shieldedFaucet",
+        undefined,
+        true
+      );
+      const faucetNonce = randomCanonicalDigest();
+      const mintNf = zkPoseidon2Sponge(DOM_FRC34_MINT_NF, [domainSep, faucetNonce]);
+      const proved = proveHoneypotForlicaCircuit(
+        resolved.circuit,
+        args.contractAddress,
+        {
+          privateDigests: {
+            faucetNonce,
+            outMap0: ZERO_32,
+            outSlot0: ZERO_32,
+            outStealth0,
+            outBlind0,
+            outMap1: ZERO_32,
+            outSlot1: ZERO_32,
+            outStealth1,
+            outBlind1,
+          },
+          privateU128s: {
+            valOut0: amount,
+            valOut1: 0n,
+          },
+          publicBytes32: {
+            domainSep,
+            mintNf,
+            outCm0,
+            outCm1,
+            auxHash,
+          },
+          publicU128s: {
+            amount,
+          },
+          zkBlindingSeedHex: bytesToHex(randomCanonicalDigest()),
+        },
+        { chainId: args.chainId, statementVersion: resolved.statementVersion }
+      );
+      const sel = fip4Selector(
+        "shieldedFaucet(bytes32,uint128,bytes32,bytes32,bytes32,bytes32,bytes,bytes)"
+      );
+      payload = concatBytes(
+        sel,
         domainSep,
+        libU128le(amount),
         mintNf,
         outCm0,
         outCm1,
         auxHash,
-      },
-      publicU128s: {
-        amount,
-      },
-      zkBlindingSeedHex: bytesToHex(randomCanonicalDigest()),
-    });
-    const sel = fip4Selector(
-      "shieldedFaucet(bytes32,uint128,bytes32,bytes32,bytes32,bytes32,bytes,bytes)"
-    );
-    payload = concatBytes(
-      sel,
-      domainSep,
-      libU128le(amount),
-      mintNf,
-      outCm0,
-      outCm1,
-      auxHash,
-      encodeFip4BytesBuf(encryptedNotes),
-      encodeL2Proof(proved.proof)
-    );
-    verifierIdHex = bytesToHex(proved.verifierId);
-    codeHash = resolved.codeHash ?? "";
-  } else {
-    const resolved = await resolveVerifiedCircuit(
-      args.network,
-      args.contractAddress,
-      "shieldedMint",
-      FRC34_CIRCUITS,
-      false
-    );
-    const mintNonce = randomCanonicalDigest();
-    const mintNf = deriveFrc34MintNullifier(domainSep, minterSk!, mintNonce);
-    const proved = proveForlicaCircuit(resolved.circuit, args.contractAddress, {
-      privateDigests: {
-        minterSk: minterSk!,
-        mintNonce,
-        outMap0: ZERO_32,
-        outSlot0: ZERO_32,
-        outStealth0,
-        outBlind0,
-        outMap1: ZERO_32,
-        outSlot1: ZERO_32,
-        outStealth1,
-        outBlind1,
-      },
-      privateU128s: {
-        valOut0: amount,
-        valOut1: 0n,
-      },
-      publicBytes32: {
+        encodeFip4BytesBuf(encryptedNotes),
+        encodeL2Proof(proved.proof)
+      );
+      verifierIdHex = bytesToHex(proved.verifierId);
+      codeHash = resolved.codeHash ?? "";
+    } else {
+      const resolved = await resolveVerifiedCircuit(
+        args.network,
+        args.contractAddress,
+        "shieldedMint",
+        FRC34_CIRCUITS,
+        false
+      );
+      const mintNonce = randomCanonicalDigest();
+      const mintNf = deriveFrc34MintNullifier(domainSep, minterSk!, mintNonce);
+      const proved = proveHoneypotForlicaCircuit(
+        resolved.circuit,
+        args.contractAddress,
+        {
+          privateDigests: {
+            minterSk: minterSk!,
+            mintNonce,
+            outMap0: ZERO_32,
+            outSlot0: ZERO_32,
+            outStealth0,
+            outBlind0,
+            outMap1: ZERO_32,
+            outSlot1: ZERO_32,
+            outStealth1,
+            outBlind1,
+          },
+          privateU128s: {
+            valOut0: amount,
+            valOut1: 0n,
+          },
+          publicBytes32: {
+            domainSep,
+            minterComm: minterComm!,
+            mintNf,
+            outCm0,
+            outCm1,
+            auxHash,
+          },
+          publicU128s: {
+            amount,
+          },
+          zkBlindingSeedHex: bytesToHex(randomCanonicalDigest()),
+        },
+        { chainId: args.chainId, statementVersion: resolved.statementVersion }
+      );
+      payload = encodeFrc34ShieldedMint({
         domainSep,
+        amount,
         minterComm: minterComm!,
         mintNf,
         outCm0,
         outCm1,
         auxHash,
-      },
-      publicU128s: {
-        amount,
-      },
-      zkBlindingSeedHex: bytesToHex(randomCanonicalDigest()),
+        encryptedNotes,
+        zkProof: proved.proof,
+      });
+      verifierIdHex = bytesToHex(proved.verifierId);
+      codeHash = resolved.codeHash ?? "";
+    }
+
+    const gasLimit = Math.min(10_000_000, Math.max(100_000, args.gasLimit ?? 5_000_000));
+    const envelope = buildFortShieldedContractCall({
+      account: args.account,
+      spends: args.l1Spends,
+      contractAddress: args.contractAddress,
+      payload,
+      fee: fortShieldedCallFee(gasLimit),
+      gasLimit,
+      scoped: false,
+      anchorRoot: args.l1AnchorRoot,
+      chainId: args.chainId,
+      genesisHash: args.genesisHash,
     });
-    payload = encodeFrc34ShieldedMint({
-      domainSep,
+
+    return {
+      envelope,
+      verifierIdHex,
+      codeHash,
       amount,
-      minterComm: minterComm!,
-      mintNf,
-      outCm0,
-      outCm1,
-      auxHash,
-      encryptedNotes,
-      zkProof: proved.proof,
-    });
-    verifierIdHex = bytesToHex(proved.verifierId);
-    codeHash = resolved.codeHash ?? "";
+      mode,
+    };
+  } finally {
+    ownSpendSk.fill(0);
+    ownOwnerPk.fill(0);
+    if (minterSk && minterSk !== ownSpendSk) minterSk.fill(0);
+    if (seedBytes) seedBytes.fill(0);
   }
-
-  const gasLimit = Math.min(10_000_000, Math.max(100_000, args.gasLimit ?? 5_000_000));
-  const envelope = buildFortShieldedContractCall({
-    account: args.account,
-    spends: args.l1Spends,
-    contractAddress: args.contractAddress,
-    payload,
-    fee: fortShieldedCallFee(gasLimit),
-    gasLimit,
-    scoped: false,
-    anchorRoot: args.l1AnchorRoot,
-    chainId: args.chainId,
-    genesisHash: args.genesisHash,
-  });
-
-  return {
-    envelope,
-    verifierIdHex,
-    codeHash,
-    amount,
-    mode,
-  };
 }

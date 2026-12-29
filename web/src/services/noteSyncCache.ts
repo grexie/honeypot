@@ -18,8 +18,9 @@ import type { OwnedShieldedNote } from "../crypto/fortitude";
 export const NOTE_SYNC_PAGE_LIMIT = 200;
 export const MAX_EPOCH_LEAVES = 1_048_576;
 
-const IDB_NAME = "honeypot-fort-note-sync-v1";
+const IDB_NAME = "honeypot-fort-note-sync-v2";
 const IDB_STORE = "public_commitments";
+const IDB_NULLIFIERS_STORE = "public_nullifiers";
 
 interface PersistedCommitmentsRecord {
   key: string;
@@ -29,19 +30,37 @@ interface PersistedCommitmentsRecord {
   updatedAt: number;
 }
 
+interface PersistedNullifiersRecord {
+  key: string;
+  lastHeight: number;
+  nullifiers: string[];
+  updatedAt: number;
+}
+
 export interface VolatileAccountNoteState {
   epoch: number;
-  lastScannedCursor: number;
-  ownedNotes: Map<number, OwnedShieldedNote>;
+  /** Per-epoch scan cursors so prior epochs remain tracked across note-tree rollovers (`WALLET-015`). */
+  lastScannedCursorByEpoch: Map<number, number>;
+  /** Owned notes keyed by `${noteEpoch}:${leaf_index}` so rollovers never wipe prior-epoch notes! */
+  ownedNotes: Map<string, OwnedShieldedNote & { epoch?: number }>;
   spentNullifiers: Set<string>;
 }
 
 const memoryCommitments = new Map<string, PersistedCommitmentsRecord>();
+const memoryNullifiers = new Map<string, { lastHeight: number; nullifiers: Set<string> }>();
 const volatileAccountState = new Map<string, VolatileAccountNoteState>();
 
 export function chainCacheKey(chainId: number, genesisHash?: string): string {
   const g = (genesisHash ?? "").replace(/^0x/i, "").toLowerCase();
   return `${chainId}:${g || "default"}`;
+}
+
+export function epochCommitmentsCacheKey(
+  chainId: number,
+  genesisHash: string | undefined,
+  epoch: number
+): string {
+  return `${chainCacheKey(chainId, genesisHash)}:e${epoch}`;
 }
 
 export function accountCacheKey(chainId: number, genesisHash: string | undefined, displayId: string): string {
@@ -52,8 +71,15 @@ export function clearVolatileNoteSyncCache(): void {
   for (const state of volatileAccountState.values()) {
     state.ownedNotes.clear();
     state.spentNullifiers.clear();
+    state.lastScannedCursorByEpoch.clear();
   }
   volatileAccountState.clear();
+}
+
+export function clearAllNoteSyncCachesForTests(): void {
+  clearVolatileNoteSyncCache();
+  memoryCommitments.clear();
+  memoryNullifiers.clear();
 }
 
 export function getVolatileAccountNoteState(
@@ -64,14 +90,17 @@ export function getVolatileAccountNoteState(
 ): VolatileAccountNoteState {
   const key = accountCacheKey(chainId, genesisHash, displayId);
   let cur = volatileAccountState.get(key);
-  if (!cur || cur.epoch !== epoch) {
+  if (!cur) {
     cur = {
       epoch,
-      lastScannedCursor: 0,
+      lastScannedCursorByEpoch: new Map(),
       ownedNotes: new Map(),
       spentNullifiers: new Set(),
     };
     volatileAccountState.set(key, cur);
+  } else if (epoch > cur.epoch) {
+    // Advance active epoch WITHOUT clearing prior-epoch ownedNotes (`WALLET-015`)!
+    cur.epoch = epoch;
   }
   return cur;
 }
@@ -80,11 +109,14 @@ function openIdb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") return Promise.resolve(null);
   return new Promise((resolve) => {
     try {
-      const req = indexedDB.open(IDB_NAME, 1);
+      const req = indexedDB.open(IDB_NAME, 2);
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains(IDB_STORE)) {
           db.createObjectStore(IDB_STORE, { keyPath: "key" });
+        }
+        if (!db.objectStoreNames.contains(IDB_NULLIFIERS_STORE)) {
+          db.createObjectStore(IDB_NULLIFIERS_STORE, { keyPath: "key" });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -100,7 +132,7 @@ export async function loadCachedCommitments(
   genesisHash: string | undefined,
   epoch: number
 ): Promise<Uint8Array[]> {
-  const key = chainCacheKey(chainId, genesisHash);
+  const key = epochCommitmentsCacheKey(chainId, genesisHash, epoch);
   const mem = memoryCommitments.get(key);
   if (mem && mem.epoch === epoch) {
     return unpackCommitments(mem.packed, mem.count);
@@ -134,7 +166,7 @@ export async function saveCachedCommitments(
   epoch: number,
   commitments: Uint8Array[]
 ): Promise<void> {
-  const key = chainCacheKey(chainId, genesisHash);
+  const key = epochCommitmentsCacheKey(chainId, genesisHash, epoch);
   const packed = packCommitments(commitments);
   const rec: PersistedCommitmentsRecord = {
     key,
@@ -150,6 +182,69 @@ export async function saveCachedCommitments(
     try {
       const tx = db.transaction(IDB_STORE, "readwrite");
       tx.objectStore(IDB_STORE).put(rec);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+  db.close();
+}
+
+/**
+ * Loads public spent L1 nullifiers synced in bulk from blocks (ZERO private data stored — `WALLET-014`, `Grok WALLET-004`).
+ */
+export async function loadCachedPublicNullifiers(
+  chainId: number,
+  genesisHash: string | undefined
+): Promise<{ lastHeight: number; nullifiers: Set<string> }> {
+  const key = chainCacheKey(chainId, genesisHash);
+  const mem = memoryNullifiers.get(key);
+  if (mem) {
+    return { lastHeight: mem.lastHeight, nullifiers: new Set(mem.nullifiers) };
+  }
+  const db = await openIdb();
+  if (!db) return { lastHeight: 0, nullifiers: new Set() };
+  const rec = await new Promise<PersistedNullifiersRecord | null>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_NULLIFIERS_STORE, "readonly");
+      const req = tx.objectStore(IDB_NULLIFIERS_STORE).get(key);
+      req.onsuccess = () => resolve((req.result as PersistedNullifiersRecord) ?? null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+  db.close();
+  if (!rec || !Array.isArray(rec.nullifiers)) {
+    return { lastHeight: 0, nullifiers: new Set() };
+  }
+  const set = new Set<string>(rec.nullifiers);
+  const lastHeight = Number(rec.lastHeight) || 0;
+  memoryNullifiers.set(key, { lastHeight, nullifiers: set });
+  return { lastHeight, nullifiers: new Set(set) };
+}
+
+export async function saveCachedPublicNullifiers(
+  chainId: number,
+  genesisHash: string | undefined,
+  lastHeight: number,
+  nullifiers: Set<string>
+): Promise<void> {
+  const key = chainCacheKey(chainId, genesisHash);
+  memoryNullifiers.set(key, { lastHeight, nullifiers: new Set(nullifiers) });
+  const db = await openIdb();
+  if (!db) return;
+  const rec: PersistedNullifiersRecord = {
+    key,
+    lastHeight,
+    nullifiers: Array.from(nullifiers),
+    updatedAt: Date.now(),
+  };
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_NULLIFIERS_STORE, "readwrite");
+      tx.objectStore(IDB_NULLIFIERS_STORE).put(rec);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     } catch {

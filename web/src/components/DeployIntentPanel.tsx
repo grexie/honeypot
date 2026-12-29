@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { sha3_256 } from "@noble/hashes/sha3";
 import {
   AlertTriangle,
@@ -32,6 +32,10 @@ import {
   waitForFortitudeTxReceipt,
 } from "../services/rpc";
 import { normalizeGenesisHash, resolveLiveFortitudeIdentity } from "../services/wcGuard";
+import {
+  buildDeployCallbackHeaders,
+  consumeCallbackSecretFromLocation,
+} from "../services/deployCallback";
 
 interface StagedDeployIntent {
   intent_id: string;
@@ -136,7 +140,7 @@ export interface DeployIntentPanelProps {
 
 const PROD_ALLOWED_INTENT_SOURCES = new Set([
   "https://fortscan.grexie.com",
-  "https://fortscan.grexie.dev",
+  "https://fortscan.solid.grexie.com",
 ]);
 
 function isLocalDevHost(): boolean {
@@ -185,6 +189,23 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
     []
   );
   const sourceOrigin = useMemo(() => resolveIntentSource(), []);
+
+  // FORTSCAN-003: Extract 256-bit `#cb=<secret>` from URL hash into module-level RAM cache BEFORE
+  // scrubbing the URL bar so React 18 `<React.StrictMode>` double-renders/remounts never lose it!
+  const cbCacheKey = intentId
+    ? `intent:${intentId}`
+    : bundleId
+      ? `bundle:${bundleId}`
+      : "__current__";
+  const callbackSecretRef = useRef<string | null>(null);
+  useEffect(() => {
+    const secret = consumeCallbackSecretFromLocation(cbCacheKey);
+    if (secret) {
+      callbackSecretRef.current = secret;
+    }
+  }, [cbCacheKey]);
+  const getCallbackSecret = () =>
+    callbackSecretRef.current ?? consumeCallbackSecretFromLocation(cbCacheKey);
 
   const [intent, setIntent] = useState<StagedDeployIntent | null>(null);
   const [bundle, setBundle] = useState<StagedDeployBundle | null>(null);
@@ -335,12 +356,18 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
       }
 
       const fetchSpends = async (needed: bigint) => {
-        const [{ notes, commitments }, fin] = await Promise.all([
+        const [{ notes, commitments, commitmentsByEpoch }, fin] = await Promise.all([
           getFortitudeUnspentNotes(targetNetwork, activeAccount.fortitude!),
           getFortitudeFinalityLatest(targetNetwork),
         ]);
         const chosen = selectFortNotesForSpend(notes, needed);
-        return fetchFortConsistentMerklePaths(targetNetwork, chosen, fin, commitments);
+        return fetchFortConsistentMerklePaths(
+          targetNetwork,
+          chosen,
+          fin,
+          commitments,
+          commitmentsByEpoch
+        );
       };
 
       const reportProgress = async (payload: Record<string, unknown>) => {
@@ -348,7 +375,7 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
           `${sourceOrigin}/api/v1/deploy-bundles/${encodeURIComponent(bundle.bundle_id)}/progress`,
           {
             method: "POST",
-            headers: { "content-type": "application/json", accept: "application/json" },
+            headers: buildDeployCallbackHeaders(getCallbackSecret()),
             body: JSON.stringify(payload),
           }
         );
@@ -387,7 +414,8 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
           }
 
           setStepMsg(`[${idx + 1}/${bundle.steps.length}] Proving deployment for "${s.name}"...`);
-          const fee = fortShieldedDeployFee(wasmBytes.length);
+          // Include +40 byte FORTDEP1 wrapper when creator_only_init is enabled (`WALLET-008`)
+          const fee = fortShieldedDeployFee(wasmBytes.length + (s.creator_only_init ? 40 : 0));
           const { anchorRoot, spends } = await fetchSpends(fee);
           const { tx, contractAddress: predicted } = buildFortShieldedDeploy({
             account: activeAccount.fortitude,
@@ -429,7 +457,11 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
               throw new Error(`Step "${s.id}" init_ref "${refSpec.ref}" has no deployed address.`);
             }
             const rawTag = decodeFortAddress(refAddr);
-            if (refSpec.byte_offset < 4 || refSpec.byte_offset + 32 > initPayload.length) {
+            if (
+              !Number.isInteger(refSpec.byte_offset) ||
+              refSpec.byte_offset < 4 ||
+              refSpec.byte_offset + 32 > initPayload.length
+            ) {
               throw new Error(`Step "${s.id}" init_ref byte_offset ${refSpec.byte_offset} out of bounds.`);
             }
             initPayload.set(rawTag, refSpec.byte_offset);
@@ -480,6 +512,13 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
           if (!refAddr) {
             throw new Error(`Call "${c.id}" call_ref "${refSpec.ref}" not deployed.`);
           }
+          if (
+            !Number.isInteger(refSpec.byte_offset) ||
+            refSpec.byte_offset < 4 ||
+            refSpec.byte_offset + 32 > callPayload.length
+          ) {
+            throw new Error(`Call "${c.id}" call_ref byte_offset ${refSpec.byte_offset} out of bounds.`);
+          }
           callPayload.set(decodeFortAddress(refAddr), refSpec.byte_offset);
         }
         for (const tagSlot of c.scoped_tag_slots || []) {
@@ -488,6 +527,15 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
             : tagSlot.contract_address || "";
           if (!slotContract) {
             throw new Error(`Call "${c.id}" scoped_tag_slot ref "${tagSlot.ref}" not resolved.`);
+          }
+          if (
+            !Number.isInteger(tagSlot.byte_offset) ||
+            tagSlot.byte_offset < 4 ||
+            tagSlot.byte_offset + 32 > callPayload.length
+          ) {
+            throw new Error(
+              `Call "${c.id}" scoped_tag_slot byte_offset ${tagSlot.byte_offset} out of bounds.`
+            );
           }
           const derived = await getFortShieldedContractTag(activeAccount.fortitude, slotContract);
           callPayload.set(derived, tagSlot.byte_offset);
@@ -553,7 +601,7 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
       await ensureFortZkReady();
 
       setStepMsg("Scanning shielded FORT notes...");
-      const [{ notes, commitments }, status, finality] = await Promise.all([
+      const [{ notes, commitments, commitmentsByEpoch }, status, finality] = await Promise.all([
         getFortitudeUnspentNotes(targetNetwork, activeAccount.fortitude),
         getFortitudeStatus(targetNetwork),
         getFortitudeFinalityLatest(targetNetwork),
@@ -572,14 +620,16 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
         }
       }
 
-      const fee = fortShieldedDeployFee(bytecode.length);
+      // Include +40 byte FORTDEP1 wrapper when creator_only_init is enabled (`WALLET-008`)
+      const fee = fortShieldedDeployFee(bytecode.length + (intent.creator_only_init ? 40 : 0));
       const selected = selectFortNotesForSpend(notes, fee);
       setStepMsg("Fetching Merkle note proofs...");
       const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
         targetNetwork,
         selected,
         finality,
-        commitments
+        commitments,
+        commitmentsByEpoch
       );
 
       setStepMsg("Proving Plonky3 KoalaBear ZK-STARK anonymous deployment...");
@@ -624,7 +674,7 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
           `${sourceOrigin}/api/v1/deploy-intents/${encodeURIComponent(intent.intent_id)}/complete`,
           {
             method: "POST",
-            headers: { "content-type": "application/json", accept: "application/json" },
+            headers: buildDeployCallbackHeaders(getCallbackSecret()),
             body: JSON.stringify({
               tx_hash: submitRes.tx_hash,
               contract_address: deployedAddr,
@@ -690,7 +740,7 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
       setInitStepMsg("Initializing post-quantum ZK-STARK prover...");
       await ensureFortZkReady();
       setInitStepMsg("Scanning shielded FORT notes...");
-      const [{ notes, commitments }, status, finality] = await Promise.all([
+      const [{ notes, commitments, commitmentsByEpoch }, status, finality] = await Promise.all([
         getFortitudeUnspentNotes(targetNetwork, activeAccount.fortitude),
         getFortitudeStatus(targetNetwork),
         getFortitudeFinalityLatest(targetNetwork),
@@ -704,7 +754,8 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
         targetNetwork,
         selected,
         finality,
-        commitments
+        commitments,
+        commitmentsByEpoch
       );
       const payload = hexToBytes(cleanInitHex);
       setInitStepMsg("Proving ZK-STARK constructor init call...");
@@ -739,7 +790,7 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
           `${sourceOrigin}/api/v1/deploy-intents/${encodeURIComponent(intent.intent_id)}/complete`,
           {
             method: "POST",
-            headers: { "content-type": "application/json", accept: "application/json" },
+            headers: buildDeployCallbackHeaders(getCallbackSecret()),
             body: JSON.stringify({
               tx_hash: deployResult.txHash,
               contract_address: deployResult.contractAddress,
@@ -881,6 +932,21 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
                           Address: {s.contract_address}
                         </div>
                       )}
+                      {s.init_calldata_hex && (
+                        <div
+                          className="hp-mono"
+                          style={{
+                            fontSize: "0.66rem",
+                            wordBreak: "break-all",
+                            marginTop: 3,
+                            maxHeight: 60,
+                            overflowY: "auto",
+                            opacity: 0.85,
+                          }}
+                        >
+                          Init Calldata: 0x{s.init_calldata_hex.replace(/^0x/i, "")}
+                        </div>
+                      )}
                     </div>
                   ))}
                   {bundle.calls.map((c, idx) => (
@@ -904,14 +970,59 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
                           {c.status}
                         </span>
                       </div>
-                      <div className="hp-muted hp-mono" style={{ fontSize: "0.69rem", marginTop: 2 }}>
+                      <div className="hp-muted hp-mono" style={{ fontSize: "0.69rem", marginTop: 2, wordBreak: "break-all" }}>
                         Target: {c.target_ref ? `ref:${c.target_ref}` : c.target_address}
                         {c.attached_value_base_units
-                          ? ` · ${formatTokenBalance(BigInt(c.attached_value_base_units), 18, 6)} FORT`
+                          ? ` · Attached: ${formatTokenBalance(BigInt(c.attached_value_base_units), 18, 6)} FORT`
                           : ""}
                       </div>
+                      {c.scoped_tag_slots && c.scoped_tag_slots.length > 0 && (
+                        <div className="hp-mono" style={{ fontSize: "0.66rem", marginTop: 2 }}>
+                          Scoped Tag Slots: {c.scoped_tag_slots.map((t) => `@${t.byte_offset}:${t.ref || t.contract_address}`).join(", ")}
+                        </div>
+                      )}
+                      {c.calldata_hex && (
+                        <div
+                          className="hp-mono"
+                          style={{
+                            fontSize: "0.66rem",
+                            wordBreak: "break-all",
+                            marginTop: 3,
+                            maxHeight: 60,
+                            overflowY: "auto",
+                            opacity: 0.85,
+                          }}
+                        >
+                          Calldata: 0x{c.calldata_hex.replace(/^0x/i, "")}
+                        </div>
+                      )}
                     </div>
                   ))}
+                  {(() => {
+                    const totalEst =
+                      bundle.steps.reduce(
+                        (acc, s) =>
+                          acc +
+                          fortShieldedDeployFee(s.code_size + (s.creator_only_init ? 40 : 0)) +
+                          (s.init_calldata_hex
+                            ? fortShieldedCallFee(s.init_gas_limit || 5_000_000)
+                            : 0n),
+                        0n
+                      ) +
+                      bundle.calls.reduce(
+                        (acc, c) =>
+                          acc +
+                          fortShieldedCallFee(c.gas_limit || 5_000_000) +
+                          (c.attached_value_base_units ? BigInt(c.attached_value_base_units) : 0n),
+                        0n
+                      );
+                    return (
+                      <div className="hp-row" style={{ marginTop: 4, fontSize: "0.75rem", fontWeight: 700 }}>
+                        <span>Total Estimated FORT (Fees + Attached Value)</span>
+                        <span className="hp-mono">{formatTokenBalance(totalEst, 18, 6)} FORT</span>
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
 
@@ -1129,6 +1240,28 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
                 </div>
                 {intent.creator_only_init && (
                   <span className="hp-badge green">FORTDEP1 Creator-Locked Init Protected</span>
+                )}
+                {intent.init_calldata_hex && (
+                  <div>
+                    <div className="hp-muted" style={{ fontSize: "0.74rem" }}>
+                      Constructor Init Calldata (Full)
+                    </div>
+                    <div
+                      className="hp-mono"
+                      style={{
+                        fontSize: "0.69rem",
+                        wordBreak: "break-all",
+                        marginTop: 2,
+                        maxHeight: 88,
+                        overflowY: "auto",
+                        padding: "5px 7px",
+                        borderRadius: 5,
+                        background: "rgba(0,0,0,0.18)",
+                      }}
+                    >
+                      0x{intent.init_calldata_hex.replace(/^0x/i, "")}
+                    </div>
+                  </div>
                 )}
               </div>
 

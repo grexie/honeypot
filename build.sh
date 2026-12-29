@@ -16,7 +16,7 @@ echo "==> 1. Building Honeypot web frontend..."
 cd "$ROOT_DIR/web"
 npm run build
 
-EXPECTED_ZK_SHA="571a42f072c5ffaf3dae1c9ad2118d2d467651121d75eaca3908fb322548bdda"
+EXPECTED_ZK_SHA="bc71ac6d9cccfc0d164343a2e22147599f7ed914cbef0d213f78a166ec65961b"
 ACTUAL_ZK_SHA="$(shasum -a 256 "$ROOT_DIR/web/dist/fort_zk.wasm" | awk '{print $1}')"
 if [ "$ACTUAL_ZK_SHA" != "$EXPECTED_ZK_SHA" ]; then
   echo "ERROR: web/dist/fort_zk.wasm SHA-256 mismatch: expected $EXPECTED_ZK_SHA, got $ACTUAL_ZK_SHA" >&2

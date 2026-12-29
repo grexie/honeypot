@@ -1,5 +1,5 @@
 {
-  "compiler": "forc 0.8.4",
+  "compiler": "forc 0.8.7",
   "contract": "FortSwapV2Router",
   "interface_ids": [
     [
@@ -72,6 +72,20 @@
         {
           "name": "",
           "type": "tag32"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "domainSeparator",
+      "signature": "domainSeparator()",
+      "selector": "0x91e6d412",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes32"
         }
       ],
       "mutability": "view"
@@ -262,8 +276,8 @@
     {
       "kind": "shielded_function",
       "name": "depositFRC20WithTagProof",
-      "signature": "depositFRC20WithTagProof(tag32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes)",
-      "selector": "0x28a6675e",
+      "signature": "depositFRC20WithTagProof(tag32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,u64,uint128,bytes)",
+      "selector": "0x335580ab",
       "inputs": [
         {
           "name": "asset",
@@ -282,6 +296,10 @@
           "type": "bytes32"
         },
         {
+          "name": "domainSep",
+          "type": "bytes32"
+        },
+        {
           "name": "routerHash",
           "type": "bytes32"
         },
@@ -296,6 +314,10 @@
         {
           "name": "depositNf",
           "type": "bytes32"
+        },
+        {
+          "name": "expiryMs",
+          "type": "u64"
         },
         {
           "name": "amount",
@@ -824,21 +846,24 @@
   "circuits": [
     {
       "function_name": "depositFRC20WithTagProof",
-      "signature": "depositFRC20WithTagProof(tag32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes)",
-      "selector": "0x28a6675e",
-      "verifier_id": "0x1ad1c282545a687f47493c7512e318a5c1725db23084343fd4c47b9d69ba1bb6",
-      "descriptor_hex": "0x46544c324453303108080100e821fe3ea7c7ae547baa4fb3ad7ae223c2cc4c9ae5b4e17779f09e1656b25f008a765f15a4d4f1376bbbd060fd1055295e05af1f4f9dd162158ea46964a5707e317a1571b36a6377a326521e8348985911734f21bbf6b41f2508c745eba2ba51bb04435f262c9e64341b9119b70d4e12b1703024259e1e0c44fd9a669e544d17013552092d89514f86a3533a6af9152c5e43343d57afab03e5f766122d3ff973bf30cd10fca2030aa732eb420ef49a4771244c7b9e5e0d3a397ac43b29c3d34f27a308300c348179c90ea73ce4505917cf215510aacbf846ac4c5f328f15fc198ed5f201e035f843fbd393587614c615d8f00e1e9da511036ed91a5cb87dff659251324e15e13031c9bbbd2b71bc0d7a56ee7d7dfe9ddd7307d6545a35d6a12a51c1c86416327a4956227307abafaf2cf9419a366d696f430bd09247a3dfc13173d5bc11d326c44ee5dd7179b33118146536d1253387fb2b98f7a4437dbc9217f8b3fa5cb605802cf9af2245a34f7c367b53fa5412aa0719884df676795bc2274a5ae940980da20e6d3abd54969c06302c05562b5d7a161bdc04d675a1a8503c594b6950e1cc2554ff30c374a045ae661753035a38bf7063cff14b46752ef9628ecb27558caae943ef9dc2692c8dd63c8e0b0f788af8245b8865450b7e43e81866997a440b04c42d6533d9418977697a6614210aadca26111a8e2d335128c1183a1e6a35ee5a6b5e5cd52a61c5779f750055d8113abc70227303045d7807934d",
+      "signature": "depositFRC20WithTagProof(tag32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,u64,uint128,bytes)",
+      "selector": "0x335580ab",
+      "verifier_id": "0x082d2c826ac9175d311f6ed76e3455baa3f59ae17dda478396d062aece75c693",
+      "descriptor_hex": "0x46544c3244533031080b0100c54bf10bfe03435550444d9ebcdeeb0164851bc1555afa89787e3ecd3b6326eef190035fcb0dde3856a571212ddcc01b598202211f7a51759e9df868545d154bee0923475f19a73de0894e679e9c4b0eba2cce5418836e39f1dbc0381f099356ff21bd382e6bdd6263b73207b39ecb4be3e53d61171056670a926270cf2a567721bd9a54d255792910c6eb4dabfc776a17d1985d6df01c77815c1f3f1785057c0b76f249222efc069c7c4c50314973593f1f6609bad2ff7348989c008918d97c487b2964adb7a83ad8667b2da1e7895d5d63037991341802a85efc01d79203460e4fa1747ae6b6507627f5304fd6014cb421405c7d8b9a03821b176a09ce4c21e35a846019110601813678003fa928072c218a1edc24d13fb2cb032835fc591cafe24b3f65bc6d452294a82c37d0545b7922a82a34d8411c11271e4e0f2d77114311101f24e8c8253219630cd837b6465d1b13132ccd7732baa0176adcdc3970816b2168633d3e00ddede37b0ba69d03a2e9da7b98a4775b06bedb7a42f5af007af89a47ddaf3e485369466bccb6ff2f7609146e7c217532cdf3764e4ecefd142deeec443ff9e20326c0400a14c78f1d934241666876b51b0eab784a85471e6caa3b2832c57f0d4e5fa54e66b9adbb5ad1dad65e89373d44337e8c74231fdd33e25af14bb189de37c293305862021f7a8a112742e0641334920cbc1e36ff5a220af8ac5feb65c3467fd41435ab128b5cda3e73592c741d604599d713e3280f35",
       "log_rows": 8,
       "proof_weight": 1,
-      "num_public_blocks": 8,
+      "num_public_blocks": 11,
       "public_bindings": [
         "digest:assetHash",
         "digest:zeroSalt",
         "digest:tokenOwnerTag",
         "digest:depositNf",
+        "digest:domainSep",
         "digest:depositNonce",
+        "hashed32:asset",
         "digest:routerHash",
         "digest:beneficiaryHash",
+        "u64:expiryMs",
         "u128:amount"
       ],
       "private_params": [

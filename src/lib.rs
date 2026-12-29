@@ -1,4 +1,5 @@
-#![no_std]
+#![cfg_attr(target_arch = "wasm32", no_std)]
+#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 //! Honeypot — "A pot to store your honey"
 //! Ultra-compact `#![no_std]` closed-source Solid Hosted WASI Preview 2 server (zero `core::fmt`).
@@ -9,67 +10,423 @@ use alloc::alloc::{GlobalAlloc, Layout};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+#[cfg(target_arch = "wasm32")]
 use wasi::clocks::wall_clock;
+#[cfg(target_arch = "wasm32")]
 use wasi::filesystem::preopens;
+#[cfg(target_arch = "wasm32")]
 use wasi::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
+#[cfg(target_arch = "wasm32")]
 use wasi::http::outgoing_handler;
+#[cfg(target_arch = "wasm32")]
 use wasi::http::types::{
     Fields, IncomingRequest, Method, OutgoingBody, OutgoingRequest, OutgoingResponse,
     ResponseOutparam, Scheme,
 };
+#[cfg(target_arch = "wasm32")]
 use wasi::io::streams::StreamError;
+#[cfg(target_arch = "wasm32")]
 use wasi::random::random as wasi_random;
 
 mod mcp;
 
+#[cfg(target_arch = "wasm32")]
 wit_bindgen::generate!({
     path: "wit/db.wit",
     world: "db-host",
 });
 
+#[cfg(target_arch = "wasm32")]
 use solid::db::store as db;
 
-struct BumpAlloc<const N: usize> {
-    heap: UnsafeCell<[u8; N]>,
-    offset: UnsafeCell<usize>,
-}
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod db {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
 
-unsafe impl<const N: usize> Sync for BumpAlloc<N> {}
-
-impl<const N: usize> BumpAlloc<N> {
-    #[inline]
-    unsafe fn reset(&self) {
-        *self.offset.get() = 0;
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct KeyValue {
+        pub pk: String,
+        pub sk: Option<String>,
     }
-}
 
-unsafe impl<const N: usize> GlobalAlloc for BumpAlloc<N> {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let off = &mut *self.offset.get();
-        let align = layout.align().max(8);
-        let start = (*off + align - 1) & !(align - 1);
-        let end = start.saturating_add(layout.size());
-        if end > N {
-            return core::ptr::null_mut();
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Item {
+        pub pk: String,
+        pub sk: Option<String>,
+        pub attributes_json: String,
+    }
+
+    #[derive(Clone, Debug)]
+    pub enum WriteOp {
+        Put(Item),
+        Delete(KeyValue),
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct TransactItem {
+        pub table: String,
+        pub op: WriteOp,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct QueryPageRequest {
+        pub table: String,
+        pub pk: String,
+        pub sk_prefix: Option<String>,
+        pub after_sk: Option<String>,
+        pub limit: Option<u32>,
+        pub consistent_read: bool,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct QueryPageResult {
+        pub items: Vec<Item>,
+        pub scanned_bytes: u64,
+        pub next_sk: Option<String>,
+    }
+
+    type StoreMap = BTreeMap<(String, String, String), String>;
+
+    std::thread_local! {
+        static MOCK_DB: RefCell<StoreMap> = RefCell::new(BTreeMap::new());
+    }
+
+    pub fn mock_clear() {
+        MOCK_DB.with(|m| m.borrow_mut().clear());
+    }
+
+    pub fn get_item(table: &str, key: &KeyValue, _consistent: bool) -> Result<Option<Item>, String> {
+        let sk_s = key.sk.clone().unwrap_or_default();
+        MOCK_DB.with(|m| {
+            let map = m.borrow();
+            Ok(map
+                .get(&(table.to_string(), key.pk.clone(), sk_s))
+                .map(|attrs| Item {
+                    pk: key.pk.clone(),
+                    sk: key.sk.clone(),
+                    attributes_json: attrs.clone(),
+                }))
+        })
+    }
+
+    pub fn put_item(table: &str, item: &Item) -> Result<(), String> {
+        let sk_s = item.sk.clone().unwrap_or_default();
+        MOCK_DB.with(|m| {
+            m.borrow_mut().insert(
+                (table.to_string(), item.pk.clone(), sk_s),
+                item.attributes_json.clone(),
+            );
+        });
+        Ok(())
+    }
+
+    pub fn delete_item(table: &str, key: &KeyValue) -> Result<(), String> {
+        let sk_s = key.sk.clone().unwrap_or_default();
+        MOCK_DB.with(|m| {
+            m.borrow_mut()
+                .remove(&(table.to_string(), key.pk.clone(), sk_s));
+        });
+        Ok(())
+    }
+
+    pub fn query_page(req: &QueryPageRequest) -> Result<QueryPageResult, String> {
+        MOCK_DB.with(|m| {
+            let map = m.borrow();
+            let mut items = Vec::new();
+            let limit = req.limit.unwrap_or(100) as usize;
+            let mut next_sk = None;
+            for ((t, pk, sk), attrs) in map.iter() {
+                if t != &req.table || pk != &req.pk {
+                    continue;
+                }
+                if let Some(ref pfx) = req.sk_prefix {
+                    if !sk.starts_with(pfx.as_str()) {
+                        continue;
+                    }
+                }
+                if let Some(ref after) = req.after_sk {
+                    if sk.as_str() <= after.as_str() {
+                        continue;
+                    }
+                }
+                if items.len() >= limit {
+                    next_sk = items.last().and_then(|it: &Item| it.sk.clone());
+                    break;
+                }
+                items.push(Item {
+                    pk: pk.clone(),
+                    sk: if sk.is_empty() { None } else { Some(sk.clone()) },
+                    attributes_json: attrs.clone(),
+                });
+            }
+            Ok(QueryPageResult {
+                items,
+                scanned_bytes: 0,
+                next_sk,
+            })
+        })
+    }
+
+    pub fn transact_write(ops: &[TransactItem]) -> Result<(), String> {
+        for ti in ops {
+            match &ti.op {
+                WriteOp::Put(it) => put_item(&ti.table, it)?,
+                WriteOp::Delete(k) => delete_item(&ti.table, k)?,
+            }
         }
-        *off = end;
-        (*self.heap.get()).as_mut_ptr().add(start)
+        Ok(())
     }
-
-    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
 }
 
-#[global_allocator]
-static ALLOC: BumpAlloc<{ 12 * 1024 * 1024 }> = BumpAlloc {
-    heap: UnsafeCell::new([0u8; 12 * 1024 * 1024]),
-    offset: UnsafeCell::new(0),
-};
+/// Freeing address-ordered coalescing allocator over a fixed static heap (`WALLET-013`).
+/// Eliminates the single-request OOM trap of `BumpAlloc` when streaming multi-MiB HTTP
+/// requests/responses while remaining 100% `#![no_std]` with zero external dependencies.
+#[repr(C, align(16))]
+struct AlignedBuf<const N: usize>([u8; N]);
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FreeNode {
+    size: u64,
+    next: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AllocMeta {
+    block_start: u64,
+    block_size: u64,
+}
+
+const ALLOC_NO_NEXT: u64 = u64::MAX;
+const ALLOC_HDR_SIZE: usize = 16;
+const ALLOC_MIN_SPLIT: usize = 32;
+
+pub struct FreeListAlloc<const N: usize> {
+    heap: UnsafeCell<AlignedBuf<N>>,
+    head: UnsafeCell<u64>,
+    initialized: UnsafeCell<bool>,
+}
+
+unsafe impl<const N: usize> Sync for FreeListAlloc<N> {}
+
+impl<const N: usize> FreeListAlloc<N> {
+    pub const fn new() -> Self {
+        Self {
+            heap: UnsafeCell::new(AlignedBuf([0u8; N])),
+            head: UnsafeCell::new(0),
+            initialized: UnsafeCell::new(false),
+        }
+    }
+
+    #[inline]
+    unsafe fn base(&self) -> *mut u8 {
+        (*self.heap.get()).0.as_mut_ptr()
+    }
+
+    #[inline]
+    unsafe fn read_node(&self, off: usize) -> FreeNode {
+        core::ptr::read_unaligned(self.base().add(off) as *const FreeNode)
+    }
+
+    #[inline]
+    unsafe fn write_node(&self, off: usize, node: FreeNode) {
+        core::ptr::write_unaligned(self.base().add(off) as *mut FreeNode, node);
+    }
+
+    #[inline]
+    unsafe fn ensure_init(&self) {
+        if !*self.initialized.get() {
+            self.reset();
+        }
+    }
+
+    #[inline]
+    pub unsafe fn reset(&self) {
+        let usable = N & !15usize;
+        if usable >= ALLOC_MIN_SPLIT {
+            self.write_node(
+                0,
+                FreeNode {
+                    size: usable as u64,
+                    next: ALLOC_NO_NEXT,
+                },
+            );
+            *self.head.get() = 0;
+        } else {
+            *self.head.get() = ALLOC_NO_NEXT;
+        }
+        *self.initialized.get() = true;
+    }
+}
+
+unsafe impl<const N: usize> GlobalAlloc for FreeListAlloc<N> {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        self.ensure_init();
+        let req_size = layout.size().max(1);
+        let align = layout.align().max(ALLOC_HDR_SIZE);
+        let base_addr = self.base() as usize;
+
+        let mut prev: u64 = ALLOC_NO_NEXT;
+        let mut cur: u64 = *self.head.get();
+
+        while cur != ALLOC_NO_NEXT {
+            let cur_off = cur as usize;
+            let node = self.read_node(cur_off);
+            let bsize = node.size as usize;
+
+            let min_user_addr = match base_addr.checked_add(cur_off).and_then(|a| a.checked_add(ALLOC_HDR_SIZE)) {
+                Some(a) => a,
+                None => return core::ptr::null_mut(),
+            };
+            let rem = min_user_addr % align;
+            let aligned_user_addr = if rem == 0 {
+                min_user_addr
+            } else {
+                match min_user_addr.checked_add(align - rem) {
+                    Some(a) => a,
+                    None => return core::ptr::null_mut(),
+                }
+            };
+            let user_off = aligned_user_addr - base_addr;
+            let raw_end = match user_off.checked_add(req_size) {
+                Some(e) => e,
+                None => return core::ptr::null_mut(),
+            };
+            let end_off = match raw_end.checked_add(15) {
+                Some(v) => v & !15usize,
+                None => return core::ptr::null_mut(),
+            };
+            let needed = end_off - cur_off;
+
+            if bsize >= needed {
+                let leftover = bsize - needed;
+                let (alloc_size, next_after_prev) = if leftover >= ALLOC_MIN_SPLIT {
+                    let split_off = cur_off + needed;
+                    self.write_node(
+                        split_off,
+                        FreeNode {
+                            size: leftover as u64,
+                            next: node.next,
+                        },
+                    );
+                    (needed, split_off as u64)
+                } else {
+                    (bsize, node.next)
+                };
+
+                if prev == ALLOC_NO_NEXT {
+                    *self.head.get() = next_after_prev;
+                } else {
+                    let mut pnode = self.read_node(prev as usize);
+                    pnode.next = next_after_prev;
+                    self.write_node(prev as usize, pnode);
+                }
+
+                let meta_off = user_off - ALLOC_HDR_SIZE;
+                core::ptr::write_unaligned(
+                    self.base().add(meta_off) as *mut AllocMeta,
+                    AllocMeta {
+                        block_start: cur_off as u64,
+                        block_size: alloc_size as u64,
+                    },
+                );
+                return self.base().add(user_off);
+            }
+
+            prev = cur;
+            cur = node.next;
+        }
+        core::ptr::null_mut()
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+        if ptr.is_null() {
+            return;
+        }
+        let base_addr = self.base() as usize;
+        let ptr_addr = ptr as usize;
+        if ptr_addr < base_addr + ALLOC_HDR_SIZE || ptr_addr >= base_addr + N {
+            return;
+        }
+        let meta = core::ptr::read_unaligned(ptr.sub(ALLOC_HDR_SIZE) as *const AllocMeta);
+        let blk_start = meta.block_start as usize;
+        let blk_size = meta.block_size as usize;
+        if blk_size < ALLOC_HDR_SIZE || blk_start + blk_size > N {
+            return;
+        }
+
+        let mut prev: u64 = ALLOC_NO_NEXT;
+        let mut cur: u64 = *self.head.get();
+        while cur != ALLOC_NO_NEXT && (cur as usize) < blk_start {
+            prev = cur;
+            cur = self.read_node(cur as usize).next;
+        }
+
+        // Coalesce with `cur` (next free block) if immediately adjacent
+        let mut new_start = blk_start;
+        let mut new_size = blk_size;
+        let mut new_next = cur;
+
+        if cur != ALLOC_NO_NEXT && new_start + new_size == cur as usize {
+            let cnode = self.read_node(cur as usize);
+            new_size += cnode.size as usize;
+            new_next = cnode.next;
+        }
+
+        // Coalesce with `prev` if immediately adjacent
+        if prev != ALLOC_NO_NEXT {
+            let p_off = prev as usize;
+            let pnode = self.read_node(p_off);
+            if p_off + (pnode.size as usize) == new_start {
+                new_start = p_off;
+                new_size += pnode.size as usize;
+                self.write_node(
+                    new_start,
+                    FreeNode {
+                        size: new_size as u64,
+                        next: new_next,
+                    },
+                );
+                return;
+            }
+            self.write_node(
+                new_start,
+                FreeNode {
+                    size: new_size as u64,
+                    next: new_next,
+                },
+            );
+            let mut updated_prev = pnode;
+            updated_prev.next = new_start as u64;
+            self.write_node(p_off, updated_prev);
+        } else {
+            self.write_node(
+                new_start,
+                FreeNode {
+                    size: new_size as u64,
+                    next: new_next,
+                },
+            );
+            *self.head.get() = new_start as u64;
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[global_allocator]
+static ALLOC: FreeListAlloc<{ 12 * 1024 * 1024 }> = FreeListAlloc::new();
+
+#[cfg(target_arch = "wasm32")]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     core::arch::wasm32::unreachable()
 }
 
+#[cfg(target_arch = "wasm32")]
 #[no_mangle]
 pub unsafe extern "C" fn cabi_realloc(
     old_ptr: *mut u8,
@@ -90,6 +447,7 @@ pub unsafe extern "C" fn cabi_realloc(
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 #[allow(suspicious_runtime_symbol_definitions)]
 #[no_mangle]
 pub unsafe extern "C" fn memcmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
@@ -104,6 +462,7 @@ pub unsafe extern "C" fn memcmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
 }
 
 const INDEX_HTML: &[u8] = include_bytes!("../web/dist/index.html");
+#[cfg(target_arch = "wasm32")]
 include!(concat!(env!("OUT_DIR"), "/embedded_dist.rs"));
 const FORTITUDE_DEFAULT_RPC: &str = "https://rpc.testnet-maranaia.fortitude.grexie.com";
 const TABLE_VAULTS: &str = "honeypot_vaults";
@@ -115,13 +474,22 @@ const MAX_SESSION_BODY: usize = 4 * 1024;
 const MAX_WC_BODY: usize = 256 * 1024;
 const MAX_WC_CIPHERTEXT: usize = 240 * 1024;
 const MAX_STATIC_RESP: usize = 3_000_000;
-const MAX_RPC_RESP: usize = 4 * 1024 * 1024;
+const MAX_RPC_RESP: usize = 3 * 1024 * 1024;
 const MAX_ICON_RESP: usize = 262_144;
+const MAX_SESSION_SLIDE_SECS: u64 = 3600; // 60 min max inactivity TTL
+const MAX_SESSION_ABS_TTL_MS: u64 = 8 * 3_600 * 1000; // 8-hour hard absolute lifetime (WALLET-012)
+const WC_MSG_TTL_MS: u64 = 10 * 60 * 1000; // 10-minute relay message TTL (WALLET-016)
+const MAX_WC_MESSAGES_PER_TOPIC: usize = 64;
+const MAX_WC_PUBLISH_PER_MIN: u64 = 60;
+const MAX_WC_GLOBAL_PUBLISH_PER_MIN: u64 = 600;
 
+#[cfg(target_arch = "wasm32")]
 struct HoneypotServer;
 
+#[cfg(target_arch = "wasm32")]
 wasi::http::proxy::export!(HoneypotServer);
 
+#[cfg(target_arch = "wasm32")]
 impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
     fn handle(request: IncomingRequest, response_out: ResponseOutparam) {
         unsafe { ALLOC.reset() };
@@ -136,7 +504,7 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 200,
                 "application/json; charset=utf-8",
                 "no-store",
-                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"1.3.0","fortitude_protocol":"v0.8.3-koalabear-v14","closed_source":true,"runtime":"solid-hosted-wasip2"}"#,
+                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"0.8.7","fortitude_protocol":"v0.8.7-koalabear-v14","closed_source":true,"runtime":"solid-hosted-wasip2"}"#,
                 false,
             );
             return;
@@ -167,7 +535,7 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
             }
             if matches!(method, Method::Get) {
                 if let Some(addr) = path.strip_prefix("/api/fortscan/sources/") {
-                    handle_fortscan_sources_proxy(addr, response_out);
+                    handle_fortscan_sources_proxy(addr, &raw_path, response_out);
                     return;
                 }
             }
@@ -191,6 +559,10 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                     return;
                 }
             };
+            if matches!(method, Method::Post) && path == "/api/fortitude" {
+                handle_fortitude_rpc_bytes(&body, response_out);
+                return;
+            }
             let Ok(body_str) = core::str::from_utf8(&body) else {
                 if is_wc_relay_path(path) {
                     send_wc_err(response_out, 400, "invalid utf-8 body");
@@ -251,6 +623,7 @@ fn is_allowed_static_extension(path: &str) -> bool {
         || path.ends_with(".ttf")
 }
 
+#[cfg(target_arch = "wasm32")]
 fn read_embedded_public_file(rel_path: &str) -> Option<Vec<u8>> {
     let dirs = preopens::get_directories();
     for (dir, mount_path) in dirs {
@@ -299,6 +672,7 @@ fn read_embedded_public_file(rel_path: &str) -> Option<Vec<u8>> {
     None
 }
 
+#[cfg(target_arch = "wasm32")]
 fn serve_static(
     path: &str,
     is_head: bool,
@@ -317,7 +691,7 @@ fn serve_static(
     }
     let trimmed = path.trim_start_matches('/').trim_end_matches('/');
     if trimmed.is_empty() || trimmed == "index.html" || !trimmed.contains('.') {
-        send_bytes(out, 200, "text/html; charset=utf-8", "no-cache", INDEX_HTML, is_head);
+        send_html_for_path(out, path, 200, "no-cache", INDEX_HTML, is_head);
         return;
     }
     if !trimmed
@@ -417,6 +791,27 @@ fn ct_eq_ascii_hex(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// Exact-case constant-time byte comparison (used for case-sensitive Base64URL PKCE S256 — `WALLET-009`).
+pub(crate) fn ct_eq_bytes(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..ab.len() {
+        diff |= ab[i] ^ bb[i];
+    }
+    diff == 0
+}
+
+fn json_err_body(msg: &str) -> String {
+    let mut body = String::from(r#"{"error":""#);
+    push_json_escaped(&mut body, msg);
+    body.push_str(r#""}"#);
+    body
+}
+
 fn verify_vault_auth(stored_doc: &str, auth_token: Option<&str>) -> Result<bool, &'static str> {
     let Some(stored_hash) = json_get_str(stored_doc, "authHash") else {
         return Err("corrupt vault auth record");
@@ -495,38 +890,36 @@ fn verify_index_overwrite_auth(
     Ok(false)
 }
 
-fn handle_vault_put(body: &str, out: ResponseOutparam) {
+pub(crate) fn vault_put_inner(body: &str) -> (u16, String) {
     let Some(vault_id) = json_get_str(body, "vaultId") else {
-        send_err(out, 400, "missing vaultId");
-        return;
+        return (400, json_err_body("missing vaultId"));
     };
     let Some(auth_hash) = json_get_str(body, "authHash") else {
-        send_err(out, 400, "missing authHash");
-        return;
+        return (400, json_err_body("missing authHash"));
     };
     let Some(envelope_raw) = json_get_raw(body, "envelope") else {
-        send_err(out, 400, "missing envelope");
-        return;
+        return (400, json_err_body("missing envelope"));
     };
     if !validate_id(&vault_id, 128) || !is_valid_sha256_hex(&auth_hash) {
-        send_err(out, 400, "invalid vaultId or authHash");
-        return;
+        return (400, json_err_body("invalid vaultId or authHash"));
     }
     if !is_valid_json_object(envelope_raw) {
-        send_err(out, 400, "invalid envelope json");
-        return;
+        return (400, json_err_body("invalid envelope json"));
     }
 
     let cred_id = json_get_str(body, "credentialId");
     let seed_fp = json_get_str(body, "seedFingerprint");
+    if let Some(fp) = seed_fp.as_deref() {
+        if !validate_id(fp, 128) {
+            return (400, json_err_body("invalid seedFingerprint"));
+        }
+    }
     let Some(auth_token) = json_get_str(body, "authToken").filter(|t| !t.is_empty()) else {
-        send_err(out, 401, "missing authToken");
-        return;
+        return (401, json_err_body("missing authToken"));
     };
     // Always bind authToken to authHash on BOTH initial creation and updates ([HP-02]).
     if !ct_eq_ascii_hex(&sha256_hex(auth_token.as_bytes()), &auth_hash) {
-        send_err(out, 403, "authToken does not match authHash");
-        return;
+        return (403, json_err_body("authToken does not match authHash"));
     }
     let prev_auth_token = json_get_str(body, "previousAuthToken");
     let updated_at = json_get_u64(body, "updatedAt").unwrap_or(0);
@@ -535,46 +928,38 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
     let key = db::KeyValue { pk: pk.clone(), sk: Some("LATEST".to_string()) };
 
     let mut old_cred_id: Option<String> = None;
-    let mut old_seed_fp: Option<String> = None;
     match db::get_item(TABLE_VAULTS, &key, true) {
         Ok(Some(existing)) => {
             let ok_cur = match verify_vault_auth(&existing.attributes_json, Some(&auth_token)) {
                 Ok(v) => v,
-                Err(msg) => {
-                    send_err(out, 403, msg);
-                    return;
-                }
+                Err(msg) => return (403, json_err_body(msg)),
             };
             let ok_prev = if !ok_cur && prev_auth_token.is_some() {
                 match verify_vault_auth(&existing.attributes_json, prev_auth_token.as_deref()) {
                     Ok(v) => v,
-                    Err(msg) => {
-                        send_err(out, 403, msg);
-                        return;
-                    }
+                    Err(msg) => return (403, json_err_body(msg)),
                 }
             } else {
                 false
             };
             if !ok_cur && !ok_prev {
-                send_err(out, 403, "vault auth verification failed");
-                return;
+                return (403, json_err_body("vault auth verification failed"));
+            }
+            // Enforce monotonic `updatedAt` CAS check so stale tabs never silently clobber newer claims (`WALLET-012`).
+            let existing_updated_at = json_get_u64(&existing.attributes_json, "updatedAt").unwrap_or(0);
+            if existing_updated_at > 0 && updated_at <= existing_updated_at {
+                return (409, json_err_body("stale vault update: refresh before saving"));
             }
             old_cred_id = json_get_str(&existing.attributes_json, "credentialId");
-            old_seed_fp = json_get_str(&existing.attributes_json, "seedFingerprint");
         }
         Ok(None) => {}
-        Err(_) => {
-            send_err(out, 500, "vault storage error");
-            return;
-        }
+        Err(_) => return (500, json_err_body("vault storage error")),
     }
 
     let mut cred_idx_already_bound = false;
     if let Some(cid) = cred_id.as_deref() {
         if !validate_id(cid, 256) {
-            send_err(out, 400, "invalid credentialId");
-            return;
+            return (400, json_err_body("invalid credentialId"));
         }
         match verify_index_overwrite_auth(
             prefixed("CRED#", cid),
@@ -583,33 +968,13 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
             prev_auth_token.as_deref(),
         ) {
             Ok(already) => cred_idx_already_bound = already,
-            Err((st, msg)) => {
-                send_err(out, st, msg);
-                return;
-            }
+            Err((st, msg)) => return (st, json_err_body(msg)),
         }
     }
 
-    let mut fp_idx_already_bound = false;
-    if let Some(fp) = seed_fp.as_deref() {
-        if !validate_id(fp, 128) {
-            send_err(out, 400, "invalid seedFingerprint");
-            return;
-        }
-        match verify_index_overwrite_auth(
-            prefixed("SEEDFP#", fp),
-            &vault_id,
-            Some(&auth_token),
-            prev_auth_token.as_deref(),
-        ) {
-            Ok(already) => fp_idx_already_bound = already,
-            Err((st, msg)) => {
-                send_err(out, st, msg);
-                return;
-            }
-        }
-    }
-
+    // NOTE (`WALLET-010`): Never enforce global `SEEDFP#` exclusivity or write `SEEDFP#` locks,
+    // so users who lose a Passkey and restore their 24-word seed with a fresh Passkey can always
+    // back up their new vault without hitting permanent 403 `index already bound to another vault`.
     let mut doc = String::from(r#"{"vaultId":""#);
     push_json_escaped(&mut doc, &vault_id);
     doc.push_str(r#"","credentialId":"#);
@@ -636,17 +1001,13 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
         attributes_json: doc,
     };
 
-    // Only touch CRED# / SEEDFP# index rows when they are missing, changed, or rotated.
-    // On routine vault updates (accounts, names, tokens, activeAccountId), index bindings
-    // are unchanged, so a single 1x-WCU put_item avoids Starter tier's 10 WCU burst ceiling
-    // that 2x-WCU multi-item transact_write hits above ~3 KiB.
-    let mut extra_ops: Vec<db::WriteOp> = Vec::with_capacity(4);
+    let mut extra_ops: Vec<db::WriteOp> = Vec::with_capacity(2);
     if let Some(cid) = cred_id.as_deref() {
         if !cred_idx_already_bound {
             extra_ops.push(db::WriteOp::Put(db::Item {
                 pk: prefixed("CRED#", cid),
                 sk: Some("VAULT".to_string()),
-                attributes_json: idx_doc.clone(),
+                attributes_json: idx_doc,
             }));
         }
     }
@@ -664,38 +1025,12 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
         }
     }
 
-    if let Some(fp) = seed_fp.as_deref() {
-        if !fp_idx_already_bound {
-            extra_ops.push(db::WriteOp::Put(db::Item {
-                pk: prefixed("SEEDFP#", fp),
-                sk: Some("VAULT".to_string()),
-                attributes_json: idx_doc,
-            }));
-        }
-    }
-    if let Some(prev_fp) = old_seed_fp.as_deref() {
-        if seed_fp.as_deref() != Some(prev_fp) && validate_id(prev_fp, 128) {
-            let old_idx_key = db::KeyValue {
-                pk: prefixed("SEEDFP#", prev_fp),
-                sk: Some("VAULT".to_string()),
-            };
-            if let Ok(Some(item)) = db::get_item(TABLE_VAULTS, &old_idx_key, true) {
-                if json_get_str(&item.attributes_json, "vaultId").as_deref() == Some(vault_id.as_str()) {
-                    extra_ops.push(db::WriteOp::Delete(old_idx_key));
-                }
-            }
-        }
-    }
-
     if extra_ops.is_empty() {
         if let Err(err) = db::put_item(TABLE_VAULTS, &vault_item) {
             let (st, msg) = db_write_err_response(&err);
-            send_err(out, st, msg);
-            return;
+            return (st, json_err_body(msg));
         }
     } else {
-        // Estimate DynamoDB TransactWriteItems 2x WCU cost; stay atomic whenever <= 10 WCU,
-        // and fall back to sequential 1x put_item/delete_item when rebinding/creating large vaults.
         let vault_bytes = estimate_item_bytes(
             &vault_item.pk,
             vault_item.sk.as_deref(),
@@ -727,14 +1062,12 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
             }
             if let Err(err) = db::transact_write(&ops) {
                 let (st, msg) = db_write_err_response(&err);
-                send_err(out, st, msg);
-                return;
+                return (st, json_err_body(msg));
             }
         } else {
             if let Err(err) = db::put_item(TABLE_VAULTS, &vault_item) {
                 let (st, msg) = db_write_err_response(&err);
-                send_err(out, st, msg);
-                return;
+                return (st, json_err_body(msg));
             }
             for op in extra_ops {
                 let res = match op {
@@ -743,8 +1076,7 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
                 };
                 if let Err(err) = res {
                     let (st, msg) = db_write_err_response(&err);
-                    send_err(out, st, msg);
-                    return;
+                    return (st, json_err_body(msg));
                 }
             }
         }
@@ -755,13 +1087,18 @@ fn handle_vault_put(body: &str, out: ResponseOutparam) {
     resp.push_str(r#"","updatedAt":"#);
     push_u64(&mut resp, updated_at);
     resp.push_str(r#","storage":"solid:db"}"#);
-    send_bytes(out, 200, "application/json; charset=utf-8", "no-store", resp.as_bytes(), false);
+    (200, resp)
 }
 
-fn handle_vault_get(body: &str, out: ResponseOutparam) {
+#[cfg(target_arch = "wasm32")]
+fn handle_vault_put(body: &str, out: ResponseOutparam) {
+    let (st, resp) = vault_put_inner(body);
+    send_bytes(out, st, "application/json; charset=utf-8", "no-store", resp.as_bytes(), false);
+}
+
+pub(crate) fn vault_get_inner(body: &str) -> (u16, String) {
     let Some(auth_token) = json_get_str(body, "authToken").filter(|t| !t.is_empty()) else {
-        send_err(out, 403, "vault not found or unauthorized");
-        return;
+        return (403, json_err_body("vault not found or unauthorized"));
     };
 
     let mut vid = json_get_str(body, "vaultId").filter(|s| validate_id(s, 128));
@@ -772,32 +1109,14 @@ fn handle_vault_get(body: &str, out: ResponseOutparam) {
             match db::get_item(TABLE_VAULTS, &key, true) {
                 Ok(Some(item)) => vid = json_get_str(&item.attributes_json, "vaultId"),
                 Ok(None) => {}
-                Err(_) => {
-                    send_err(out, 500, "vault storage error");
-                    return;
-                }
-            }
-        }
-    }
-
-    if vid.is_none() {
-        if let Some(fp) = json_get_str(body, "seedFingerprint").filter(|s| validate_id(s, 128)) {
-            let key = db::KeyValue { pk: prefixed("SEEDFP#", &fp), sk: Some("VAULT".to_string()) };
-            match db::get_item(TABLE_VAULTS, &key, true) {
-                Ok(Some(item)) => vid = json_get_str(&item.attributes_json, "vaultId"),
-                Ok(None) => {}
-                Err(_) => {
-                    send_err(out, 500, "vault storage error");
-                    return;
-                }
+                Err(_) => return (500, json_err_body("vault storage error")),
             }
         }
     }
 
     // Uniform 403 response for absent vault/index vs unauthorized authToken to eliminate existence oracle ([HP-02]).
     let Some(resolved) = vid else {
-        send_err(out, 403, "vault not found or unauthorized");
-        return;
+        return (403, json_err_body("vault not found or unauthorized"));
     };
 
     let key = db::KeyValue { pk: prefixed("VAULT#", &resolved), sk: Some("LATEST".to_string()) };
@@ -806,8 +1125,7 @@ fn handle_vault_get(body: &str, out: ResponseOutparam) {
             match verify_vault_auth(&item.attributes_json, Some(&auth_token)) {
                 Ok(true) => {}
                 Ok(false) | Err(_) => {
-                    send_err(out, 403, "vault not found or unauthorized");
-                    return;
+                    return (403, json_err_body("vault not found or unauthorized"));
                 }
             }
             let doc = &item.attributes_json;
@@ -826,42 +1144,37 @@ fn handle_vault_get(body: &str, out: ResponseOutparam) {
             resp.push_str(r#","updatedAt":"#);
             push_u64(&mut resp, upd);
             resp.push_str("}}");
-            send_bytes(out, 200, "application/json; charset=utf-8", "no-store", resp.as_bytes(), false);
+            (200, resp)
         }
-        Ok(None) => send_err(out, 403, "vault not found or unauthorized"),
-        Err(_) => send_err(out, 500, "vault storage error"),
+        Ok(None) => (403, json_err_body("vault not found or unauthorized")),
+        Err(_) => (500, json_err_body("vault storage error")),
     }
 }
 
-fn handle_vault_delete(body: &str, out: ResponseOutparam) {
+#[cfg(target_arch = "wasm32")]
+fn handle_vault_get(body: &str, out: ResponseOutparam) {
+    let (st, resp) = vault_get_inner(body);
+    send_bytes(out, st, "application/json; charset=utf-8", "no-store", resp.as_bytes(), false);
+}
+
+pub(crate) fn vault_delete_inner(body: &str) -> (u16, String) {
     let Some(vid) = json_get_str(body, "vaultId").filter(|s| validate_id(s, 128)) else {
-        send_err(out, 400, "invalid vaultId");
-        return;
+        return (400, json_err_body("invalid vaultId"));
     };
     let Some(tok) = json_get_str(body, "authToken").filter(|t| !t.is_empty()) else {
-        send_err(out, 403, "vault not found or unauthorized");
-        return;
+        return (403, json_err_body("vault not found or unauthorized"));
     };
     let key = db::KeyValue { pk: prefixed("VAULT#", &vid), sk: Some("LATEST".to_string()) };
     let existing = match db::get_item(TABLE_VAULTS, &key, true) {
         Ok(Some(item)) => item,
-        Ok(None) => {
-            send_err(out, 403, "vault not found or unauthorized");
-            return;
-        }
-        Err(_) => {
-            send_err(out, 500, "vault storage error");
-            return;
-        }
+        Ok(None) => return (403, json_err_body("vault not found or unauthorized")),
+        Err(_) => return (500, json_err_body("vault storage error")),
     };
     match verify_vault_auth(&existing.attributes_json, Some(&tok)) {
         Ok(true) => {}
-        Ok(false) | Err(_) => {
-            send_err(out, 403, "vault not found or unauthorized");
-            return;
-        }
+        Ok(false) | Err(_) => return (403, json_err_body("vault not found or unauthorized")),
     }
-    let mut ops: Vec<db::TransactItem> = Vec::with_capacity(3);
+    let mut ops: Vec<db::TransactItem> = Vec::with_capacity(2);
     ops.push(db::TransactItem {
         table: TABLE_VAULTS.to_string(),
         op: db::WriteOp::Delete(key),
@@ -879,69 +1192,70 @@ fn handle_vault_delete(body: &str, out: ResponseOutparam) {
             }
         }
     }
+    if db::transact_write(&ops).is_err() {
+        return (500, json_err_body("vault storage error"));
+    }
+    // Also clean up any legacy SEEDFP# row if present, plus any MCP profile/tokens for this vault.
     if let Some(fp) = json_get_str(&existing.attributes_json, "seedFingerprint") {
         if validate_id(&fp, 128) {
             let idx_key = db::KeyValue { pk: prefixed("SEEDFP#", &fp), sk: Some("VAULT".to_string()) };
             if let Ok(Some(item)) = db::get_item(TABLE_VAULTS, &idx_key, true) {
                 if json_get_str(&item.attributes_json, "vaultId").as_deref() == Some(vid.as_str()) {
-                    ops.push(db::TransactItem {
-                        table: TABLE_VAULTS.to_string(),
-                        op: db::WriteOp::Delete(idx_key),
-                    });
+                    let _ = db::delete_item(TABLE_VAULTS, &idx_key);
                 }
             }
         }
     }
-    if db::transact_write(&ops).is_err() {
-        send_err(out, 500, "vault storage error");
-        return;
-    }
-    send_bytes(out, 200, "application/json; charset=utf-8", "no-store", br#"{"ok":true,"deleted":true}"#, false);
+    mcp::revoke_all_mcp_for_vault(&vid);
+    (200, String::from(r#"{"ok":true,"deleted":true}"#))
 }
 
-/// Mints a short-lived split-key browser session bound to an unlocked passkey vault.
-/// The server generates a CSPRNG `sessionToken` (only its SHA-256 hash is stored) and a
-/// server-held `wrapSecret` (never persisted in `sessionStorage`), so neither `sessionStorage`
-/// alone nor the server alone ever possesses the raw vault encryption key.
-fn handle_session_create(body: &str, out: ResponseOutparam) {
+#[cfg(target_arch = "wasm32")]
+fn handle_vault_delete(body: &str, out: ResponseOutparam) {
+    let (st, resp) = vault_delete_inner(body);
+    send_bytes(out, st, "application/json; charset=utf-8", "no-store", resp.as_bytes(), false);
+}
+
+/// Mints a short-lived split-key browser session bound to an unlocked vault (`WALLET-012`).
+/// Binds an immutable `maxExpiresAt` (8h hard ceiling) AND `vaultAuthHash` so Passkey rebind
+/// or vault deletion immediately invalidates every active session.
+pub(crate) fn session_create_inner(body: &str) -> (u16, String) {
     let Some(vault_id) = json_get_str(body, "vaultId").filter(|s| validate_id(s, 128)) else {
-        send_err(out, 400, "invalid vaultId");
-        return;
+        return (400, json_err_body("invalid vaultId"));
     };
     let Some(auth_token) = json_get_str(body, "authToken").filter(|t| !t.is_empty()) else {
-        send_err(out, 403, "unauthorized");
-        return;
+        return (403, json_err_body("unauthorized"));
     };
     let key = db::KeyValue { pk: prefixed("VAULT#", &vault_id), sk: Some("LATEST".to_string()) };
     let existing = match db::get_item(TABLE_VAULTS, &key, true) {
         Ok(Some(item)) => item,
-        Ok(None) => {
-            send_err(out, 403, "unauthorized");
-            return;
-        }
-        Err(_) => {
-            send_err(out, 500, "vault storage error");
-            return;
-        }
+        Ok(None) => return (403, json_err_body("unauthorized")),
+        Err(_) => return (500, json_err_body("vault storage error")),
     };
     match verify_vault_auth(&existing.attributes_json, Some(&auth_token)) {
         Ok(true) => {}
-        Ok(false) | Err(_) => {
-            send_err(out, 403, "unauthorized");
-            return;
-        }
+        Ok(false) | Err(_) => return (403, json_err_body("unauthorized")),
     }
+    let Some(vault_auth_hash) = json_get_str(&existing.attributes_json, "authHash")
+        .filter(|h| is_valid_sha256_hex(h))
+    else {
+        return (403, json_err_body("unauthorized"));
+    };
 
-    let ttl_secs = json_get_u64(body, "ttlSeconds").unwrap_or(900).clamp(60, 7200);
+    let ttl_secs = json_get_u64(body, "ttlSeconds")
+        .unwrap_or(900)
+        .clamp(60, MAX_SESSION_SLIDE_SECS);
     let now_ms = server_now_ms();
-    let expires_at = now_ms.saturating_add(ttl_secs.saturating_mul(1000));
+    let max_expires_at = now_ms.saturating_add(MAX_SESSION_ABS_TTL_MS);
+    let expires_at = now_ms
+        .saturating_add(ttl_secs.saturating_mul(1000))
+        .min(max_expires_at);
 
-    let sid_bytes = wasi_random::get_random_bytes(16);
-    let tok_bytes = wasi_random::get_random_bytes(32);
-    let wrap_bytes = wasi_random::get_random_bytes(32);
+    let sid_bytes = get_random_bytes(16);
+    let tok_bytes = get_random_bytes(32);
+    let wrap_bytes = get_random_bytes(32);
     if sid_bytes.len() != 16 || tok_bytes.len() != 32 || wrap_bytes.len() != 32 {
-        send_err(out, 500, "entropy source unavailable");
-        return;
+        return (500, json_err_body("entropy source unavailable"));
     }
     let session_id = bytes_to_hex(&sid_bytes);
     let session_token = bytes_to_hex(&tok_bytes);
@@ -950,14 +1264,20 @@ fn handle_session_create(body: &str, out: ResponseOutparam) {
 
     let mut doc = String::from(r#"{"vaultId":""#);
     push_json_escaped(&mut doc, &vault_id);
+    doc.push_str(r#"","vaultAuthHash":""#);
+    doc.push_str(&vault_auth_hash);
     doc.push_str(r#"","tokenHash":""#);
     doc.push_str(&token_hash);
     doc.push_str(r#"","wrapSecret":""#);
     doc.push_str(&wrap_secret);
     doc.push_str(r#"","ttlSeconds":"#);
     push_u64(&mut doc, ttl_secs);
+    doc.push_str(r#","createdAt":"#);
+    push_u64(&mut doc, now_ms);
     doc.push_str(r#","expiresAt":"#);
     push_u64(&mut doc, expires_at);
+    doc.push_str(r#","maxExpiresAt":"#);
+    push_u64(&mut doc, max_expires_at);
     doc.push_str(r#","updatedAt":"#);
     push_u64(&mut doc, now_ms);
     doc.push('}');
@@ -969,8 +1289,7 @@ fn handle_session_create(body: &str, out: ResponseOutparam) {
     };
     if let Err(err) = db::put_item(TABLE_SESSIONS, &sess_item) {
         let (st, msg) = db_write_err_response(&err);
-        send_err(out, st, msg);
-        return;
+        return (st, json_err_body(msg));
     }
 
     let mut resp = String::from(r#"{"ok":true,"sessionId":""#);
@@ -981,20 +1300,26 @@ fn handle_session_create(body: &str, out: ResponseOutparam) {
     resp.push_str(&wrap_secret);
     resp.push_str(r#"","expiresAt":"#);
     push_u64(&mut resp, expires_at);
+    resp.push_str(r#","maxExpiresAt":"#);
+    push_u64(&mut resp, max_expires_at);
     resp.push('}');
-    send_bytes(out, 200, "application/json; charset=utf-8", "no-store", resp.as_bytes(), false);
+    (200, resp)
 }
 
-/// Verifies a `sessionStorage` token against `solid:db` and returns the server-held `wrapSecret`
-/// needed to unwrap the tab's encrypted passkey session envelope without re-prompting WebAuthn.
-fn handle_session_resume(body: &str, out: ResponseOutparam) {
+#[cfg(target_arch = "wasm32")]
+fn handle_session_create(body: &str, out: ResponseOutparam) {
+    let (st, resp) = session_create_inner(body);
+    send_bytes(out, st, "application/json; charset=utf-8", "no-store", resp.as_bytes(), false);
+}
+
+/// Verifies a `sessionStorage` token against `solid:db`, enforces `maxExpiresAt`, and checks
+/// that `VAULT#<vaultId>` still exists with the exact same `authHash` (`WALLET-012`).
+pub(crate) fn session_resume_inner(body: &str) -> (u16, String) {
     let Some(session_id) = json_get_str(body, "sessionId").filter(|s| validate_id(s, 64)) else {
-        send_err(out, 403, "session expired or invalid");
-        return;
+        return (403, json_err_body("session expired or invalid"));
     };
     let Some(session_token) = json_get_str(body, "sessionToken").filter(|t| !t.is_empty() && t.len() <= 128) else {
-        send_err(out, 403, "session expired or invalid");
-        return;
+        return (403, json_err_body("session expired or invalid"));
     };
     let sess_key = db::KeyValue {
         pk: prefixed("SESS#", &session_id),
@@ -1002,55 +1327,87 @@ fn handle_session_resume(body: &str, out: ResponseOutparam) {
     };
     let item = match db::get_item(TABLE_SESSIONS, &sess_key, true) {
         Ok(Some(it)) => it,
-        Ok(None) => {
-            send_err(out, 403, "session expired or invalid");
-            return;
-        }
-        Err(_) => {
-            send_err(out, 500, "session storage error");
-            return;
-        }
+        Ok(None) => return (403, json_err_body("session expired or invalid")),
+        Err(_) => return (500, json_err_body("session storage error")),
     };
     let doc = &item.attributes_json;
     let Some(stored_hash) = json_get_str(doc, "tokenHash").filter(|h| is_valid_sha256_hex(h)) else {
-        send_err(out, 403, "session expired or invalid");
-        return;
+        return (403, json_err_body("session expired or invalid"));
     };
     if !ct_eq_ascii_hex(&sha256_hex(session_token.as_bytes()), &stored_hash) {
-        send_err(out, 403, "session expired or invalid");
-        return;
+        return (403, json_err_body("session expired or invalid"));
     }
     let Some(vault_id) = json_get_str(doc, "vaultId").filter(|s| validate_id(s, 128)) else {
-        send_err(out, 403, "session expired or invalid");
-        return;
+        return (403, json_err_body("session expired or invalid"));
     };
     let Some(wrap_secret) = json_get_str(doc, "wrapSecret").filter(|s| is_valid_sha256_hex(s)) else {
-        send_err(out, 403, "session expired or invalid");
-        return;
+        return (403, json_err_body("session expired or invalid"));
     };
     let now_ms = server_now_ms();
     let mut expires_at = json_get_u64(doc, "expiresAt").unwrap_or(0);
-    if now_ms >= expires_at {
+    let created_at = json_get_u64(doc, "createdAt").unwrap_or(0);
+    let max_expires_at = json_get_u64(doc, "maxExpiresAt")
+        .unwrap_or_else(|| created_at.saturating_add(MAX_SESSION_ABS_TTL_MS));
+    if now_ms >= expires_at || now_ms >= max_expires_at {
         let _ = db::delete_item(TABLE_SESSIONS, &sess_key);
-        send_err(out, 403, "session expired or invalid");
-        return;
+        return (403, json_err_body("session expired or invalid"));
     }
 
-    // Slide expiry forward at most once per minute to conserve WCU while keeping active tabs alive.
-    let ttl_secs = json_get_u64(doc, "ttlSeconds").unwrap_or(900).clamp(60, 7200);
+    // Verify vault still exists and has not rotated its Passkey / authHash (`WALLET-012`).
+    let vault_key = db::KeyValue {
+        pk: prefixed("VAULT#", &vault_id),
+        sk: Some("LATEST".to_string()),
+    };
+    let live_vault = match db::get_item(TABLE_VAULTS, &vault_key, true) {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            let _ = db::delete_item(TABLE_SESSIONS, &sess_key);
+            return (403, json_err_body("session expired or invalid"));
+        }
+        Err(_) => return (500, json_err_body("session storage error")),
+    };
+    let Some(live_auth_hash) = json_get_str(&live_vault.attributes_json, "authHash")
+        .filter(|h| is_valid_sha256_hex(h))
+    else {
+        let _ = db::delete_item(TABLE_SESSIONS, &sess_key);
+        return (403, json_err_body("session expired or invalid"));
+    };
+    let Some(sess_vault_auth_hash) = json_get_str(doc, "vaultAuthHash")
+        .filter(|h| is_valid_sha256_hex(h))
+    else {
+        let _ = db::delete_item(TABLE_SESSIONS, &sess_key);
+        return (403, json_err_body("session expired or invalid"));
+    };
+    if !ct_eq_ascii_hex(&live_auth_hash, &sess_vault_auth_hash) {
+        let _ = db::delete_item(TABLE_SESSIONS, &sess_key);
+        return (403, json_err_body("session expired or invalid"));
+    }
+
+    // Slide expiry forward at most once per minute, strictly bounded by `maxExpiresAt`.
+    let ttl_secs = json_get_u64(doc, "ttlSeconds")
+        .unwrap_or(900)
+        .clamp(60, MAX_SESSION_SLIDE_SECS);
     let updated_at = json_get_u64(doc, "updatedAt").unwrap_or(0);
     if now_ms.saturating_sub(updated_at) >= 60_000 {
-        let new_exp = now_ms.saturating_add(ttl_secs.saturating_mul(1000));
+        let new_exp = now_ms
+            .saturating_add(ttl_secs.saturating_mul(1000))
+            .min(max_expires_at);
         let mut refreshed = String::from(r#"{"vaultId":""#);
         push_json_escaped(&mut refreshed, &vault_id);
+        refreshed.push_str(r#"","vaultAuthHash":""#);
+        refreshed.push_str(&sess_vault_auth_hash);
         refreshed.push_str(r#"","tokenHash":""#);
         refreshed.push_str(&stored_hash);
         refreshed.push_str(r#"","wrapSecret":""#);
         refreshed.push_str(&wrap_secret);
         refreshed.push_str(r#"","ttlSeconds":"#);
         push_u64(&mut refreshed, ttl_secs);
+        refreshed.push_str(r#","createdAt":"#);
+        push_u64(&mut refreshed, created_at);
         refreshed.push_str(r#","expiresAt":"#);
         push_u64(&mut refreshed, new_exp);
+        refreshed.push_str(r#","maxExpiresAt":"#);
+        push_u64(&mut refreshed, max_expires_at);
         refreshed.push_str(r#","updatedAt":"#);
         push_u64(&mut refreshed, now_ms);
         refreshed.push('}');
@@ -1071,19 +1428,24 @@ fn handle_session_resume(body: &str, out: ResponseOutparam) {
     resp.push_str(&wrap_secret);
     resp.push_str(r#"","expiresAt":"#);
     push_u64(&mut resp, expires_at);
+    resp.push_str(r#","maxExpiresAt":"#);
+    push_u64(&mut resp, max_expires_at);
     resp.push('}');
-    send_bytes(out, 200, "application/json; charset=utf-8", "no-store", resp.as_bytes(), false);
+    (200, resp)
 }
 
-/// Immediately destroys a server-side session wrapping secret on lock/logout.
-fn handle_session_revoke(body: &str, out: ResponseOutparam) {
+#[cfg(target_arch = "wasm32")]
+fn handle_session_resume(body: &str, out: ResponseOutparam) {
+    let (st, resp) = session_resume_inner(body);
+    send_bytes(out, st, "application/json; charset=utf-8", "no-store", resp.as_bytes(), false);
+}
+
+pub(crate) fn session_revoke_inner(body: &str) -> (u16, String) {
     let Some(session_id) = json_get_str(body, "sessionId").filter(|s| validate_id(s, 64)) else {
-        send_bytes(out, 200, "application/json; charset=utf-8", "no-store", br#"{"ok":true,"revoked":false}"#, false);
-        return;
+        return (200, String::from(r#"{"ok":true,"revoked":false}"#));
     };
     let Some(session_token) = json_get_str(body, "sessionToken").filter(|t| !t.is_empty() && t.len() <= 128) else {
-        send_bytes(out, 200, "application/json; charset=utf-8", "no-store", br#"{"ok":true,"revoked":false}"#, false);
-        return;
+        return (200, String::from(r#"{"ok":true,"revoked":false}"#));
     };
     let sess_key = db::KeyValue {
         pk: prefixed("SESS#", &session_id),
@@ -1099,29 +1461,82 @@ fn handle_session_revoke(body: &str, out: ResponseOutparam) {
             }
         }
     }
-    let body_bytes: &[u8] = if revoked {
-        br#"{"ok":true,"revoked":true}"#
+    let body_str = if revoked {
+        r#"{"ok":true,"revoked":true}"#
     } else {
-        br#"{"ok":true,"revoked":false}"#
+        r#"{"ok":true,"revoked":false}"#
     };
-    send_bytes(out, 200, "application/json; charset=utf-8", "no-store", body_bytes, false);
+    (200, String::from(body_str))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn handle_session_revoke(body: &str, out: ResponseOutparam) {
+    let (st, resp) = session_revoke_inner(body);
+    send_bytes(out, st, "application/json; charset=utf-8", "no-store", resp.as_bytes(), false);
 }
 
 fn is_wc_relay_path(path: &str) -> bool {
     matches!(path, "/api/wc/publish" | "/api/wc/poll" | "/api/wc/ack")
 }
 
-fn server_now_ms() -> u64 {
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn server_now_ms() -> u64 {
     let dt = wall_clock::now();
     dt.seconds.saturating_mul(1000).saturating_add((dt.nanoseconds / 1_000_000) as u64)
 }
 
-/// Verifies topic-scoped relay auth token (HKDF-SHA256 derived from topic key).
-/// On first publish (`allow_register = true`), binds `SHA-256(auth)` to `WCAUTH#<topic>`.
+#[cfg(not(target_arch = "wasm32"))]
+std::thread_local! {
+    static MOCK_NOW_MS: core::cell::Cell<u64> = core::cell::Cell::new(1_780_000_000_000);
+    static MOCK_RNG_CTR: core::cell::Cell<u64> = core::cell::Cell::new(1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn set_mock_now_ms(ms: u64) {
+    MOCK_NOW_MS.with(|c| c.set(ms));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn server_now_ms() -> u64 {
+    MOCK_NOW_MS.with(|c| c.get())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn get_random_bytes(len: u64) -> Vec<u8> {
+    wasi_random::get_random_bytes(len)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn get_random_bytes(len: u64) -> Vec<u8> {
+    let ctr = MOCK_RNG_CTR.with(|c| {
+        let v = c.get();
+        c.set(v.wrapping_add(1));
+        v
+    });
+    let mut out = Vec::with_capacity(len as usize);
+    let mut seed = ctr.to_be_bytes().to_vec();
+    while out.len() < len as usize {
+        let h = sha256_hex(&seed);
+        let hb = h.as_bytes();
+        let mut i = 0;
+        while i + 1 < hb.len() && out.len() < len as usize {
+            let hi = (hb[i] as char).to_digit(16).unwrap_or(0) as u8;
+            let lo = (hb[i + 1] as char).to_digit(16).unwrap_or(0) as u8;
+            out.push((hi << 4) | lo);
+            i += 2;
+        }
+        seed.push(out.len() as u8);
+    }
+    out
+}
+
+/// Verifies topic-scoped relay auth token (HKDF-SHA256 derived from topic key), and enforces
+/// per-topic publish rate limiting when `check_publish_rate = true` (`WALLET-016`).
 fn verify_or_register_wc_auth(
     topic: &str,
     auth: &str,
     allow_register: bool,
+    check_publish_rate: bool,
 ) -> Result<bool, (u16, &'static str)> {
     if !is_valid_sha256_hex(auth) {
         return Err((401, "invalid relay auth"));
@@ -1135,6 +1550,9 @@ fn verify_or_register_wc_auth(
         Err(_) => return Err((500, "relay storage error")),
     };
     let computed_hash = sha256_hex(auth.as_bytes());
+    let now_ms = server_now_ms();
+    let minute_bucket = now_ms / 60_000;
+
     if let Some(item) = existing {
         let Some(stored_hash) = json_get_str(&item.attributes_json, "authHash") else {
             return Err((403, "relay auth record invalid"));
@@ -1145,6 +1563,33 @@ fn verify_or_register_wc_auth(
         if !ct_eq_ascii_hex(&computed_hash, &stored_hash) {
             return Err((403, "relay auth verification failed"));
         }
+        if check_publish_rate {
+            let prev_bucket = json_get_u64(&item.attributes_json, "rlMin").unwrap_or(0);
+            let prev_count = json_get_u64(&item.attributes_json, "rlCount").unwrap_or(0);
+            let next_count = if prev_bucket == minute_bucket {
+                prev_count.saturating_add(1)
+            } else {
+                1
+            };
+            if next_count > MAX_WC_PUBLISH_PER_MIN {
+                return Err((429, "topic relay publish rate limited"));
+            }
+            let mut doc = String::from(r#"{"authHash":""#);
+            doc.push_str(&stored_hash);
+            doc.push_str(r#"","rlMin":"#);
+            push_u64(&mut doc, minute_bucket);
+            doc.push_str(r#","rlCount":"#);
+            push_u64(&mut doc, next_count);
+            doc.push('}');
+            let _ = db::put_item(
+                TABLE_WC,
+                &db::Item {
+                    pk: auth_key.pk,
+                    sk: auth_key.sk,
+                    attributes_json: doc,
+                },
+            );
+        }
         return Ok(true);
     }
     if !allow_register {
@@ -1152,7 +1597,9 @@ fn verify_or_register_wc_auth(
     }
     let mut doc = String::from(r#"{"authHash":""#);
     doc.push_str(&computed_hash);
-    doc.push_str(r#""}"#);
+    doc.push_str(r#"","rlMin":"#);
+    push_u64(&mut doc, minute_bucket);
+    doc.push_str(r#","rlCount":1}"#);
     if db::put_item(
         TABLE_WC,
         &db::Item {
@@ -1168,57 +1615,105 @@ fn verify_or_register_wc_auth(
     Ok(true)
 }
 
-fn handle_wc_publish(body: &str, out: ResponseOutparam) {
+fn check_wc_global_rate_limit(now_ms: u64) -> Result<(), (u16, &'static str)> {
+    let bucket = now_ms / 60_000;
+    let mut pk = String::from("WCRL#");
+    push_u64(&mut pk, bucket);
+    let key = db::KeyValue {
+        pk: pk.clone(),
+        sk: Some("CNT".to_string()),
+    };
+    let prev = match db::get_item(TABLE_WC, &key, false) {
+        Ok(Some(it)) => json_get_u64(&it.attributes_json, "count").unwrap_or(0),
+        Ok(None) => 0,
+        Err(_) => return Ok(()),
+    };
+    let next = prev.saturating_add(1);
+    if next > MAX_WC_GLOBAL_PUBLISH_PER_MIN {
+        return Err((429, "relay busy, retry shortly"));
+    }
+    let mut doc = String::from(r#"{"count":"#);
+    push_u64(&mut doc, next);
+    doc.push('}');
+    let _ = db::put_item(
+        TABLE_WC,
+        &db::Item {
+            pk,
+            sk: Some("CNT".to_string()),
+            attributes_json: doc,
+        },
+    );
+    Ok(())
+}
+
+pub(crate) fn wc_publish_inner(body: &str) -> (u16, String) {
     let Some(topic) = json_get_str(body, "topic").filter(|s| validate_id(s, 128)) else {
-        send_wc_err(out, 400, "invalid topic");
-        return;
+        return (400, json_err_body("invalid topic"));
     };
     let Some(id) = json_get_str(body, "id").filter(|s| validate_id(s, 64)) else {
-        send_wc_err(out, 400, "invalid id");
-        return;
+        return (400, json_err_body("invalid id"));
     };
     let Some(auth) = json_get_str(body, "auth") else {
-        send_wc_err(out, 401, "missing relay auth");
-        return;
+        return (401, json_err_body("missing relay auth"));
     };
-    if let Err((st, msg)) = verify_or_register_wc_auth(&topic, &auth, true) {
-        send_wc_err(out, st, msg);
-        return;
+    let ts = server_now_ms();
+    if let Err((st, msg)) = check_wc_global_rate_limit(ts) {
+        return (st, json_err_body(msg));
+    }
+    if let Err((st, msg)) = verify_or_register_wc_auth(&topic, &auth, true, true) {
+        return (st, json_err_body(msg));
     }
     let sender = json_get_str(body, "sender").unwrap_or_default();
     if sender.len() > 128 {
-        send_wc_err(out, 400, "invalid sender");
-        return;
+        return (400, json_err_body("invalid sender"));
     }
     let Some(ct) = json_get_str(body, "ciphertext") else {
-        send_wc_err(out, 400, "missing ciphertext");
-        return;
+        return (400, json_err_body("missing ciphertext"));
     };
     if ct.len() > MAX_WC_CIPHERTEXT {
-        send_wc_err(out, 413, "ciphertext too large");
-        return;
+        return (413, json_err_body("ciphertext too large"));
     }
+
+    // Prune expired messages & enforce bounded per-topic message cap (`WALLET-016`).
+    let pk = prefixed("WC#", &topic);
+    if let Ok(existing_page) = db::query_page(&db::QueryPageRequest {
+        table: TABLE_WC.to_string(),
+        pk: pk.clone(),
+        sk_prefix: None,
+        after_sk: None,
+        limit: Some((MAX_WC_MESSAGES_PER_TOPIC + 8) as u32),
+        consistent_read: false,
+    }) {
+        let mut live_count = 0usize;
+        for it in existing_page.items {
+            let msg_ts = json_get_u64(&it.attributes_json, "ts").unwrap_or(0);
+            let exp_ms = json_get_u64(&it.attributes_json, "expiresAtMs")
+                .unwrap_or_else(|| msg_ts.saturating_add(WC_MSG_TTL_MS));
+            if ts > exp_ms {
+                let _ = db::delete_item(TABLE_WC, &db::KeyValue { pk: pk.clone(), sk: it.sk });
+            } else {
+                live_count += 1;
+            }
+        }
+        if live_count >= MAX_WC_MESSAGES_PER_TOPIC {
+            return (429, json_err_body("topic message queue full"));
+        }
+    }
+
     // Always stamp sort key with server-side WASI wall clock (never trust client `ts`)
-    let ts = server_now_ms();
     let mut sk = String::with_capacity(16 + id.len());
     push_u64_padded15(&mut sk, ts);
     sk.push('#');
     sk.push_str(&id);
 
-    let pk = prefixed("WC#", &topic);
     let item_key = db::KeyValue { pk: pk.clone(), sk: Some(sk.clone()) };
     match db::get_item(TABLE_WC, &item_key, true) {
-        Ok(Some(_)) => {
-            send_wc_err(out, 409, "duplicate message");
-            return;
-        }
+        Ok(Some(_)) => return (409, json_err_body("duplicate message")),
         Ok(None) => {}
-        Err(_) => {
-            send_wc_err(out, 500, "relay storage error");
-            return;
-        }
+        Err(_) => return (500, json_err_body("relay storage error")),
     }
 
+    let expires_at_ms = ts.saturating_add(WC_MSG_TTL_MS);
     let mut attrs = String::from(r#"{"id":""#);
     push_json_escaped(&mut attrs, &id);
     attrs.push_str(r#"","topic":""#);
@@ -1229,6 +1724,8 @@ fn handle_wc_publish(body: &str, out: ResponseOutparam) {
     push_json_escaped(&mut attrs, &ct);
     attrs.push_str(r#"","ts":"#);
     push_u64(&mut attrs, ts);
+    attrs.push_str(r#","expiresAtMs":"#);
+    push_u64(&mut attrs, expires_at_ms);
     attrs.push_str(r#","sk":""#);
     push_json_escaped(&mut attrs, &sk);
     attrs.push_str(r#""}"#);
@@ -1241,48 +1738,55 @@ fn handle_wc_publish(body: &str, out: ResponseOutparam) {
             let mut resp = String::from(r#"{"ok":true,"sk":""#);
             push_json_escaped(&mut resp, &sk);
             resp.push_str(r#""}"#);
-            send_wc_bytes(out, 200, "application/json; charset=utf-8", resp.as_bytes());
+            (200, resp)
         }
-        Err(_) => send_wc_err(out, 500, "relay storage error"),
+        Err(_) => (500, json_err_body("relay storage error")),
     }
 }
 
-fn handle_wc_poll(body: &str, out: ResponseOutparam) {
+#[cfg(target_arch = "wasm32")]
+fn handle_wc_publish(body: &str, out: ResponseOutparam) {
+    let (st, resp) = wc_publish_inner(body);
+    send_wc_bytes(out, st, "application/json; charset=utf-8", resp.as_bytes());
+}
+
+pub(crate) fn wc_poll_inner(body: &str) -> (u16, String) {
     let Some(topic) = json_get_str(body, "topic").filter(|s| validate_id(s, 128)) else {
-        send_wc_err(out, 400, "invalid topic");
-        return;
+        return (400, json_err_body("invalid topic"));
     };
     let Some(auth) = json_get_str(body, "auth") else {
-        send_wc_err(out, 401, "missing relay auth");
-        return;
+        return (401, json_err_body("missing relay auth"));
     };
-    match verify_or_register_wc_auth(&topic, &auth, false) {
+    match verify_or_register_wc_auth(&topic, &auth, false, false) {
         Ok(true) => {}
-        Ok(false) => {
-            send_wc_bytes(out, 200, "application/json; charset=utf-8", br#"{"messages":[]}"#);
-            return;
-        }
-        Err((st, msg)) => {
-            send_wc_err(out, st, msg);
-            return;
-        }
+        Ok(false) => return (200, String::from(r#"{"messages":[]}"#)),
+        Err((st, msg)) => return (st, json_err_body(msg)),
     }
     let after = json_get_str(body, "afterSk").unwrap_or_default();
     let limit = json_get_u64(body, "limit").unwrap_or(50).clamp(1, 100) as u32;
+    let pk = prefixed("WC#", &topic);
     let q = db::QueryPageRequest {
         table: TABLE_WC.to_string(),
-        pk: prefixed("WC#", &topic),
+        pk: pk.clone(),
         sk_prefix: None,
         after_sk: if after.is_empty() { None } else { Some(after.clone()) },
         limit: Some(limit),
         consistent_read: true,
     };
+    let now_ms = server_now_ms();
     match db::query_page(&q) {
         Ok(res) => {
             let mut resp = String::from(r#"{"messages":["#);
             let mut first = true;
             for it in res.items {
                 let sk = it.sk.unwrap_or_default();
+                let msg_ts = json_get_u64(&it.attributes_json, "ts").unwrap_or(0);
+                let exp_ms = json_get_u64(&it.attributes_json, "expiresAtMs")
+                    .unwrap_or_else(|| msg_ts.saturating_add(WC_MSG_TTL_MS));
+                if now_ms > exp_ms {
+                    let _ = db::delete_item(TABLE_WC, &db::KeyValue { pk: pk.clone(), sk: Some(sk) });
+                    continue;
+                }
                 if !after.is_empty() && sk.as_str() <= after.as_str() {
                     continue;
                 }
@@ -1299,41 +1803,48 @@ fn handle_wc_poll(body: &str, out: ResponseOutparam) {
                 resp.push('"');
             }
             resp.push('}');
-            send_wc_bytes(out, 200, "application/json; charset=utf-8", resp.as_bytes());
+            (200, resp)
         }
-        Err(_) => send_wc_err(out, 500, "relay storage error"),
+        Err(_) => (500, json_err_body("relay storage error")),
     }
 }
 
-fn handle_wc_ack(body: &str, out: ResponseOutparam) {
+#[cfg(target_arch = "wasm32")]
+fn handle_wc_poll(body: &str, out: ResponseOutparam) {
+    let (st, resp) = wc_poll_inner(body);
+    send_wc_bytes(out, st, "application/json; charset=utf-8", resp.as_bytes());
+}
+
+pub(crate) fn wc_ack_inner(body: &str) -> (u16, String) {
     let Some(topic) = json_get_str(body, "topic").filter(|s| validate_id(s, 128)) else {
-        send_wc_err(out, 400, "invalid topic");
-        return;
+        return (400, json_err_body("invalid topic"));
     };
     let Some(auth) = json_get_str(body, "auth") else {
-        send_wc_err(out, 401, "missing relay auth");
-        return;
+        return (401, json_err_body("missing relay auth"));
     };
-    match verify_or_register_wc_auth(&topic, &auth, false) {
+    match verify_or_register_wc_auth(&topic, &auth, false, false) {
         Ok(true) => {}
-        Ok(false) => {
-            send_wc_err(out, 403, "relay auth verification failed");
-            return;
-        }
-        Err((st, msg)) => {
-            send_wc_err(out, st, msg);
-            return;
-        }
+        Ok(false) => return (403, json_err_body("relay auth verification failed")),
+        Err((st, msg)) => return (st, json_err_body(msg)),
     }
     let pk = prefixed("WC#", &topic);
     if let Some(arr) = json_get_raw(body, "sks") {
-        for sk in parse_json_string_array(arr).into_iter().take(25) {
-            let _ = db::delete_item(TABLE_WC, &db::KeyValue { pk: pk.clone(), sk: Some(sk) });
+        if is_valid_json_array(arr) {
+            for sk in parse_json_string_array(arr).into_iter().take(25) {
+                let _ = db::delete_item(TABLE_WC, &db::KeyValue { pk: pk.clone(), sk: Some(sk) });
+            }
         }
     }
-    send_wc_bytes(out, 200, "application/json; charset=utf-8", br#"{"ok":true}"#);
+    (200, String::from(r#"{"ok":true}"#))
 }
 
+#[cfg(target_arch = "wasm32")]
+fn handle_wc_ack(body: &str, out: ResponseOutparam) {
+    let (st, resp) = wc_ack_inner(body);
+    send_wc_bytes(out, st, "application/json; charset=utf-8", resp.as_bytes());
+}
+
+#[cfg(target_arch = "wasm32")]
 fn handle_ws(path: &str, _request: &IncomingRequest, out: ResponseOutparam) {
     if path == "/_solid/ws/connect" || path == "/_solid/ws/disconnect" {
         send_bytes(out, 200, "application/json", "no-store", b"", false);
@@ -1484,7 +1995,200 @@ fn is_valid_price_coin_key(coin: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
 }
 
-fn is_allowed_fortitude_path(path: &str) -> bool {
+fn is_allowed_evm_rpc_url(chain_id: u64, url: &str) -> bool {
+    let trimmed = url.trim().trim_end_matches('/');
+    default_evm_rpcs(chain_id)
+        .iter()
+        .any(|allowed| allowed.trim_end_matches('/').eq_ignore_ascii_case(trimmed))
+}
+
+pub(crate) fn is_allowed_fortitude_rpc_url(url: &str) -> bool {
+    let trimmed = url.trim().trim_end_matches('/');
+    matches!(
+        trimmed,
+        "https://rpc.testnet-maranaia.fortitude.grexie.com"
+            | "https://rpc.mainnet.fortitude.grexie.com"
+    )
+}
+
+const MAX_JSONRPC_BATCH_SIZE: usize = 20;
+
+fn is_valid_jsonrpc_2_object(raw: &str) -> bool {
+    is_valid_json_object(raw)
+        && json_get_str(raw, "jsonrpc").as_deref() == Some("2.0")
+        && json_get_str(raw, "method")
+            .map(|m| !m.is_empty() && m.len() <= 128)
+            .unwrap_or(false)
+}
+
+fn is_valid_jsonrpc_2_batch(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !is_valid_json_array(trimmed) {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let end = bytes.len() - 1;
+    let mut i = 1usize;
+    let mut count = 0usize;
+    while i < end {
+        while i < end && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= end {
+            break;
+        }
+        let elem_start = i;
+        if bytes[i] != b'{' {
+            return false;
+        }
+        let mut stack: Vec<u8> = Vec::new();
+        let mut in_str = false;
+        while i < end {
+            let c = bytes[i];
+            if in_str {
+                if c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if c == b'"' {
+                in_str = true;
+            } else if c == b'{' {
+                stack.push(b'}');
+            } else if c == b'[' {
+                stack.push(b']');
+            } else if c == b'}' || c == b']' {
+                if stack.pop() != Some(c) {
+                    return false;
+                }
+                if stack.is_empty() {
+                    i += 1;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if !stack.is_empty() {
+            return false;
+        }
+        let elem = trimmed[elem_start..i].trim();
+        if !is_valid_jsonrpc_2_object(elem) {
+            return false;
+        }
+        count += 1;
+        if count > MAX_JSONRPC_BATCH_SIZE {
+            return false;
+        }
+        while i < end && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < end && bytes[i] == b',' {
+            i += 1;
+        }
+    }
+    count >= 1
+}
+
+pub(crate) fn evm_rpc_validate_and_urls(body: &str) -> Result<(Vec<String>, &str), (u16, &'static str)> {
+    let chain_id = json_get_u64(body, "chainId").unwrap_or(1);
+    let Some(payload_raw) = json_get_raw(body, "payload").map(|s| s.trim()) else {
+        return Err((400, "missing payload"));
+    };
+    let valid_payload = is_valid_jsonrpc_2_object(payload_raw) || is_valid_jsonrpc_2_batch(payload_raw);
+    if !valid_payload {
+        return Err((400, "invalid JSON-RPC 2.0 payload"));
+    }
+    let mut urls: Vec<String> = Vec::new();
+    if let Some(custom) = json_get_str(body, "rpcUrl") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            if !is_safe_https(trimmed) {
+                return Err((400, "invalid rpcUrl"));
+            }
+            if !is_allowed_evm_rpc_url(chain_id, trimmed) {
+                return Err((
+                    403,
+                    "disallowed custom EVM rpcUrl — only official RPC endpoints are permitted",
+                ));
+            }
+            urls.push(trimmed.to_string());
+        }
+    }
+    for u in default_evm_rpcs(chain_id) {
+        if !urls.iter().any(|x| x == u) {
+            urls.push((*u).to_string());
+        }
+    }
+    if urls.is_empty() {
+        return Err((400, "no RPC endpoint for chainId"));
+    }
+    Ok((urls, payload_raw))
+}
+
+pub(crate) fn fortitude_rpc_validate_and_url(body: &str) -> Result<(String, String), (u16, &'static str)> {
+    let Some(path) = json_get_str(body, "path") else {
+        return Err((400, "missing path"));
+    };
+    if !is_allowed_fortitude_path(&path) {
+        return Err((400, "disallowed fortitude rpc path"));
+    }
+    let method = json_get_str(body, "method").unwrap_or_else(|| "GET".to_string());
+    if method != "GET" && method != "POST" {
+        return Err((405, "disallowed rpc method"));
+    }
+    let base = match json_get_str(body, "rpcUrl") {
+        Some(raw) => {
+            let trimmed = raw.trim().trim_end_matches('/');
+            match parse_safe_https_url(trimmed, 512) {
+                Some(p) if !p.has_tail => {
+                    if !is_allowed_fortitude_rpc_url(trimmed) {
+                        return Err((
+                            403,
+                            "disallowed Fortitude rpcUrl — only official Fortitude RPC endpoints are permitted",
+                        ));
+                    }
+                    trimmed.to_string()
+                }
+                _ => return Err((400, "invalid fortitude rpcUrl base")),
+            }
+        }
+        None => FORTITUDE_DEFAULT_RPC.to_string(),
+    };
+    let mut full = String::with_capacity(base.len() + path.len());
+    full.push_str(&base);
+    full.push_str(&path);
+    Ok((method, full))
+}
+
+fn is_valid_tx_lookup_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/tx/") else {
+        return false;
+    };
+    let (hash_part, query_opt) = match rest.split_once('?') {
+        Some((h, q)) => (h, Some(q)),
+        None => (rest, None),
+    };
+    let clean_hash = hash_part
+        .strip_prefix("0x")
+        .or_else(|| hash_part.strip_prefix("0X"))
+        .unwrap_or(hash_part);
+    if clean_hash.len() != 64 || !clean_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if let Some(q) = query_opt {
+        if !matches!(q, "witnesses=false" | "witnesses=true") {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn is_allowed_fortitude_path(path: &str) -> bool {
     if !path.starts_with('/')
         || path.starts_with("//")
         || path.contains("..")
@@ -1499,6 +2203,7 @@ fn is_allowed_fortitude_path(path: &str) -> bool {
         || path.starts_with("/notes/epoch/")
         || path == "/call"
         || path == "/tx"
+        || is_valid_tx_lookup_path(path)
         || path == "/faucet"
         || path == "/faucet/info"
         || path == "/supply"
@@ -1506,6 +2211,10 @@ fn is_allowed_fortitude_path(path: &str) -> bool {
         || path == "/validators"
         || path == "/logs"
         || path.starts_with("/logs?")
+        || path == "/blocks"
+        || path.starts_with("/blocks?")
+        || path == "/nullifiers"
+        || path.starts_with("/nullifiers?")
         || path.starts_with("/code/")
         || path.starts_with("/proof/")
         || path.starts_with("/finality/")
@@ -1563,27 +2272,15 @@ fn is_valid_slippage(s: &str) -> bool {
     (100..=500_000).contains(&total_micro)
 }
 
+#[cfg(target_arch = "wasm32")]
 fn handle_evm_rpc(body: &str, out: ResponseOutparam) {
-    let chain_id = json_get_u64(body, "chainId").unwrap_or(1);
-    let Some(payload_raw) = json_get_raw(body, "payload") else {
-        send_err(out, 400, "missing payload");
-        return;
+    let (urls, payload_raw) = match evm_rpc_validate_and_urls(body) {
+        Ok(v) => v,
+        Err((st, msg)) => {
+            send_err(out, st, msg);
+            return;
+        }
     };
-    let mut urls: Vec<String> = Vec::new();
-    if let Some(custom) = json_get_str(body, "rpcUrl") {
-        if is_safe_https(&custom) {
-            urls.push(custom);
-        }
-    }
-    for u in default_evm_rpcs(chain_id) {
-        if !urls.iter().any(|x| x == u) {
-            urls.push((*u).to_string());
-        }
-    }
-    if urls.is_empty() {
-        send_err(out, 400, "no RPC endpoint for chainId");
-        return;
-    }
     for u in urls.iter().take(2) {
         if let Ok((st, resp)) = forward_http(
             "POST",
@@ -1601,37 +2298,99 @@ fn handle_evm_rpc(body: &str, out: ResponseOutparam) {
     send_err(out, 502, "upstream RPC unavailable");
 }
 
-fn handle_fortitude_rpc(body: &str, out: ResponseOutparam) {
-    let Some(path) = json_get_str(body, "path") else {
-        send_err(out, 400, "missing path");
-        return;
+/// O(1) zero-scan fast path for canonical `POST /api/fortitude` envelopes where `"body"` is the
+/// trailing field (`{"method":...,"path":...,"rpcUrl":...,"body":<LARGE_STARK_JSON>}`).
+/// Avoids scanning 500 KiB–2 MiB `v0.8.7` `q=20` Plonky3 STARK JSON arrays byte-by-byte in Wasm
+/// (which otherwise exceeds Wasmtime's 50M fuel cap and returns HTTP 502).
+pub(crate) fn extract_fast_fortitude_rpc(
+    raw: &[u8],
+) -> Option<Result<(String, String, Option<&[u8]>), (u16, &'static str)>> {
+    let mut start = 0;
+    while start < raw.len() && raw[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    let mut end = raw.len();
+    while end > start && raw[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if end <= start + 2 || raw[start] != b'{' || raw[end - 1] != b'}' {
+        return None;
+    }
+    let inner = &raw[start..end];
+    let scan_limit = inner.len().min(1024);
+    let prefix_window = &inner[..scan_limit];
+    let needle = b",\"body\":";
+    let rel_pos = prefix_window.windows(needle.len()).position(|w| w == needle)?;
+    let prefix_str = core::str::from_utf8(&inner[..rel_pos]).ok()?;
+    let mut header_json = String::with_capacity(prefix_str.len() + 1);
+    header_json.push_str(prefix_str);
+    header_json.push('}');
+    // Ensure the prefix itself contains valid top-level `"path"` so we never split inside a string.
+    if find_json_value_start(&header_json, "path").is_none() {
+        return None;
+    }
+    let (method, full) = match fortitude_rpc_validate_and_url(&header_json) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
     };
-    if !is_allowed_fortitude_path(&path) {
-        send_err(out, 400, "disallowed fortitude rpc path");
-        return;
+    let mut val_start = rel_pos + needle.len();
+    let val_end_limit = inner.len() - 1; // strip outer closing `}`
+    while val_start < val_end_limit && inner[val_start].is_ascii_whitespace() {
+        val_start += 1;
     }
-    let method = json_get_str(body, "method").unwrap_or_else(|| "GET".to_string());
-    if method != "GET" && method != "POST" {
-        send_err(out, 405, "disallowed rpc method");
-        return;
+    let mut val_end = val_end_limit;
+    while val_end > val_start && inner[val_end - 1].is_ascii_whitespace() {
+        val_end -= 1;
     }
-    // Reject any rpcUrl base carrying a path, query, or fragment ([HP-01]).
-    let base = match json_get_str(body, "rpcUrl") {
-        Some(raw) => {
-            let trimmed = raw.trim().trim_end_matches('/');
-            match parse_safe_https_url(trimmed, 512) {
-                Some(p) if !p.has_tail => trimmed.to_string(),
-                _ => {
-                    send_err(out, 400, "invalid fortitude rpcUrl base");
-                    return;
+    let payload = &inner[val_start..val_end];
+    if payload == b"null" {
+        return Some(Ok((method, full, None)));
+    }
+    let valid_shape = (payload.len() >= 2 && payload[0] == b'{' && payload[payload.len() - 1] == b'}')
+        || (payload.len() >= 2 && payload[0] == b'[' && payload[payload.len() - 1] == b']');
+    if !valid_shape {
+        return None;
+    }
+    Some(Ok((method, full, Some(payload))))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn handle_fortitude_rpc_bytes(raw: &[u8], out: ResponseOutparam) {
+    if let Some(fast) = extract_fast_fortitude_rpc(raw) {
+        match fast {
+            Ok((method, full, send_payload)) => {
+                let hdrs: &[(&str, &str)] = if send_payload.is_some() {
+                    &[("content-type", "application/json")]
+                } else {
+                    &[]
+                };
+                match forward_http(&method, &full, send_payload, hdrs, MAX_RPC_RESP) {
+                    Ok((st, bytes)) => {
+                        send_bytes(out, st, "application/json; charset=utf-8", "no-store", &bytes, false)
+                    }
+                    Err(e) => send_err(out, 502, e),
                 }
             }
+            Err((st, msg)) => send_err(out, st, msg),
         }
-        None => FORTITUDE_DEFAULT_RPC.to_string(),
+        return;
+    }
+    let Ok(body_str) = core::str::from_utf8(raw) else {
+        send_err(out, 400, "invalid utf-8 body");
+        return;
     };
-    let mut full = String::with_capacity(base.len() + path.len());
-    full.push_str(&base);
-    full.push_str(&path);
+    handle_fortitude_rpc(body_str, out);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn handle_fortitude_rpc(body: &str, out: ResponseOutparam) {
+    let (method, full) = match fortitude_rpc_validate_and_url(body) {
+        Ok(v) => v,
+        Err((st, msg)) => {
+            send_err(out, st, msg);
+            return;
+        }
+    };
     let json_body_raw = json_get_raw(body, "body");
     let raw_body_str = if json_body_raw.is_none() {
         json_get_str(body, "rawBody")
@@ -1658,6 +2417,37 @@ fn handle_fortitude_rpc(body: &str, out: ResponseOutparam) {
     }
 }
 
+pub(crate) fn build_lifi_quote_url(
+    from_chain: u64,
+    to_chain: u64,
+    from_tok: &str,
+    to_tok: &str,
+    from_amt: &str,
+    from_addr: &str,
+    slip: &str,
+) -> String {
+    let mut url = String::from("https://li.quest/v1/quote?fromChain=");
+    push_u64(&mut url, from_chain);
+    url.push_str("&toChain=");
+    push_u64(&mut url, to_chain);
+    url.push_str("&fromToken=");
+    push_url_encoded(&mut url, from_tok);
+    url.push_str("&toToken=");
+    push_url_encoded(&mut url, to_tok);
+    url.push_str("&fromAmount=");
+    push_url_encoded(&mut url, from_amt);
+    url.push_str("&fromAddress=");
+    push_url_encoded(&mut url, from_addr);
+    // Explicitly pin destination recipient to the user's own address (`INTERCHAIN-001` B1).
+    url.push_str("&toAddress=");
+    push_url_encoded(&mut url, from_addr);
+    url.push_str("&slippage=");
+    url.push_str(slip);
+    url.push_str("&integrator=honeypot");
+    url
+}
+
+#[cfg(target_arch = "wasm32")]
 fn handle_swap_quote(body: &str, out: ResponseOutparam) {
     let from_chain = json_get_u64(body, "fromChain").unwrap_or(1);
     let to_chain = json_get_u64(body, "toChain").unwrap_or(from_chain);
@@ -1675,27 +2465,22 @@ fn handle_swap_quote(body: &str, out: ResponseOutparam) {
         send_err(out, 400, "invalid slippage");
         return;
     }
-    let mut url = String::from("https://li.quest/v1/quote?fromChain=");
-    push_u64(&mut url, from_chain);
-    url.push_str("&toChain=");
-    push_u64(&mut url, to_chain);
-    url.push_str("&fromToken=");
-    push_url_encoded(&mut url, &from_tok);
-    url.push_str("&toToken=");
-    push_url_encoded(&mut url, &to_tok);
-    url.push_str("&fromAmount=");
-    push_url_encoded(&mut url, &from_amt);
-    url.push_str("&fromAddress=");
-    push_url_encoded(&mut url, &from_addr);
-    url.push_str("&slippage=");
-    url.push_str(slip);
-    url.push_str("&integrator=honeypot");
+    let url = build_lifi_quote_url(
+        from_chain,
+        to_chain,
+        &from_tok,
+        &to_tok,
+        &from_amt,
+        &from_addr,
+        slip,
+    );
     match forward_http("GET", &url, None, &[("accept", "application/json")], MAX_RPC_RESP) {
         Ok((st, bytes)) => send_bytes(out, st, "application/json; charset=utf-8", "no-store", &bytes, false),
         Err(e) => send_err(out, 502, e),
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 fn handle_bridge_status(body: &str, out: ResponseOutparam) {
     let Some(tx_hash) = json_get_str(body, "txHash") else {
         send_err(out, 400, "missing txHash");
@@ -1765,14 +2550,46 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-fn handle_fortscan_sources_proxy(addr: &str, out: ResponseOutparam) {
+pub(crate) fn fortscan_sources_upstream_url(
+    addr: &str,
+    raw_path: &str,
+) -> Result<String, (u16, &'static str)> {
     let clean = addr.trim();
     if !mcp::is_valid_fort1_bech32m(clean) {
-        send_err(out, 400, "invalid Fortitude contract address");
-        return;
+        return Err((400, "invalid Fortitude contract address"));
+    }
+    let mut chain_param: Option<&str> = None;
+    if let Some((_, query)) = raw_path.split_once('?') {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "chain" && !v.is_empty() {
+                    if matches!(v, "4134" | "4314") {
+                        chain_param = Some(v);
+                    } else {
+                        return Err((400, "invalid Fortitude chain query parameter"));
+                    }
+                }
+            }
+        }
     }
     let mut url = String::from("https://fortscan.grexie.com/api/v1/sources/");
     url.push_str(clean);
+    if let Some(c) = chain_param {
+        url.push_str("?chain=");
+        url.push_str(c);
+    }
+    Ok(url)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn handle_fortscan_sources_proxy(addr: &str, raw_path: &str, out: ResponseOutparam) {
+    let url = match fortscan_sources_upstream_url(addr, raw_path) {
+        Ok(u) => u,
+        Err((st, msg)) => {
+            send_err(out, st, msg);
+            return;
+        }
+    };
     match forward_http(
         "GET",
         &url,
@@ -1792,6 +2609,7 @@ fn handle_fortscan_sources_proxy(addr: &str, out: ResponseOutparam) {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 fn handle_icon_proxy(raw_path: &str, out: ResponseOutparam) {
     let query = raw_path.split_once('?').map(|(_, q)| q).unwrap_or("");
     let mut target: Option<String> = None;
@@ -1843,6 +2661,7 @@ fn handle_icon_proxy(raw_path: &str, out: ResponseOutparam) {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 fn handle_prices(body: &str, out: ResponseOutparam) {
     let Some(arr) = json_get_raw(body, "coins") else {
         send_err(out, 400, "missing coins");
@@ -1866,6 +2685,7 @@ fn handle_prices(body: &str, out: ResponseOutparam) {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 fn forward_http(
     method_str: &str,
     url: &str,
@@ -1949,9 +2769,34 @@ fn forward_http(
     Ok((status, out_bytes))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+std::thread_local! {
+    static MOCK_HTTP: std::cell::RefCell<Option<(u16, Vec<u8>)>> = std::cell::RefCell::new(None);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn set_mock_http_response(resp: Option<(u16, Vec<u8>)>) {
+    MOCK_HTTP.with(|cell| *cell.borrow_mut() = resp);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn forward_http(
+    _method_str: &str,
+    url: &str,
+    _body: Option<&[u8]>,
+    _extra_headers: &[(&str, &str)],
+    _max_resp_bytes: usize,
+) -> Result<(u16, Vec<u8>), &'static str> {
+    let _ = parse_safe_https_url(url, 4096).ok_or("invalid https url")?;
+    MOCK_HTTP.with(|cell| {
+        cell.borrow()
+            .clone()
+            .ok_or("mock http response not configured")
+    })
+}
+
 fn find_json_value_start(json: &str, key: &str) -> Option<usize> {
     let bytes = json.as_bytes();
-    let kb = key.as_bytes();
     let mut i = 0;
     let mut depth = 0usize;
     let mut in_str = false;
@@ -1979,19 +2824,40 @@ fn find_json_value_start(json: &str, key: &str) -> Option<usize> {
             continue;
         }
         if c == b'"' {
-            let end_q = i + 1 + kb.len();
-            if depth == 1 && end_q < bytes.len() && bytes[end_q] == b'"' && &bytes[i + 1..end_q] == kb {
-                let mut j = end_q + 1;
+            if depth == 1 {
+                // Scan full JSON string token and unescape `\uXXXX` keys before comparing (`WALLET-004` B4)
+                let start_q = i;
+                let mut q = i + 1;
+                while q < bytes.len() {
+                    if bytes[q] == b'\\' {
+                        q += 2;
+                        continue;
+                    }
+                    if bytes[q] == b'"' {
+                        break;
+                    }
+                    q += 1;
+                }
+                if q >= bytes.len() || bytes[q] != b'"' {
+                    return None;
+                }
+                let mut j = q + 1;
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
                 if j < bytes.len() && bytes[j] == b':' {
-                    j += 1;
-                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                        j += 1;
+                    if let Some(decoded_key) = json_unescape_str(&json[start_q..=q]) {
+                        if decoded_key == key {
+                            j += 1;
+                            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                                j += 1;
+                            }
+                            return Some(j);
+                        }
                     }
-                    return Some(j);
                 }
+                i = q + 1;
+                continue;
             }
             in_str = true;
             i += 1;
@@ -2025,7 +2891,7 @@ fn json_get_raw<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     }
     if first == b'{' || first == b'[' {
         let mut i = start;
-        let mut depth = 0usize;
+        let mut stack: Vec<u8> = Vec::new();
         let mut in_str = false;
         while i < bytes.len() {
             let c = bytes[i];
@@ -2042,11 +2908,22 @@ fn json_get_raw<'a>(json: &'a str, key: &str) -> Option<&'a str> {
             }
             if c == b'"' {
                 in_str = true;
-            } else if c == b'{' || c == b'[' {
-                depth += 1;
+            } else if c == b'{' {
+                if stack.len() >= 64 {
+                    return None;
+                }
+                stack.push(b'}');
+            } else if c == b'[' {
+                if stack.len() >= 64 {
+                    return None;
+                }
+                stack.push(b']');
             } else if c == b'}' || c == b']' {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
+                let expected = stack.pop()?;
+                if expected != c {
+                    return None;
+                }
+                if stack.is_empty() {
                     return Some(&json[start..=i]);
                 }
             }
@@ -2062,6 +2939,7 @@ fn json_get_raw<'a>(json: &'a str, key: &str) -> Option<&'a str> {
 }
 
 struct JsonValidator<'a> {
+    s: &'a str,
     b: &'a [u8],
     i: usize,
 }
@@ -2071,6 +2949,14 @@ impl<'a> JsonValidator<'a> {
         while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\r' | b'\n') {
             self.i += 1;
         }
+    }
+
+    fn parse_string_unescaped(&mut self) -> Option<String> {
+        let start = self.i;
+        if !self.parse_string() {
+            return None;
+        }
+        json_unescape_str(&self.s[start..self.i])
     }
 
     fn parse_string(&mut self) -> bool {
@@ -2236,11 +3122,17 @@ impl<'a> JsonValidator<'a> {
             self.i += 1;
             return true;
         }
+        // Reject duplicate keys (after `\uXXXX` unescaping) at EVERY object level (`WALLET-004` B4).
+        let mut seen_keys: Vec<String> = Vec::new();
         loop {
             self.skip_ws();
-            if !self.parse_string() {
+            let Some(key) = self.parse_string_unescaped() else {
+                return false;
+            };
+            if seen_keys.iter().any(|k| k == &key) {
                 return false;
             }
+            seen_keys.push(key);
             self.skip_ws();
             if self.i >= self.b.len() || self.b[self.i] != b':' {
                 return false;
@@ -2267,15 +3159,47 @@ impl<'a> JsonValidator<'a> {
     }
 }
 
-/// Strict RFC 8259 JSON object syntax validator (`[HP-02]`), rejecting unquoted keys,
-/// trailing commas, malformed escapes, leading-zero numbers, and trailing garbage.
-fn is_valid_json_object(raw: &str) -> bool {
+/// Strict RFC 8259 JSON object syntax validator (`[HP-02]`, `WALLET-004`), rejecting unquoted keys,
+/// duplicate keys (including `\uXXXX`-escaped duplicates), trailing commas, malformed escapes,
+/// leading-zero numbers, and trailing garbage.
+pub(crate) fn is_valid_json_object(raw: &str) -> bool {
     let mut v = JsonValidator {
+        s: raw,
         b: raw.as_bytes(),
         i: 0,
     };
     v.skip_ws();
     if !v.parse_object(0) {
+        return false;
+    }
+    v.skip_ws();
+    v.i == v.b.len()
+}
+
+/// Strict RFC 8259 JSON array syntax validator (`WALLET-004`).
+pub(crate) fn is_valid_json_array(raw: &str) -> bool {
+    let mut v = JsonValidator {
+        s: raw,
+        b: raw.as_bytes(),
+        i: 0,
+    };
+    v.skip_ws();
+    if !v.parse_array(0) {
+        return false;
+    }
+    v.skip_ws();
+    v.i == v.b.len()
+}
+
+/// Strict RFC 8259 JSON value syntax validator (`WALLET-004`).
+pub(crate) fn is_valid_json_value(raw: &str) -> bool {
+    let mut v = JsonValidator {
+        s: raw,
+        b: raw.as_bytes(),
+        i: 0,
+    };
+    v.skip_ws();
+    if !v.parse_value(0) {
         return false;
     }
     v.skip_ws();
@@ -2434,6 +3358,17 @@ fn push_u64_padded15(out: &mut String, n: u64) {
     }
 }
 
+pub(crate) const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss://honeypot.grexie.com https://fortscan.grexie.com https://fortscan.solid.grexie.com https://grants.fortitude.grexie.com https://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+pub(crate) fn coop_header_for_path(path: &str) -> &'static str {
+    if path == "/oracle-bridge" {
+        "unsafe-none"
+    } else {
+        "same-origin"
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 fn read_incoming_body_checked(request: &IncomingRequest, max_bytes: usize) -> Result<Vec<u8>, ()> {
     let mut out = Vec::new();
     let Ok(in_body) = request.consume() else {
@@ -2444,18 +3379,23 @@ fn read_incoming_body_checked(request: &IncomingRequest, max_bytes: usize) -> Re
     };
     loop {
         match stream.blocking_read(8192) {
-            Ok(chunk) if !chunk.is_empty() => {
+            Ok(chunk) => {
+                if chunk.is_empty() {
+                    continue;
+                }
                 if out.len().saturating_add(chunk.len()) > max_bytes {
                     return Err(());
                 }
                 out.extend_from_slice(&chunk);
             }
-            _ => break,
+            Err(StreamError::Closed) => break,
+            Err(StreamError::LastOperationFailed(_)) => return Err(()),
         }
     }
     Ok(out)
 }
 
+#[cfg(target_arch = "wasm32")]
 fn send_err(out: ResponseOutparam, status: u16, msg: &str) {
     let mut body = String::from(r#"{"error":""#);
     push_json_escaped(&mut body, msg);
@@ -2463,6 +3403,7 @@ fn send_err(out: ResponseOutparam, status: u16, msg: &str) {
     send_bytes(out, status, "application/json; charset=utf-8", "no-store", body.as_bytes(), false);
 }
 
+#[cfg(target_arch = "wasm32")]
 fn send_wc_err(out: ResponseOutparam, status: u16, msg: &str) {
     let mut body = String::from(r#"{"error":""#);
     push_json_escaped(&mut body, msg);
@@ -2473,6 +3414,7 @@ fn send_wc_err(out: ResponseOutparam, status: u16, msg: &str) {
 /// Anonymous, credential-free CORS strictly for the encrypted WalletConnect relay routes
 /// (`/api/wc/publish`, `/api/wc/poll`, `/api/wc/ack` and their `OPTIONS` preflights).
 /// Never emits `Access-Control-Allow-Credentials`.
+#[cfg(target_arch = "wasm32")]
 fn send_wc_bytes(out: ResponseOutparam, status: u16, content_type: &str, body: &[u8]) {
     let headers = Fields::new();
     let _ = headers.set(&"content-type".to_string(), &[content_type.as_bytes().to_vec()]);
@@ -2485,6 +3427,27 @@ fn send_wc_bytes(out: ResponseOutparam, status: u16, content_type: &str, body: &
     send_raw_with_headers(out, status, headers, body, false);
 }
 
+#[cfg(target_arch = "wasm32")]
+fn send_html_for_path(
+    out: ResponseOutparam,
+    path: &str,
+    status: u16,
+    cache_control: &str,
+    body: &[u8],
+    is_head: bool,
+) {
+    let headers = Fields::new();
+    let _ = headers.set(&"content-type".to_string(), &[b"text/html; charset=utf-8".to_vec()]);
+    let _ = headers.set(&"content-length".to_string(), &[u64_to_bytes(body.len() as u64)]);
+    let _ = headers.set(&"cache-control".to_string(), &[cache_control.as_bytes().to_vec()]);
+    let _ = headers.set(
+        &"cross-origin-opener-policy".to_string(),
+        &[coop_header_for_path(path).as_bytes().to_vec()],
+    );
+    send_raw_with_headers(out, status, headers, body, is_head);
+}
+
+#[cfg(target_arch = "wasm32")]
 fn send_bytes(
     out: ResponseOutparam,
     status: u16,
@@ -2500,6 +3463,7 @@ fn send_bytes(
     send_raw_with_headers(out, status, headers, body, is_head);
 }
 
+#[cfg(target_arch = "wasm32")]
 fn send_bytes_gzip(
     out: ResponseOutparam,
     status: u16,
@@ -2517,6 +3481,7 @@ fn send_bytes_gzip(
     send_raw_with_headers(out, status, headers, body, is_head);
 }
 
+#[cfg(target_arch = "wasm32")]
 fn send_raw_with_headers(
     out: ResponseOutparam,
     status: u16,
@@ -2527,7 +3492,13 @@ fn send_raw_with_headers(
     if !headers.has(&"content-security-policy".to_string()) {
         let _ = headers.set(
             &"content-security-policy".to_string(),
-            &[b"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss://honeypot.grexie.com https://fortscan.grexie.com https://fortscan.grexie.dev https://grants.fortitude.grexie.com https://*.fortitude.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".to_vec()],
+            &[DEFAULT_CSP.as_bytes().to_vec()],
+        );
+    }
+    if !headers.has(&"cross-origin-opener-policy".to_string()) {
+        let _ = headers.set(
+            &"cross-origin-opener-policy".to_string(),
+            &[b"same-origin".to_vec()],
         );
     }
     if !headers.has(&"x-frame-options".to_string()) {
@@ -2692,4 +3663,803 @@ fn sha256_hex(data: &[u8]) -> String {
         }
     }
     hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::alloc::{GlobalAlloc, Layout};
+
+    fn test_fort1_addr() -> String {
+        // Build a valid Bech32m fort1... address for a 32-byte payload [0x11; 32]
+        const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+        let payload = [0x11u8; 32];
+        let mut data5 = Vec::new();
+        let mut acc: u32 = 0;
+        let mut bits: u32 = 0;
+        for &b in &payload {
+            acc = (acc << 8) | (b as u32);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                data5.push(((acc >> bits) & 31) as u8);
+            }
+        }
+        if bits > 0 {
+            data5.push(((acc << (5 - bits)) & 31) as u8);
+        }
+        let mut vals = Vec::new();
+        for &b in b"fort" {
+            vals.push(b >> 5);
+        }
+        vals.push(0);
+        for &b in b"fort" {
+            vals.push(b & 31);
+        }
+        vals.extend_from_slice(&data5);
+        vals.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        let polymod = {
+            const GEN: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+            let mut chk: u32 = 1;
+            for &v in &vals {
+                let top = chk >> 25;
+                chk = ((chk & 0x1ffffff) << 5) ^ (v as u32);
+                for (i, &g) in GEN.iter().enumerate() {
+                    if (top >> i) & 1 != 0 {
+                        chk ^= g;
+                    }
+                }
+            }
+            chk ^ 0x2bc830a3
+        };
+        let mut out = String::from("fort1");
+        for &d in &data5 {
+            out.push(CHARSET[d as usize] as char);
+        }
+        for i in 0..6 {
+            let v = ((polymod >> (5 * (5 - i))) & 31) as usize;
+            out.push(CHARSET[v] as char);
+        }
+        assert!(mcp::is_valid_fort1_bech32m(&out));
+        out
+    }
+
+    fn create_test_vault(vault_id: &str, auth_token: &str, seed_fp: &str, updated_at: u64) {
+        let auth_hash = sha256_hex(auth_token.as_bytes());
+        let mut body = String::from(r#"{"vaultId":""#);
+        body.push_str(vault_id);
+        body.push_str(r#"","authToken":""#);
+        body.push_str(auth_token);
+        body.push_str(r#"","authHash":""#);
+        body.push_str(&auth_hash);
+        body.push_str(r#"","seedFingerprint":""#);
+        body.push_str(seed_fp);
+        body.push_str(r#"","updatedAt":"#);
+        push_u64(&mut body, updated_at);
+        body.push_str(r#","envelope":{"v":1,"scheme":"passkey-prf-aes256gcm","ct":"abc"}}"#);
+        let (st, resp) = vault_put_inner(&body);
+        assert_eq!(st, 200, "create_test_vault failed: {}", resp);
+    }
+
+    #[test]
+    fn test_freelist_alloc_reclaims_without_oom() {
+        // 2 MiB allocator serving 32 MiB of sequential 512 KiB alloc/free cycles (`WALLET-013`).
+        static TEST_ALLOC: FreeListAlloc<{ 2 * 1024 * 1024 }> = FreeListAlloc::new();
+        let layout = Layout::from_size_align(512 * 1024, 16).unwrap();
+        for i in 0..64 {
+            unsafe {
+                let p = TEST_ALLOC.alloc(layout);
+                assert!(!p.is_null(), "OOM at iteration {}", i);
+                core::ptr::write_bytes(p, (i & 0xff) as u8, 512 * 1024);
+                TEST_ALLOC.dealloc(p, layout);
+            }
+        }
+    }
+
+    #[test]
+    fn test_fortitude_path_allowlist_tx_blocks_nullifiers() {
+        let h64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert!(is_allowed_fortitude_path(&format!("/tx/{}", h64)));
+        assert!(is_allowed_fortitude_path(&format!("/tx/0x{}?witnesses=false", h64)));
+        assert!(is_allowed_fortitude_path(&format!("/tx/{}?witnesses=true", h64)));
+        assert!(is_allowed_fortitude_path("/blocks?from=1&to=100&witnesses=false"));
+        assert!(is_allowed_fortitude_path("/nullifiers?prefix=ab"));
+        assert!(!is_allowed_fortitude_path("/tx/deadbeef"));
+        assert!(!is_allowed_fortitude_path(&format!("/tx/{}?evil=1", h64)));
+        assert!(!is_allowed_fortitude_path("/tx/../admin"));
+        assert!(!is_allowed_fortitude_path("/admin"));
+    }
+
+    #[test]
+    fn test_rpc_proxy_allowlists_and_jsonrpc_validation() {
+        // Unlisted EVM custom RPC rejected with 403 (`WALLET-013`)
+        let bad_evm = r#"{"chainId":1,"rpcUrl":"https://evil.example.com/rpc","payload":{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}}"#;
+        assert_eq!(evm_rpc_validate_and_urls(bad_evm).unwrap_err().0, 403);
+
+        // Official EVM RPC allowed
+        let ok_evm = r#"{"chainId":1,"rpcUrl":"https://ethereum-rpc.publicnode.com","payload":{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}}"#;
+        assert!(evm_rpc_validate_and_urls(ok_evm).is_ok());
+
+        // Non JSON-RPC 2.0 payload rejected with 400
+        let bad_payload = r#"{"chainId":1,"payload":{"hello":"world"}}"#;
+        assert_eq!(evm_rpc_validate_and_urls(bad_payload).unwrap_err().0, 400);
+
+        // Unlisted Fortitude RPC rejected with 403
+        let bad_fort = r#"{"path":"/status","rpcUrl":"https://evil.example.com"}"#;
+        assert_eq!(fortitude_rpc_validate_and_url(bad_fort).unwrap_err().0, 403);
+
+        // Official Fortitude RPC allowed
+        let ok_fort = r#"{"path":"/status","rpcUrl":"https://rpc.testnet-maranaia.fortitude.grexie.com"}"#;
+        assert!(fortitude_rpc_validate_and_url(ok_fort).is_ok());
+    }
+
+    #[test]
+    fn test_fortscan_sources_chain_forwarding() {
+        let addr = test_fort1_addr();
+        let u = fortscan_sources_upstream_url(&addr, &format!("/api/fortscan/sources/{}?chain=4314", addr)).unwrap();
+        assert_eq!(u, format!("https://fortscan.grexie.com/api/v1/sources/{}?chain=4314", addr));
+        let bad = fortscan_sources_upstream_url(&addr, &format!("/api/fortscan/sources/{}?chain=9999", addr));
+        assert_eq!(bad.unwrap_err().0, 400);
+    }
+
+    #[test]
+    fn test_json_get_raw_mismatched_brackets_and_validators() {
+        // Mismatched brackets must NOT trick json_get_raw (`WALLET-004`)
+        assert_eq!(json_get_raw(r#"{"a":[[},"b":"ok"}"#, "a"), None);
+        assert!(is_valid_json_array(r#"[1, "two", {"three": [true, null]}]"#));
+        assert!(!is_valid_json_array(r#"[{"a":}]"#));
+        assert!(!is_valid_json_array(r#"[1, 2,]"#));
+        assert!(!is_valid_json_array(r#"[] trailing"#));
+    }
+
+    #[test]
+    fn test_vault_recovery_no_seedfp_lock_and_monotonic_cas() {
+        db::mock_clear();
+        set_mock_now_ms(1_780_000_000_000);
+        let fp = "1111111111111111111111111111111111111111111111111111111111111111";
+        let tok1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tok2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        // Two distinct Passkey vaults sharing the same seedFingerprint MUST both succeed (`WALLET-010`)
+        create_test_vault("hp_v_orig", tok1, fp, 1000);
+        create_test_vault("hp_v_recovered", tok2, fp, 1000);
+
+        // Stale updatedAt must fail with 409 Conflict (`WALLET-012`)
+        let auth_hash1 = sha256_hex(tok1.as_bytes());
+        let stale = format!(
+            r#"{{"vaultId":"hp_v_orig","authToken":"{}","authHash":"{}","updatedAt":999,"envelope":{{"v":1}}}}"#,
+            tok1, auth_hash1
+        );
+        assert_eq!(vault_put_inner(&stale).0, 409);
+
+        // Newer updatedAt succeeds
+        let newer = format!(
+            r#"{{"vaultId":"hp_v_orig","authToken":"{}","authHash":"{}","updatedAt":1001,"envelope":{{"v":2}}}}"#,
+            tok1, auth_hash1
+        );
+        assert_eq!(vault_put_inner(&newer).0, 200);
+    }
+
+    #[test]
+    fn test_session_max_expires_cap_and_vault_rebind_invalidation() {
+        db::mock_clear();
+        set_mock_now_ms(1_780_000_000_000);
+        let fp = "2222222222222222222222222222222222222222222222222222222222222222";
+        let tok = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        create_test_vault("hp_sess_v1", tok, fp, 1000);
+
+        let create_body = format!(
+            r#"{{"vaultId":"hp_sess_v1","authToken":"{}","ttlSeconds":3600}}"#,
+            tok
+        );
+        let (st, resp) = session_create_inner(&create_body);
+        assert_eq!(st, 200);
+        let sid = json_get_str(&resp, "sessionId").unwrap();
+        let stok = json_get_str(&resp, "sessionToken").unwrap();
+        let max_exp = json_get_u64(&resp, "maxExpiresAt").unwrap();
+        assert_eq!(max_exp, 1_780_000_000_000 + MAX_SESSION_ABS_TTL_MS);
+
+        // Resume works within hard cap
+        set_mock_now_ms(1_780_000_000_000 + 1_800_000);
+        let resume_body = format!(
+            r#"{{"sessionId":"{}","sessionToken":"{}","ttlSeconds":3600}}"#,
+            sid, stok
+        );
+        assert_eq!(session_resume_inner(&resume_body).0, 200);
+
+        // Past hard 8h cap: session MUST fail even with sliding pings (`WALLET-012`)
+        set_mock_now_ms(max_exp + 1);
+        assert_eq!(session_resume_inner(&resume_body).0, 403);
+
+        // Fresh session invalidated when vault Passkey is rotated (new authHash)
+        set_mock_now_ms(1_780_000_000_000);
+        let (st2, resp2) = session_create_inner(&create_body);
+        assert_eq!(st2, 200);
+        let sid2 = json_get_str(&resp2, "sessionId").unwrap();
+        let stok2 = json_get_str(&resp2, "sessionToken").unwrap();
+        let rebind_tok = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        // Simulate Passkey rebind changing authHash in VAULT#
+        let _ = db::put_item(
+            TABLE_VAULTS,
+            &db::Item {
+                pk: "VAULT#hp_sess_v1".to_string(),
+                sk: Some("LATEST".to_string()),
+                attributes_json: format!(
+                    r#"{{"vaultId":"hp_sess_v1","authHash":"{}","updatedAt":2000}}"#,
+                    sha256_hex(rebind_tok.as_bytes())
+                ),
+            },
+        );
+        let resume_body2 = format!(
+            r#"{{"sessionId":"{}","sessionToken":"{}","ttlSeconds":3600}}"#,
+            sid2, stok2
+        );
+        assert_eq!(session_resume_inner(&resume_body2).0, 403);
+    }
+
+    #[test]
+    fn test_wc_relay_ttl_pruning_and_per_topic_cap() {
+        db::mock_clear();
+        set_mock_now_ms(1_780_000_000_000);
+        let auth = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let pub1 = format!(
+            r#"{{"topic":"t_demo_001","id":"m1","sender":"s1","ciphertext":"AAAA","auth":"{}"}}"#,
+            auth
+        );
+        assert_eq!(wc_publish_inner(&pub1).0, 200);
+
+        // Advance past 10m TTL -> poll must prune expired message (`WALLET-016`)
+        set_mock_now_ms(1_780_000_000_000 + WC_MSG_TTL_MS + 1000);
+        let poll = format!(r#"{{"topic":"t_demo_001","auth":"{}"}}"#, auth);
+        let (pst, presp) = wc_poll_inner(&poll);
+        assert_eq!(pst, 200);
+        assert_eq!(presp, r#"{"messages":[]}"#);
+
+        // Rate limit per topic (>60/min -> 429)
+        let mut hit_429 = false;
+        for i in 0..70 {
+            let p = format!(
+                r#"{{"topic":"t_demo_002","id":"m{}","sender":"s1","ciphertext":"AAAA","auth":"{}"}}"#,
+                i, auth
+            );
+            let (st, _) = wc_publish_inner(&p);
+            if st == 429 {
+                hit_429 = true;
+                break;
+            }
+            assert_eq!(st, 200);
+        }
+        assert!(hit_429, "expected 429 rate limit on rapid WC publishes");
+    }
+
+    #[test]
+    fn test_security_headers_coop_and_csp() {
+        assert_eq!(coop_header_for_path("/"), "same-origin");
+        assert_eq!(coop_header_for_path("/action"), "same-origin");
+        assert_eq!(coop_header_for_path("/oracle-bridge"), "unsafe-none");
+        assert!(!DEFAULT_CSP.contains("fortscan.grexie.dev"));
+        assert!(!DEFAULT_CSP.contains("*.fortitude.grexie.com"));
+        assert!(DEFAULT_CSP.contains("https://fortscan.grexie.com"));
+        assert!(DEFAULT_CSP.contains("https://fortscan.solid.grexie.com"));
+    }
+
+    #[test]
+    fn test_oauth_redirect_uri_and_pkce_case_sensitivity() {
+        // Userinfo spoofing MUST be rejected (`WALLET-009`)
+        assert!(!mcp::is_allowed_redirect_uri("https://evil.com:443@good.com/cb"));
+        assert!(!mcp::is_allowed_redirect_uri("https://user@good.com/cb"));
+        assert!(!mcp::is_allowed_redirect_uri("https://localhost/cb"));
+        assert!(!mcp::is_allowed_redirect_uri("https://127.0.0.1/cb"));
+        assert!(!mcp::is_allowed_redirect_uri("http://127.0.0.1@evil.com/cb"));
+        assert!(mcp::is_allowed_redirect_uri("http://127.0.0.1:8787/cb"));
+        assert!(mcp::is_allowed_redirect_uri("https://app.example.com/oauth/cb"));
+        assert!(mcp::is_allowed_redirect_uri("cursor://anysphere.cursor-mcp/cb"));
+
+        // PKCE S256 must be exact case-sensitive (`WALLET-009`)
+        let verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
+        let digest_hex = sha256_hex(verifier.as_bytes());
+        let mut raw = [0u8; 32];
+        for i in 0..32 {
+            raw[i] = u8::from_str_radix(&digest_hex[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        // Base64URL encode
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut chall = String::new();
+        let mut idx = 0;
+        while idx + 3 <= 32 {
+            let n = ((raw[idx] as u32) << 16) | ((raw[idx + 1] as u32) << 8) | (raw[idx + 2] as u32);
+            chall.push(T[((n >> 18) & 63) as usize] as char);
+            chall.push(T[((n >> 12) & 63) as usize] as char);
+            chall.push(T[((n >> 6) & 63) as usize] as char);
+            chall.push(T[(n & 63) as usize] as char);
+            idx += 3;
+        }
+        let n = ((raw[30] as u32) << 16) | ((raw[31] as u32) << 8);
+        chall.push(T[((n >> 18) & 63) as usize] as char);
+        chall.push(T[((n >> 12) & 63) as usize] as char);
+        chall.push(T[((n >> 6) & 63) as usize] as char);
+        assert!(mcp::verify_pkce_s256(verifier, &chall));
+        // Flip case of first ASCII letter -> MUST FAIL!
+        let flipped: String = chall
+            .chars()
+            .map(|c| {
+                if c.is_ascii_lowercase() {
+                    c.to_ascii_uppercase()
+                } else if c.is_ascii_uppercase() {
+                    c.to_ascii_lowercase()
+                } else {
+                    c
+                }
+            })
+            .collect();
+        assert_ne!(chall, flipped);
+        assert!(!mcp::verify_pkce_s256(verifier, &flipped));
+    }
+
+    #[test]
+    fn test_oauth_full_flow_registration_binding_and_revocation() {
+        db::mock_clear();
+        set_mock_now_ms(1_780_000_000_000);
+        let tok = "1122334455667788990011223344556677889900112233445566778899001122";
+        create_test_vault("hp_oauth_v1", tok, "3333333333333333333333333333333333333333333333333333333333333333", 1000);
+
+        // Unregistered client_id rejected on /oauth/authorize
+        assert_eq!(
+            mcp::validate_oauth_authorize_query("client_id=hcid_fake&redirect_uri=http://127.0.0.1:9000/cb").unwrap_err().0,
+            400
+        );
+
+        // Register legitimate client (with explicit client IP for partitioned DCR rate-limiting)
+        let (rst, rbody) = mcp::oauth_register_inner(
+            r#"{"client_name":"Test Agent","redirect_uris":["http://127.0.0.1:9000/cb"]}"#,
+            Some("198.51.100.10"),
+        );
+        assert_eq!(rst, 201);
+        let client_id = json_get_str(&rbody, "client_id").unwrap();
+
+        // Registered client + matching redirect_uri succeeds; wrong redirect_uri fails
+        assert!(mcp::validate_oauth_authorize_query(&format!(
+            "client_id={}&redirect_uri=http://127.0.0.1:9000/cb",
+            client_id
+        ))
+        .is_ok());
+        assert_eq!(
+            mcp::validate_oauth_authorize_query(&format!(
+                "client_id={}&redirect_uri=http://127.0.0.1:9999/evil",
+                client_id
+            ))
+            .unwrap_err()
+            .0,
+            400
+        );
+
+        // Approve OAuth with PKCE S256
+        let verifier = "v0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let dhex = sha256_hex(verifier.as_bytes());
+        let mut raw = [0u8; 32];
+        for i in 0..32 {
+            raw[i] = u8::from_str_radix(&dhex[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut challenge = String::new();
+        let mut idx = 0;
+        while idx + 3 <= 32 {
+            let n = ((raw[idx] as u32) << 16) | ((raw[idx + 1] as u32) << 8) | (raw[idx + 2] as u32);
+            challenge.push(T[((n >> 18) & 63) as usize] as char);
+            challenge.push(T[((n >> 12) & 63) as usize] as char);
+            challenge.push(T[((n >> 6) & 63) as usize] as char);
+            challenge.push(T[(n & 63) as usize] as char);
+            idx += 3;
+        }
+        let n = ((raw[30] as u32) << 16) | ((raw[31] as u32) << 8);
+        challenge.push(T[((n >> 18) & 63) as usize] as char);
+        challenge.push(T[((n >> 12) & 63) as usize] as char);
+        challenge.push(T[((n >> 6) & 63) as usize] as char);
+
+        let approve_body = format!(
+            r#"{{"vaultId":"hp_oauth_v1","authToken":"{}","client_id":"{}","redirect_uri":"http://127.0.0.1:9000/cb","code_challenge":"{}","code_challenge_method":"S256"}}"#,
+            tok, client_id, challenge
+        );
+        let (ast, abody) = mcp::oauth_approve_inner(&approve_body);
+        assert_eq!(ast, 200, "approve failed: {}", abody);
+        let redir_to = json_get_str(&abody, "redirect_to").unwrap();
+        let code = redir_to.split("code=").nth(1).unwrap().to_string();
+
+        // Missing redirect_uri on /oauth/token MUST fail (`WALLET-009`)
+        let bad_tok_req = format!(
+            r#"{{"grant_type":"authorization_code","code":"{}","client_id":"{}","code_verifier":"{}"}}"#,
+            code, client_id, verifier
+        );
+        assert_eq!(mcp::oauth_token_inner(&bad_tok_req).0, 400);
+
+        // Fresh approve & full valid exchange
+        let (ast2, abody2) = mcp::oauth_approve_inner(&approve_body);
+        assert_eq!(ast2, 200);
+        let code2 = json_get_str(&abody2, "redirect_to")
+            .unwrap()
+            .split("code=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let ok_tok_req = format!(
+            r#"{{"grant_type":"authorization_code","code":"{}","client_id":"{}","redirect_uri":"http://127.0.0.1:9000/cb","code_verifier":"{}"}}"#,
+            code2, client_id, verifier
+        );
+        let (tst, tbody) = mcp::oauth_token_inner(&ok_tok_req);
+        assert_eq!(tst, 200, "token failed: {}", tbody);
+        let access_token = json_get_str(&tbody, "access_token").unwrap();
+        assert_eq!(mcp::resolve_mcp_vault_token(&access_token).as_deref(), Some("hp_oauth_v1"));
+
+        // List & revoke token via API (`WALLET-009`)
+        let list_req = format!(r#"{{"vaultId":"hp_oauth_v1","authToken":"{}"}}"#, tok);
+        let (lst, lbody) = mcp::mcp_tokens_list_inner(&list_req);
+        assert_eq!(lst, 200);
+        assert!(lbody.contains(&client_id));
+
+        let del_req = format!(r#"{{"vaultId":"hp_oauth_v1","authToken":"{}"}}"#, tok);
+        let (dst, _) = mcp::mcp_profile_delete_inner(&del_req, None, None);
+        assert_eq!(dst, 200);
+        assert_eq!(mcp::resolve_mcp_vault_token(&access_token), None);
+    }
+
+    #[test]
+    fn test_action_auth_ownership_single_use_and_intent_preservation() {
+        db::mock_clear();
+        set_mock_now_ms(1_780_000_000_000);
+        let tok_a = "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111";
+        let tok_b = "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222";
+        create_test_vault("hp_vault_a", tok_a, "4444444444444444444444444444444444444444444444444444444444444444", 1000);
+        create_test_vault("hp_vault_b", tok_b, "5555555555555555555555555555555555555555555555555555555555555555", 1000);
+
+        let target = test_fort1_addr();
+        let tool_res = mcp::execute_honeypot_tool(
+            "honeypot_create_send_link",
+            &format!(r#"{{"chain_id":4314,"to":"{}","amount":"1.5","symbol":"FORT"}}"#, target),
+            "hp_vault_a",
+            "https://honeypot.grexie.com",
+        );
+        let sc = json_get_raw(&tool_res, "structuredContent").unwrap();
+        let act_id = json_get_str(sc, "action_id").unwrap();
+
+        // Unauthenticated GET -> 401; wrong vault GET -> 403; owner GET -> 200 (`WALLET-004`)
+        assert_eq!(mcp::action_get_inner(&act_id, None, None).0, 401);
+        assert_eq!(mcp::action_get_inner(&act_id, Some("hp_vault_b"), Some(tok_b)).0, 403);
+        assert_eq!(mcp::action_get_inner(&act_id, Some("hp_vault_a"), Some(tok_a)).0, 200);
+
+        // Cross-vault MCP status poll must NOT disclose action (`WALLET-004`)
+        let cross_poll = mcp::execute_honeypot_tool(
+            "honeypot_get_action_status",
+            &format!(r#"{{"action_id":"{}"}}"#, act_id),
+            "hp_vault_b",
+            "https://honeypot.grexie.com",
+        );
+        assert!(cross_poll.contains(r#""isError":true"#));
+
+        let fake_tx = "9999999999999999999999999999999999999999999999999999999999999999";
+        let comp_body = format!(r#"{{"tx_hash":"{}"}}"#, fake_tx);
+
+        // Unauthenticated complete -> 401 (`HONEYPOT-001`, `WALLET-004`)
+        assert_eq!(mcp::action_complete_inner(&act_id, &comp_body, None, None).0, 401);
+
+        // Wrong vault complete -> 403
+        assert_eq!(
+            mcp::action_complete_inner(&act_id, &comp_body, Some("hp_vault_b"), Some(tok_b)).0,
+            403
+        );
+
+        // Malformed tx_hashes array must be rejected (`WALLET-004`)
+        let bad_arr = format!(r#"{{"tx_hash":"{}","tx_hashes":[{{"a":}}]}}"#, fake_tx);
+        assert_eq!(
+            mcp::action_complete_inner(&act_id, &bad_arr, Some("hp_vault_a"), Some(tok_a)).0,
+            400
+        );
+
+        // Unicode-escaped secret in public_inputs rejected (`WALLET-004`)
+        let esc_secret = format!(
+            r#"{{"tx_hash":"{}","public_inputs":{{"\u006d\u006eemonic":"oops"}}}}"#,
+            fake_tx
+        );
+        assert_eq!(
+            mcp::action_complete_inner(&act_id, &esc_secret, Some("hp_vault_a"), Some(tok_a)).0,
+            400
+        );
+
+        // Owner complete -> 200 AND preserves original intent fields!
+        let (cst, cbody) = mcp::action_complete_inner(&act_id, &comp_body, Some("hp_vault_a"), Some(tok_a));
+        assert_eq!(cst, 200, "complete failed: {}", cbody);
+        assert_eq!(json_get_str(&cbody, "vaultId").as_deref(), Some("hp_vault_a"));
+        assert_eq!(json_get_str(&cbody, "target").as_deref(), Some(target.as_str()));
+        assert_eq!(json_get_str(&cbody, "amount").as_deref(), Some("1.5"));
+        assert_eq!(json_get_str(&cbody, "status").as_deref(), Some("completed"));
+
+        // Duplicate complete -> 409 Conflict (`HONEYPOT-001`)
+        assert_eq!(
+            mcp::action_complete_inner(&act_id, &comp_body, Some("hp_vault_a"), Some(tok_a)).0,
+            409
+        );
+    }
+
+    #[test]
+    fn test_r4_3_shielded_action_placeholders_vs_literal_secrets() {
+        db::mock_clear();
+        set_mock_now_ms(1_780_000_000_000);
+        let contract = test_fort1_addr();
+
+        // R4-3: `$wallet.spendSk` inside `params.private_digests` MUST BE ACCEPTED!
+        let ok_args = format!(
+            r#"{{"chain_id":4314,"action_type":"verified_l2_call","contract_address":"{}","params":{{"function_name":"depositFRC20WithTagProof","args":{{"asset":"{}"}},"private_digests":{{"spendSk":"$wallet.spendSk"}},"public_bytes32":{{"depositNf":"$wallet.poseidon2(0x46545201, $wallet.spendSk, 0x1111111111111111111111111111111111111111111111111111111111111111)"}}}}}}"#,
+            contract, contract
+        );
+        let ok_res = mcp::execute_honeypot_tool(
+            "honeypot_create_shielded_action_link",
+            &ok_args,
+            "hp_vault_r4",
+            "https://honeypot.grexie.com",
+        );
+        assert!(ok_res.contains(r#""isError":false"#), "R4-3 valid placeholder rejected: {}", ok_res);
+
+        // Literal hex secret inside `params.private_digests.spendSk` MUST BE REJECTED!
+        let lit_args = format!(
+            r#"{{"chain_id":4314,"action_type":"verified_l2_call","contract_address":"{}","params":{{"function_name":"depositFRC20WithTagProof","args":{{}},"private_digests":{{"spendSk":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}}}}"#,
+            contract
+        );
+        let lit_res = mcp::execute_honeypot_tool(
+            "honeypot_create_shielded_action_link",
+            &lit_args,
+            "hp_vault_r4",
+            "https://honeypot.grexie.com",
+        );
+        assert!(lit_res.contains(r#""isError":true"#));
+
+        // Top-level `params.spendSk` outside `private_digests` MUST BE REJECTED!
+        let top_args = format!(
+            r#"{{"chain_id":4314,"action_type":"verified_l2_call","contract_address":"{}","params":{{"function_name":"foo","args":{{}},"spendSk":"$wallet.spendSk"}}}}"#,
+            contract
+        );
+        let top_res = mcp::execute_honeypot_tool(
+            "honeypot_create_shielded_action_link",
+            &top_args,
+            "hp_vault_r4",
+            "https://honeypot.grexie.com",
+        );
+        assert!(top_res.contains(r#""isError":true"#));
+
+        // Escaped forbidden domain in `public_bytes32` MUST BE REJECTED!
+        let dom_args = format!(
+            r#"{{"chain_id":4314,"action_type":"verified_l2_call","contract_address":"{}","params":{{"function_name":"foo","args":{{}},"public_bytes32":{{"x":"$wallet.poseidon2(\u0030x46545302, $wallet.spendSk, 0x00)"}}}}}}"#,
+            contract
+        );
+        let dom_res = mcp::execute_honeypot_tool(
+            "honeypot_create_shielded_action_link",
+            &dom_args,
+            "hp_vault_r4",
+            "https://honeypot.grexie.com",
+        );
+        assert!(dom_res.contains(r#""isError":true"#));
+    }
+
+    #[test]
+    fn test_r4_6_permit_link_derived_and_payout_slots() {
+        db::mock_clear();
+        set_mock_now_ms(1_780_000_000_000);
+        let tok_addr = test_fort1_addr();
+        let ok_args = format!(
+            r#"{{"chain_id":4314,"token_address":"{}","spender_address":"{}","max_amount_base_units":"1000000","callback_data_hex":"0x01020304","derived_slots":[{{"byte_offset":0,"claim":{{"contract_address":"{}","claim_label":"swap-1"}}}}],"payout_slots":[{{"byte_offset":32,"encoding":"fip115_sealed","amount_base_units":"500"}}]}}"#,
+            tok_addr, tok_addr, tok_addr
+        );
+        let res = mcp::execute_honeypot_tool(
+            "honeypot_create_permit_link",
+            &ok_args,
+            "hp_vault_r46",
+            "https://honeypot.grexie.com",
+        );
+        assert!(res.contains(r#""isError":false"#), "R4-6 permit link failed: {}", res);
+        assert!(res.contains("derived_slots"));
+        assert!(res.contains("payout_slots"));
+
+        // Slots without callback_data_hex must be rejected
+        let missing_cb = format!(
+            r#"{{"chain_id":4314,"token_address":"{}","spender_address":"{}","max_amount_base_units":"1000000","derived_slots":[{{"byte_offset":0,"claim":{{"contract_address":"{}","claim_label":"swap-1"}}}}]}}"#,
+            tok_addr, tok_addr, tok_addr
+        );
+        let bad_res = mcp::execute_honeypot_tool(
+            "honeypot_create_permit_link",
+            &missing_cb,
+            "hp_vault_r46",
+            "https://honeypot.grexie.com",
+        );
+        assert!(bad_res.contains(r#""isError":true"#));
+    }
+
+    #[test]
+    fn test_docs_012_skill_md_wire_protocol_accuracy() {
+        assert!(mcp::SKILL_MD.contains("honeypot:wc:relay-auth:v1"));
+        assert!(mcp::SKILL_MD.contains("HKDF-SHA256"));
+        assert!(mcp::SKILL_MD.contains("base64url([0x01] || iv[12]"));
+        assert!(mcp::SKILL_MD.contains("honeypot:wc:e2e:pq-v3"));
+        assert!(mcp::SKILL_MD.contains("ML-KEM-768"));
+        assert!(mcp::SKILL_MD.contains("mcp:<client_id>"));
+        assert!(!mcp::SKILL_MD.contains(r#"SHA-256("honeypot:wc:auth:v1:""#));
+    }
+
+    #[test]
+    fn test_pass1_b1_b4_m3_m7_rust_regressions() {
+        db::mock_clear();
+        set_mock_now_ms(1_780_000_000_000);
+
+        // B1: /api/swap/quote forwards &toAddress=<fromAddress>
+        let qurl = build_lifi_quote_url(
+            1,
+            8453,
+            "0x0000000000000000000000000000000000000000",
+            "0x0000000000000000000000000000000000000000",
+            "100000000000000000",
+            "0x1111111111111111111111111111111111111111",
+            "0.005",
+        );
+        assert!(qurl.contains("&fromAddress=0x1111111111111111111111111111111111111111"));
+        assert!(qurl.contains("&toAddress=0x1111111111111111111111111111111111111111"));
+
+        // M7: EVM RPC batch validation rejects arbitrary arrays and oversized (>20) batches
+        let bad_batch = r#"{"chainId":1,"payload":[{"hello":"world"}]}"#;
+        assert_eq!(evm_rpc_validate_and_urls(bad_batch).unwrap_err().0, 400);
+        let empty_batch = r#"{"chainId":1,"payload":[]}"#;
+        assert_eq!(evm_rpc_validate_and_urls(empty_batch).unwrap_err().0, 400);
+        let ok_batch = r#"{"chainId":1,"payload":[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}]}"#;
+        assert!(evm_rpc_validate_and_urls(ok_batch).is_ok());
+        let mut big = String::from(r#"{"chainId":1,"payload":["#);
+        for i in 0..21 {
+            if i > 0 { big.push(','); }
+            big.push_str(r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#);
+        }
+        big.push_str("]}");
+        assert_eq!(evm_rpc_validate_and_urls(&big).unwrap_err().0, 400);
+
+        // B4: \uXXXX-escaped key lookup & duplicate key rejection
+        assert_eq!(
+            json_get_raw(r#"{"\u0070ublic_bytes32":{"x":"1"}}"#, "public_bytes32"),
+            Some(r#"{"x":"1"}"#)
+        );
+        assert!(!is_valid_json_object(r#"{"a":1,"a":2}"#));
+        assert!(!is_valid_json_object(r#"{"public_bytes32":{},"public_bytes32":{"x":"y"}}"#));
+        assert!(!is_valid_json_object(r#"{"\u0061":1,"a":2}"#));
+
+        // B4: MCP shielded action rejects \uXXXX-escaped public_bytes32 smuggling, duplicate keys, & snake_case secrets
+        let contract = test_fort1_addr();
+        let esc_pub = format!(
+            r#"{{"chain_id":4314,"action_type":"verified_l2_call","contract_address":"{}","params":{{"function_name":"foo","args":{{}},"\u0070ublic_bytes32":{{"x":"$wallet.poseidon2(0x46545302, $wallet.spendSk, 0x00)"}}}}}}"#,
+            contract
+        );
+        assert!(
+            mcp::execute_honeypot_tool("honeypot_create_shielded_action_link", &esc_pub, "hp_b4", "https://honeypot.grexie.com")
+                .contains(r#""isError":true"#)
+        );
+        let dup_pub = format!(
+            r#"{{"chain_id":4314,"action_type":"verified_l2_call","contract_address":"{}","params":{{"function_name":"foo","args":{{}},"public_bytes32":{{}},"public_bytes32":{{"x":"$wallet.spendSk"}}}}}}"#,
+            contract
+        );
+        assert!(
+            mcp::execute_honeypot_tool("honeypot_create_shielded_action_link", &dup_pub, "hp_b4", "https://honeypot.grexie.com")
+                .contains(r#""isError":true"#)
+        );
+        // Normalized & suffixed/prefixed secret keys (Pass 1 + Pass 2 B4)
+        for bad_key in [
+            "spend_sk",
+            "SPENDSK",
+            "spend_sk_hex",
+            "private_key",
+            "evmPrivateKeyHex",
+            "secret_key",
+            "mlDsaSecretKey",
+            "viewing_dk",
+            "viewing_dk_hex",
+            "seed_phrase",
+            "claim_secret",
+            "claimSecretHex",
+            "owner_pk",
+        ] {
+            let payload = format!(r#"{{"nested":{{"{}":"0xdeadbeef"}}}}"#, bad_key);
+            assert!(
+                mcp::contains_forbidden_secret_field_decoded(&payload),
+                "expected forbidden secret detection for key {}",
+                bad_key
+            );
+            // Also rejected even inside `params.private_digests` if suffixed/non-canonical!
+            if matches!(bad_key, "evmPrivateKeyHex" | "spend_sk_hex" | "mlDsaSecretKey" | "claimSecretHex") {
+                let pd_args = format!(
+                    r#"{{"chain_id":4314,"action_type":"verified_l2_call","contract_address":"{}","params":{{"function_name":"foo","args":{{}},"private_digests":{{"{}":"$wallet.spendSk"}}}}}}"#,
+                    contract, bad_key
+                );
+                assert!(
+                    mcp::execute_honeypot_tool("honeypot_create_shielded_action_link", &pd_args, "hp_b4", "https://honeypot.grexie.com")
+                        .contains(r#""isError":true"#),
+                    "expected private_digests rejection for key {}",
+                    bad_key
+                );
+            }
+        }
+        // Pass 2 B4: `action_complete_inner` rejects `claimSecretHex` inside `claim_result` and `claims`!
+        let b4_tok = "b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4";
+        create_test_vault(
+            "hp_b4_act",
+            b4_tok,
+            "7777777777777777777777777777777777777777777777777777777777777777",
+            1000,
+        );
+        let _ = db::put_item(
+            "honeypot_mcp",
+            &db::Item {
+                pk: "ACTION#act_b4_claim".to_string(),
+                sk: None,
+                attributes_json: format!(
+                    r#"{{"id":"act_b4_claim","vaultId":"hp_b4_act","kind":"claim","status":"pending","expiresAtMs":{}}}"#,
+                    1_780_000_000_000u64 + 60_000
+                ),
+            },
+        );
+        assert_eq!(
+            mcp::action_complete_inner(
+                "act_b4_claim",
+                r#"{"status":"completed","claim_result":{"claimSecretHex":"0xdeadbeef"}}"#,
+                Some("hp_b4_act"),
+                Some(b4_tok),
+            )
+            .0,
+            400
+        );
+        assert_eq!(
+            mcp::action_complete_inner(
+                "act_b4_claim",
+                r#"{"status":"completed","claims":[{"note":"contains claimSecretHex value"}]}"#,
+                Some("hp_b4_act"),
+                Some(b4_tok),
+            )
+            .0,
+            400
+        );
+
+        // M3: Fail-closed empty vaultAuthHash on MCPTOK# and per-IP DCR rate-limiting isolation
+        create_test_vault(
+            "hp_m3_v",
+            "abababababababababababababababababababababababababababababababab",
+            "6666666666666666666666666666666666666666666666666666666666666666",
+            1000,
+        );
+        let legacy_tok = "hp_mcp_deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let _ = db::put_item(
+            "honeypot_mcp",
+            &db::Item {
+                pk: format!("MCPTOK#{}", sha256_hex(legacy_tok.as_bytes())),
+                sk: None,
+                attributes_json: format!(
+                    r#"{{"vaultId":"hp_m3_v","vaultAuthHash":"","client_id":"hcid_1","expiresAtMs":{}}}"#,
+                    1_780_000_000_000u64 + 60_000
+                ),
+            },
+        );
+        assert_eq!(mcp::resolve_mcp_vault_token(legacy_tok), None);
+
+        // Fail-closed empty stored_client_id on /oauth/token
+        let _ = db::put_item(
+            "honeypot_mcp",
+            &db::Item {
+                pk: "OAUTH_CODE#code_empty_cid".to_string(),
+                sk: None,
+                attributes_json: format!(
+                    r#"{{"vaultId":"hp_m3_v","client_id":"","redirect_uri":"http://127.0.0.1:9000/cb","code_challenge":"abc","expiresAtMs":{}}}"#,
+                    1_780_000_000_000u64 + 60_000
+                ),
+            },
+        );
+        let empty_cid_req = r#"{"grant_type":"authorization_code","code":"code_empty_cid","client_id":"","redirect_uri":"http://127.0.0.1:9000/cb","code_verifier":"abcdefghijklmnopqrstuvwxyz012345678901234567890"}"#;
+        assert_eq!(mcp::oauth_token_inner(empty_cid_req).0, 400);
+
+        // Per-IP DCR isolation: exhausting IP A does NOT block IP B!
+        let dcr_body = r#"{"client_name":"Bot","redirect_uris":["http://127.0.0.1:9000/cb"]}"#;
+        for _ in 0..30 {
+            assert_eq!(mcp::oauth_register_inner(dcr_body, Some("203.0.113.1")).0, 201);
+        }
+        assert_eq!(mcp::oauth_register_inner(dcr_body, Some("203.0.113.1")).0, 429);
+        assert_eq!(mcp::oauth_register_inner(dcr_body, Some("203.0.113.2")).0, 201);
+    }
 }

@@ -202,7 +202,7 @@ export const SendModal: React.FC<SendModalProps> = ({
           throw new Error("This account does not have a Fortitude key. Switch to a dual-chain or Fortitude account.");
         }
         await ensureFortZkReady();
-        const [{ notes, commitments }, status, finality] = await Promise.all([
+        const [{ notes, commitments, commitmentsByEpoch }, status, finality] = await Promise.all([
           getFortitudeUnspentNotes(network, account.fortitude),
           getFortitudeStatus(network),
           getFortitudeFinalityLatest(network),
@@ -233,7 +233,8 @@ export const SendModal: React.FC<SendModalProps> = ({
             network,
             chosen,
             finality,
-            commitments
+            commitments,
+            commitmentsByEpoch
           );
           const env = buildFortShieldedTransfer({
             account: account.fortitude,
@@ -254,7 +255,8 @@ export const SendModal: React.FC<SendModalProps> = ({
             network,
             chosen,
             finality,
-            commitments
+            commitments,
+            commitmentsByEpoch
           );
           const env = await buildFrc34ShieldedTransferEnvelope({
             network,
@@ -278,7 +280,8 @@ export const SendModal: React.FC<SendModalProps> = ({
             network,
             chosen,
             finality,
-            commitments
+            commitments,
+            commitmentsByEpoch
           );
           const env = buildFortShieldedFrc20Transfer({
             account: account.fortitude,

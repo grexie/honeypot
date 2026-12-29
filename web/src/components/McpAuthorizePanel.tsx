@@ -14,6 +14,7 @@ export interface McpAuthorizePanelProps {
   derivedAccounts: DerivedWalletAccount[];
   activeNetwork: NetworkConfig;
   onAuthorizeAction: (actionLabel: string) => Promise<void>;
+  onMcpLinked?: () => Promise<void>;
   onLock: () => void;
   children?: React.ReactNode;
 }
@@ -74,6 +75,7 @@ export const McpAuthorizePanel: React.FC<McpAuthorizePanelProps> = ({
   derivedAccounts,
   activeNetwork,
   onAuthorizeAction,
+  onMcpLinked,
   onLock,
   children,
 }) => {
@@ -85,26 +87,50 @@ export const McpAuthorizePanel: React.FC<McpAuthorizePanelProps> = ({
   const codeChallengeMethod = qs.get("code_challenge_method") || "S256";
 
   const [clientName, setClientName] = useState("MCP Client");
+  const [clientLookup, setClientLookup] = useState<"loading" | "found" | "not_found">(
+    clientId ? "loading" : "not_found"
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!clientId) return;
+    if (!clientId) {
+      setClientLookup("not_found");
+      return;
+    }
+    let cancelled = false;
+    setClientLookup("loading");
     fetch(`/api/oauth/client/${encodeURIComponent(clientId)}`)
-      .then((r) => r.json())
+      .then((r) => (r.ok ? r.json() : { found: false }))
       .then((d) => {
-        if (d?.client_name) setClientName(d.client_name);
+        if (cancelled) return;
+        if (d?.found === true) {
+          setClientName(d.client_name || clientId);
+          setClientLookup("found");
+        } else {
+          setClientLookup("not_found");
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setClientLookup("not_found");
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [clientId]);
 
   if (!unlocked || !payload) {
     return <>{children}</>;
   }
 
-  const missingParams = !redirectUri || !codeChallenge;
+  const missingParams = !clientId || !redirectUri || !codeChallenge;
+  const unregisteredClient = !missingParams && clientLookup === "not_found";
 
   const handleApprove = async () => {
+    if (clientLookup !== "found") {
+      setError("Unregistered or unknown OAuth client — authorization blocked.");
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -133,9 +159,10 @@ export const McpAuthorizePanel: React.FC<McpAuthorizePanelProps> = ({
       if (!res.ok || !data?.redirect_to) {
         throw new Error(data?.error || `OAuth approval failed (HTTP ${res.status})`);
       }
-      try {
-        localStorage.setItem("honeypot:mcp_linked", "1");
-      } catch {}
+      // Persist MCP opt-in strictly inside THIS vault's encrypted payload (`WALLET-015`)
+      if (onMcpLinked) {
+        await onMcpLinked();
+      }
       window.location.assign(data.redirect_to);
     } catch (err: any) {
       setError(err?.message || "MCP authorization failed.");
@@ -175,8 +202,13 @@ export const McpAuthorizePanel: React.FC<McpAuthorizePanelProps> = ({
 
           {missingParams ? (
             <div className="hp-alert error">
-              Missing OAuth <code>redirect_uri</code> or PKCE <code>code_challenge</code>. Launch
-              authentication from your MCP client.
+              Missing OAuth <code>client_id</code>, <code>redirect_uri</code>, or PKCE{" "}
+              <code>code_challenge</code>. Launch authentication from a registered MCP client.
+            </div>
+          ) : unregisteredClient ? (
+            <div className="hp-alert error">
+              <strong>Unregistered OAuth Client:</strong> Client ID <code>{clientId}</code> is not
+              registered with Honeypot. Authorization is blocked to prevent unauthorized redirects.
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -206,11 +238,15 @@ export const McpAuthorizePanel: React.FC<McpAuthorizePanelProps> = ({
 
               <button
                 className="hp-btn-primary"
-                disabled={busy}
+                disabled={busy || clientLookup !== "found"}
                 onClick={() => void handleApprove()}
               >
                 <Fingerprint size={16} />
-                {busy ? "Authorizing..." : "Confirm with Passkey & Authorize MCP"}
+                {busy
+                  ? "Authorizing..."
+                  : clientLookup === "loading"
+                    ? "Verifying Registered Client..."
+                    : "Confirm with Passkey & Authorize MCP"}
               </button>
             </div>
           )}

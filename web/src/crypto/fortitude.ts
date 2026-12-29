@@ -1,7 +1,7 @@
 /**
  * Honeypot — Native Post-Quantum Fortitude (FORT) Cryptography & Transaction Signing
  *
- * Bit-for-bit compatible with `libfortitude` & Fortitude v0.5.4 Testnet (`chain_id = 4314`, Protocol V9 KoalaBear + Poseidon2):
+ * Bit-for-bit compatible with `libfortitude` & Fortitude v0.8.7 Testnet (`chain_id = 4314`, Protocol V14 KoalaBear + Poseidon2):
  * - NIST FIPS 204 ML-DSA-65 signing with domain context `fort:sig:v1`
  * - NIST FIPS 203 ML-KEM-768 shielded viewing key
  * - Bech32m `fort1...` 32-byte addresses (`SHA3-256("fort:addr:v1:" || pubkey)`)
@@ -34,6 +34,7 @@ import {
   scanOwnedNotes,
   stringifyJsonWithBigInt,
   verifyFeeSponsorAuth,
+  zkCallerTag,
   type FeeSponsorAuth,
   type NoteMerklePath,
   type OwnedShieldedNote,
@@ -95,27 +96,16 @@ export function buildFortShieldedDeploy(args: {
 
   let payload = args.bytecode;
   if (args.creatorOnlyInit) {
-    // Wrap bytecode with FORTDEP1 creator-locked init envelope once contract address is derived
+    // Wrap bytecode with FORTDEP1 creator-locked init envelope (+40 bytes) once contract address
+    // is derived, computing the final deploy fee over the wrapped payload length (`WALLET-008`).
     const wallet = toLibFortitudeWallet(args.account);
     const tagSalt = new Uint8Array(32);
     crypto.getRandomValues(tagSalt);
-    const fee = args.fee ?? fortShieldedDeployFee(args.bytecode.length);
-    const prelimTx = buildShieldedDeployTx({
-      wallet,
-      spends: args.spends,
-      bytecode: args.bytecode,
-      deploySalt,
-      callerTagSalt: tagSalt,
-      fee,
-      gasLimit,
-      anchorRoot: args.anchorRoot,
-      chainId,
-      genesisHash: toOptionalGenesisBytes(args.genesisHash),
-    });
-    const callerTag = Uint8Array.from((prelimTx.body.kind as any).Shielded.caller_tag);
+    const callerTag = zkCallerTag(args.account.spendKey, new Uint8Array(32), tagSalt);
     const predictedAddr = deriveContractAddress(callerTag, deploySalt, codeHash);
     const creatorTag = getWalletShieldedContractTag(wallet, predictedAddr);
     payload = encodeFortDeployEnvelope(creatorTag, args.bytecode);
+    const fee = args.fee ?? fortShieldedDeployFee(payload.length);
     const tx = buildShieldedDeployTx({
       wallet,
       spends: args.spends,
@@ -352,6 +342,7 @@ export function buildFortZeroNoteSponsoredContractCall(args: {
     wallet: toLibFortitudeWallet(args.account),
     contractAddress: args.contractAddress,
     payload: args.payload,
+    contractEnforcesReplayProtection: true,
     gasLimit: args.gasLimit ?? 1_500_000,
     scoped: args.scoped ?? true,
     chainId,

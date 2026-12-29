@@ -14,6 +14,7 @@ import {
 import { IosSwitch } from "./IosSwitch";
 import { useTheme } from "../services/theme";
 import {
+  bytesToHex,
   computeSeedFingerprint,
   generate24WordMnemonic,
   isValidMnemonic,
@@ -23,6 +24,7 @@ import {
 import {
   authenticateWithPasskey,
   createPasskeyWithPrf,
+  DEFAULT_ARGON2_PARAMS,
   decryptVaultWithPassphrase,
   decryptVaultWithPrf,
   deriveCloudAuth,
@@ -30,7 +32,9 @@ import {
   encryptVaultWithPassphrase,
   encryptVaultWithPrf,
   isWebAuthnSupported,
+  MIN_NEW_PASSPHRASE_LEN,
   toBase64Url,
+  type EncryptedVaultEnvelope,
   type VaultPayload,
 } from "../crypto/passkey";
 import {
@@ -47,6 +51,8 @@ export interface UnlockedSession {
   prfSecret?: Uint8Array;
   passphrase?: string;
   passphraseSaltB64?: string;
+  passphraseScheme?: EncryptedVaultEnvelope["scheme"];
+  passphraseKdfParams?: EncryptedVaultEnvelope["kdfParams"];
   authToken: string;
   authHash: string;
   payload: VaultPayload;
@@ -80,6 +86,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
   const [fallbackPassphrase, setFallbackPassphrase] = useState("");
   const [pendingSeedForFallback, setPendingSeedForFallback] = useState<string | null>(null);
   const [pendingLegacy12ForFallback, setPendingLegacy12ForFallback] = useState<string | null>(null);
+  const [overwriteConfirmed, setOverwriteConfirmed] = useState(false);
 
   const buildInitialVault = (
     mnemonic: string,
@@ -175,6 +182,12 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
   /** 1-Click Passkey Wallet Initialisation (generates fresh 24-word seed, encrypts with PRF, backs up to solid:db) */
   const handleCreateWithPasskey = async () => {
     setError(null);
+    if (localRec && !overwriteConfirmed) {
+      setError(
+        "A local encrypted vault already exists on this browser. Confirm the overwrite checkbox below before creating a brand-new wallet."
+      );
+      return;
+    }
     setBusy(true);
     try {
       const mnemonic24 = generate24WordMnemonic();
@@ -211,10 +224,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
     setError(null);
     setBusy(true);
     try {
-      if (
-        localRec?.envelope?.scheme === "passphrase-pbkdf2-aes256gcm" ||
-        localRec?.envelope?.scheme === "passphrase-pbkdf2-hkdf-aes256gcm"
-      ) {
+      if (localRec?.envelope?.scheme?.startsWith("passphrase-")) {
         setFallbackAction("unlock");
         setMode("passphrase-fallback");
         return;
@@ -282,6 +292,12 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
   /** Restore from 24-word or 12-word seed phrase (with optional automatic 12 -> 24-word upgrade) and re-bind a fresh Passkey */
   const handleRestoreSeed = async () => {
     setError(null);
+    if (localRec && !overwriteConfirmed) {
+      setError(
+        "A local encrypted vault already exists on this browser. Confirm the overwrite checkbox below before replacing it with a restored seed."
+      );
+      return;
+    }
     const norm = normalizeMnemonic(seedInput);
     const check = isValidMnemonic(norm);
     if (!check.valid) {
@@ -336,37 +352,86 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
   const handlePassphraseSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    if (fallbackPassphrase.length < 8) {
-      setError("Passphrase must be at least 8 characters.");
+    const minLen = fallbackAction === "unlock" ? 8 : MIN_NEW_PASSPHRASE_LEN;
+    if (fallbackPassphrase.length < minLen) {
+      setError(`Passphrase must be at least ${minLen} characters.`);
       return;
     }
     setBusy(true);
     try {
       if (fallbackAction === "unlock") {
         if (!localRec) throw new Error("No local encrypted vault found.");
-        const { authToken, authHash } = await derivePassphraseCloudAuth(
-          fallbackPassphrase,
-          localRec.envelope.saltB64
-        );
+        const legacyScheme = localRec.envelope.scheme;
+        const legacyKdfParams = localRec.envelope.kdfParams;
+        const { authToken: legacyAuthToken, authHash: legacyAuthHash } =
+          await derivePassphraseCloudAuth(
+            fallbackPassphrase,
+            localRec.envelope.saltB64,
+            legacyScheme,
+            legacyKdfParams
+          );
         const cloudRec = await fetchEncryptedVaultFromCloud({
           vaultId: localRec.vaultId,
-          authToken,
+          authToken: legacyAuthToken,
         });
         const { record: chosen, needsCloudPush } = reconcileVaultRecords(cloudRec, localRec);
         const activeRec = chosen ?? localRec;
         const payload = await decryptVaultWithPassphrase(activeRec.envelope, fallbackPassphrase);
+
+        // Transparent KDF upgrade from legacy PBKDF2 to memory-hard Argon2id when passphrase >= 12 chars (`Grok WALLET-005`)
+        const shouldMigrateToArgon2 =
+          activeRec.envelope.scheme !== "passphrase-argon2id-hkdf-aes256gcm" &&
+          fallbackPassphrase.length >= MIN_NEW_PASSPHRASE_LEN;
+        let finalScheme: EncryptedVaultEnvelope["scheme"] = activeRec.envelope.scheme;
+        let finalKdfParams = activeRec.envelope.kdfParams;
+        let finalAuthToken = legacyAuthToken;
+        let finalAuthHash = legacyAuthHash;
         let cloudSynced = !needsCloudPush;
-        if (needsCloudPush) {
+
+        if (shouldMigrateToArgon2) {
+          setStatus("Upgrading vault encryption to Argon2id (memory-hard KDF)...");
+          finalScheme = "passphrase-argon2id-hkdf-aes256gcm";
+          finalKdfParams = { ...DEFAULT_ARGON2_PARAMS };
+          const nextAuth = await derivePassphraseCloudAuth(
+            fallbackPassphrase,
+            activeRec.envelope.saltB64,
+            finalScheme,
+            finalKdfParams
+          );
+          finalAuthToken = nextAuth.authToken;
+          finalAuthHash = nextAuth.authHash;
           const envelope = await encryptVaultWithPassphrase(
             payload,
             fallbackPassphrase,
-            activeRec.envelope.saltB64
+            activeRec.envelope.saltB64,
+            { scheme: finalScheme, kdfParams: finalKdfParams, enforceMinLength: false }
           );
           const pushed = await pushEncryptedVaultToCloud({
             vaultId: activeRec.vaultId,
             seedFingerprint: computeSeedFingerprint(payload.mnemonic),
-            authHash,
-            authToken,
+            authHash: finalAuthHash,
+            authToken: finalAuthToken,
+            previousAuthToken: legacyAuthToken,
+            envelope,
+            updatedAt: Math.max(Date.now(), activeRec.updatedAt || payload.updatedAt || 0),
+          });
+          cloudSynced = pushed.synced;
+        } else if (needsCloudPush) {
+          const pushScheme =
+            activeRec.envelope.scheme === "passphrase-argon2id-hkdf-aes256gcm"
+              ? "passphrase-argon2id-hkdf-aes256gcm"
+              : "passphrase-pbkdf2-hkdf-aes256gcm";
+          const envelope = await encryptVaultWithPassphrase(
+            payload,
+            fallbackPassphrase,
+            activeRec.envelope.saltB64,
+            { scheme: pushScheme, kdfParams: finalKdfParams, enforceMinLength: false }
+          );
+          const pushed = await pushEncryptedVaultToCloud({
+            vaultId: activeRec.vaultId,
+            seedFingerprint: computeSeedFingerprint(payload.mnemonic),
+            authHash: finalAuthHash,
+            authToken: finalAuthToken,
             envelope,
             updatedAt: Math.max(Date.now(), activeRec.updatedAt || payload.updatedAt || 0),
           });
@@ -376,8 +441,10 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
           vaultId: activeRec.vaultId,
           passphrase: fallbackPassphrase,
           passphraseSaltB64: activeRec.envelope.saltB64,
-          authToken,
-          authHash,
+          passphraseScheme: finalScheme,
+          passphraseKdfParams: finalKdfParams,
+          authToken: finalAuthToken,
+          authHash: finalAuthHash,
           payload,
           cloudSynced,
         });
@@ -388,12 +455,26 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
       const wc = mnemonic.split(" ").length === 12 ? 12 : 24;
       const payload = buildInitialVault(mnemonic, wc, pendingLegacy12ForFallback ?? undefined);
       const seedFingerprint = computeSeedFingerprint(mnemonic);
-      const vaultId = `hp_pp_${seedFingerprint.slice(0, 20)}`;
+      // Random CSPRNG vaultId — never derived from deterministic seedFingerprint (`WALLET-010`)
+      const vaultRand = new Uint8Array(12);
+      crypto.getRandomValues(vaultRand);
+      const vaultId = `hp_pp_${bytesToHex(vaultRand)}`;
       const salt = new Uint8Array(16);
       crypto.getRandomValues(salt);
       const saltB64 = toBase64Url(salt);
-      const { authToken, authHash } = await derivePassphraseCloudAuth(fallbackPassphrase, saltB64);
-      const envelope = await encryptVaultWithPassphrase(payload, fallbackPassphrase, saltB64);
+      const kdfParams = { ...DEFAULT_ARGON2_PARAMS };
+      const scheme: EncryptedVaultEnvelope["scheme"] = "passphrase-argon2id-hkdf-aes256gcm";
+      const { authToken, authHash } = await derivePassphraseCloudAuth(
+        fallbackPassphrase,
+        saltB64,
+        scheme,
+        kdfParams
+      );
+      const envelope = await encryptVaultWithPassphrase(payload, fallbackPassphrase, saltB64, {
+        scheme,
+        kdfParams,
+        enforceMinLength: true,
+      });
       const sync = await pushEncryptedVaultToCloud({
         vaultId,
         seedFingerprint,
@@ -406,6 +487,8 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
         vaultId,
         passphrase: fallbackPassphrase,
         passphraseSaltB64: saltB64,
+        passphraseScheme: scheme,
+        passphraseKdfParams: kdfParams,
         authToken,
         authHash,
         payload,
@@ -492,10 +575,38 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
                 />
               </div>
 
+              {localRec && (
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "flex-start",
+                    gap: 8,
+                    textAlign: "left",
+                    fontSize: "0.75rem",
+                    padding: "8px 10px",
+                    borderRadius: 8,
+                    background: "rgba(245, 166, 35, 0.08)",
+                    border: "1px solid rgba(245, 166, 35, 0.3)",
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={overwriteConfirmed}
+                    onChange={(e) => setOverwriteConfirmed(e.target.checked)}
+                    style={{ marginTop: 2 }}
+                  />
+                  <span>
+                    A local vault is already cached on this browser. Confirm I have backed up its
+                    seed phrase before creating or restoring a different vault.
+                  </span>
+                </label>
+              )}
+
               <button
                 className={localRec ? "hp-btn-secondary" : "hp-btn-primary"}
                 onClick={handleCreateWithPasskey}
-                disabled={busy}
+                disabled={busy || (Boolean(localRec) && !overwriteConfirmed)}
               >
                 <Sparkles size={18} />
                 {busy && !localRec ? "Creating Passkey Vault..." : "Create Wallet with Passkey"}
@@ -597,11 +708,39 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
               />
             </div>
 
+            {localRec && (
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "flex-start",
+                  gap: 8,
+                  fontSize: "0.75rem",
+                  marginBottom: 10,
+                  padding: "8px 10px",
+                  borderRadius: 8,
+                  background: "rgba(245, 166, 35, 0.08)",
+                  border: "1px solid rgba(245, 166, 35, 0.3)",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={overwriteConfirmed}
+                  onChange={(e) => setOverwriteConfirmed(e.target.checked)}
+                  style={{ marginTop: 2 }}
+                />
+                <span>
+                  I confirm I have backed up my existing local vault&apos;s seed phrase and want to
+                  replace it with this restored wallet.
+                </span>
+              </label>
+            )}
+
             <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
               <button
                 className="hp-btn-primary"
                 onClick={handleRestoreSeed}
-                disabled={busy || !detected?.valid}
+                disabled={busy || !detected?.valid || (Boolean(localRec) && !overwriteConfirmed)}
               >
                 <KeyRound size={17} />
                 {busy ? "Binding New Passkey..." : "Restore & Bind New Passkey"}
@@ -626,7 +765,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
                 <Lock size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
                 {fallbackAction === "unlock"
                   ? "Enter Vault Passphrase"
-                  : "Set Fallback Encryption Passphrase (min 8 chars)"}
+                  : `Set Fallback Encryption Passphrase (min ${MIN_NEW_PASSPHRASE_LEN} chars, Argon2id)`}
               </label>
               <input
                 type="password"

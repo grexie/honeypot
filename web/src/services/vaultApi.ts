@@ -135,7 +135,7 @@ export async function pushEncryptedVaultToCloud(params: {
   previousAuthToken?: string;
   envelope: EncryptedVaultEnvelope;
   updatedAt: number;
-}): Promise<{ ok: boolean; synced: boolean; error?: string }> {
+}): Promise<{ ok: boolean; synced: boolean; conflict?: boolean; error?: string }> {
   saveLocalVaultRecord({
     vaultId: params.vaultId,
     credentialId: params.credentialId,
@@ -155,6 +155,14 @@ export async function pushEncryptedVaultToCloud(params: {
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.ok) {
         return { ok: true, synced: true };
+      }
+      if (res.status === 409) {
+        return {
+          ok: false,
+          synced: false,
+          conflict: true,
+          error: data?.error || "cloud vault has a newer update",
+        };
       }
       if (res.status === 429 && attempt === 0) {
         await new Promise((r) => setTimeout(r, 1200));
@@ -230,12 +238,14 @@ export async function createApiSession(params: {
   sessionToken: string;
   wrapSecret: string;
   expiresAt: number;
+  maxExpiresAt?: number;
 } | null> {
   try {
+    const cappedTtl = Math.max(60, Math.min(3600, Math.floor(params.ttlSeconds ?? 900)));
     const res = await fetch("/api/session/create", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(params),
+      body: JSON.stringify({ ...params, ttlSeconds: cappedTtl }),
     });
     if (!res.ok) return null;
     const data = await res.json();
@@ -250,6 +260,7 @@ export async function createApiSession(params: {
         sessionToken: data.sessionToken,
         wrapSecret: data.wrapSecret,
         expiresAt: Number(data.expiresAt) || Date.now() + 900_000,
+        maxExpiresAt: typeof data.maxExpiresAt === "number" ? data.maxExpiresAt : undefined,
       };
     }
     return null;
@@ -265,6 +276,7 @@ export async function resumeApiSession(params: {
   vaultId: string;
   wrapSecret: string;
   expiresAt: number;
+  maxExpiresAt?: number;
 } | null> {
   try {
     const res = await fetch("/api/session/resume", {
@@ -279,6 +291,7 @@ export async function resumeApiSession(params: {
         vaultId: data.vaultId,
         wrapSecret: data.wrapSecret,
         expiresAt: Number(data.expiresAt) || Date.now() + 900_000,
+        maxExpiresAt: typeof data.maxExpiresAt === "number" ? data.maxExpiresAt : undefined,
       };
     }
     return null;
@@ -299,4 +312,68 @@ export async function revokeApiSession(params: {
       keepalive: true,
     });
   } catch {}
+}
+
+export interface McpTokenInfo {
+  tokenHash: string;
+  client_id: string;
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
+export async function listMcpTokens(params: {
+  vaultId: string;
+  authToken: string;
+}): Promise<McpTokenInfo[]> {
+  try {
+    const res = await fetch("/api/mcp/tokens/list", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(params),
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data?.tokens) ? data.tokens : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function revokeMcpTokens(params: {
+  vaultId: string;
+  authToken: string;
+  tokenHash?: string;
+  all?: boolean;
+}): Promise<{ ok: boolean; revoked: number }> {
+  try {
+    const res = await fetch("/api/mcp/tokens/revoke", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(params),
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ok: Boolean(res.ok && data?.ok), revoked: Number(data?.revoked) || 0 };
+  } catch {
+    return { ok: false, revoked: 0 };
+  }
+}
+
+export async function deleteMcpProfileAndTokens(params: {
+  vaultId: string;
+  authToken: string;
+}): Promise<{ ok: boolean; revokedTokens: number }> {
+  try {
+    const res = await fetch("/api/mcp/profile/delete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(params),
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: Boolean(res.ok && data?.ok),
+      revokedTokens: Number(data?.revokedTokens) || 0,
+    };
+  } catch {
+    return { ok: false, revokedTokens: 0 };
+  }
 }

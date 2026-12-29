@@ -14,7 +14,6 @@ import {
   buildFortShieldedContractCall,
   ensureFortZkReady,
   FORT_FRC20_GAS_LIMIT,
-  FORT_FRC34_GAS_LIMIT,
   fortShieldedCallFee,
   getFortShieldedContractTag,
   isValidFortAddress,
@@ -25,13 +24,14 @@ import {
   getFortitudeFinalityLatest,
   getFortitudeStatus,
   getFortitudeUnspentNotes,
+  resolveCertifiedRootForEpoch,
   selectFortNotesForSpend,
   submitFortitudeTx,
 } from "../services/rpc";
 import {
+  assembleAndValidateWriteCall,
   decryptShieldedContractActivity,
   decryptShieldedNoteViewingOnly,
-  decryptSingleNoteForAudit,
   DEFAULT_VIEW_TTL_SECONDS,
   formatFortUnits,
   FORTSCAN_BRIDGE_PROTOCOL,
@@ -40,8 +40,10 @@ import {
   randomSessionId,
   resolveAllowedParentOrigin,
   simulateFortitudeWriteCall,
-  type AuditReceiptBundle,
+  validateContractActivityScope,
+  verifyAndBuildAuditReceipt,
   type EncryptedNoteWire,
+  type ValidatedWriteCall,
   type ViewSessionGrant,
   type WalletBridgeRequest,
   type WalletBridgeResponse,
@@ -80,6 +82,7 @@ type PendingConsent =
       kind: "write_call";
       req: WalletBridgeRequest;
       call: WriteCallRequest;
+      assembled: ValidatedWriteCall;
       chainId: number;
       simResult: { ok: boolean; outputHex?: string; error?: string } | null;
       simLoading: boolean;
@@ -137,6 +140,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
   const [viewSession, setViewSession] = useState<ActiveViewSession | null>(null);
   const [writeSession, setWriteSession] = useState<ActiveWriteSession | null>(null);
   const [consentQueue, setConsentQueue] = useState<PendingConsent[]>([]);
+  const [simFailAck, setSimFailAck] = useState(false);
   const [busy, setBusy] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [lastLog, setLastLog] = useState<string | null>(null);
@@ -208,8 +212,13 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
       switch (req.method) {
         case "fort_connectViewSession": {
           const chainId = Number(params.chainId ?? 4314);
-          if (chainId !== 4314 && chainId !== 4134) {
-            replyErr(req.id, "UNSUPPORTED_CHAIN", `Unsupported Fortitude chainId ${chainId}`);
+          const net = findFortNetwork(chainId);
+          if (!net || net.isComingSoon) {
+            replyErr(
+              req.id,
+              "UNSUPPORTED_CHAIN",
+              `Unsupported or unlaunched Fortitude chainId ${chainId}`
+            );
             return;
           }
           const rawTtl = Number(params.ttlSeconds ?? DEFAULT_VIEW_TTL_SECONDS);
@@ -295,11 +304,20 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
             return;
           }
           try {
+            // Enforce ViewSession contractAddresses, block range, and 64-log cap (`WALLET-003`)!
+            validateContractActivityScope(
+              {
+                contractAddress: String(params.contractAddress || ""),
+                logs: Array.isArray(params.logs) ? params.logs : [],
+              },
+              vs.scope
+            );
             const view = await decryptShieldedContractActivity({
               network: net,
               account: acct.fortitude,
               contractAddress: String(params.contractAddress || ""),
               standard: params.standard,
+              scope: vs.scope,
               logs: Array.isArray(params.logs) ? params.logs : [],
             });
             setLastLog(
@@ -340,8 +358,13 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
 
         case "fort_connectWriteSession": {
           const chainId = Number(params.chainId ?? 4314);
-          if (chainId !== 4314 && chainId !== 4134) {
-            replyErr(req.id, "UNSUPPORTED_CHAIN", `Unsupported Fortitude chainId ${chainId}`);
+          const net = findFortNetwork(chainId);
+          if (!net || net.isComingSoon) {
+            replyErr(
+              req.id,
+              "UNSUPPORTED_CHAIN",
+              `Unsupported or unlaunched Fortitude chainId ${chainId}`
+            );
             return;
           }
           const allowlist: string[] | undefined = Array.isArray(params.contractAllowlist)
@@ -395,8 +418,8 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
           const call: WriteCallRequest = {
             writeSessionId: String(params.writeSessionId),
             contractAddress,
-            methodSignature: String(params.methodSignature || "call()"),
-            selectorHex: String(params.selectorHex || "0x00000000"),
+            methodSignature: String(params.methodSignature || ""),
+            selectorHex: String(params.selectorHex || ""),
             calldataHex: String(params.calldataHex || ""),
             attachedFortBaseUnits: params.attachedFortBaseUnits
               ? String(params.attachedFortBaseUnits)
@@ -404,18 +427,29 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
             l2CircuitId: params.l2CircuitId ? String(params.l2CircuitId) : undefined,
             privateWitnessHint: params.privateWitnessHint,
           };
-          const gasLimit = call.l2CircuitId ? FORT_FRC34_GAS_LIMIT : FORT_FRC20_GAS_LIMIT;
-          const feeBaseUnits = fortShieldedCallFee(gasLimit);
-          const attachedBaseUnits = call.attachedFortBaseUnits
-            ? BigInt(call.attachedFortBaseUnits)
-            : 0n;
 
+          // Strictly verify selectorHex === fip4Selector(methodSignature), reject l2CircuitId,
+          // validate attachedFortBaseUnits, and prepend selectorHex to args-only calldataHex (`WALLET-003`)!
+          let assembled: ValidatedWriteCall;
+          try {
+            assembled = assembleAndValidateWriteCall(call);
+          } catch (valErr: any) {
+            replyErr(req.id, "INVALID_WRITE_CALL", valErr?.message || "Invalid contract write call");
+            return;
+          }
+
+          const gasLimit = FORT_FRC20_GAS_LIMIT;
+          const feeBaseUnits = fortShieldedCallFee(gasLimit);
+          const attachedBaseUnits = assembled.attachedValue;
+
+          setSimFailAck(false);
           setConsentQueue((q) => [
             ...q,
             {
               kind: "write_call",
               req,
               call,
+              assembled,
               chainId: ws.grant.chainId,
               simResult: null,
               simLoading: true,
@@ -424,7 +458,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
             },
           ]);
 
-          // Kick off live dry-run simulation immediately so user sees result before clicking Confirm
+          // Dry-run simulate the COMPLETE selector + args calldata immediately before user signs (`WALLET-003`)!
           const net = findFortNetwork(ws.grant.chainId);
           if (net) {
             void (async () => {
@@ -438,7 +472,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
               const sim = await simulateFortitudeWriteCall({
                 network: net,
                 contractAddress,
-                calldataHex: call.calldataHex,
+                calldataHex: assembled.fullCalldataHex,
                 callerTagHex,
               });
               setConsentQueue((q) =>
@@ -562,6 +596,10 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
 
     try {
       if (currentConsent.kind === "view_session") {
+        // Require Passkey/passphrase verification before granting viewing oracle (`WALLET-011`)
+        if (onAuthorizeAction) {
+          await onAuthorizeAction(`Approve Fortscan read-only view session (Chain ${currentConsent.chainId})`);
+        }
         const grant: ViewSessionGrant = {
           sessionId: randomSessionId("view"),
           chainId: currentConsent.chainId,
@@ -580,26 +618,26 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
       }
 
       if (currentConsent.kind === "write_session") {
+        if (onAuthorizeAction) {
+          await onAuthorizeAction(`Approve Fortscan contract write bridge (Chain ${currentConsent.chainId})`);
+        }
+        // Only disclose a single explicitly-scoped contract tag when allowlist has 1 target (`WALLET-003`)
         let callerTagByContract: Record<string, string> | undefined;
-        if (currentConsent.contractAllowlist?.length) {
+        if (currentConsent.contractAllowlist?.length === 1) {
           await ensureFortZkReady();
-          callerTagByContract = {};
-          for (const addr of currentConsent.contractAllowlist.slice(0, 12)) {
-            try {
-              const tag = await getFortShieldedContractTag(activeAccount.fortitude, addr);
-              callerTagByContract[addr] = bytesToHex(tag);
-            } catch {
-              // skip
-            }
+          const addr = currentConsent.contractAllowlist[0];
+          try {
+            const tag = await getFortShieldedContractTag(activeAccount.fortitude, addr);
+            callerTagByContract = { [addr]: bytesToHex(tag) };
+          } catch {
+            // skip
           }
         }
         const grant: WriteSessionGrant = {
           writeSessionId: randomSessionId("write"),
           chainId: currentConsent.chainId,
           walletLabel: `Honeypot, ${activeAccount.label}`,
-          ...(callerTagByContract && Object.keys(callerTagByContract).length > 0
-            ? { callerTagByContract }
-            : {}),
+          ...(callerTagByContract ? { callerTagByContract } : {}),
         };
         setWriteSession({
           grant,
@@ -616,80 +654,109 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
         if (onAuthorizeAction) {
           await onAuthorizeAction("Export shielded audit receipt");
         }
-        const opened = decryptSingleNoteForAudit(
-          activeAccount.fortitude.viewingDk,
-          currentConsent.note
-        );
-        if (!opened) {
-          throw new Error("This note does not belong to the active Honeypot viewing key.");
+        const net = findFortNetwork(viewSession?.grant.chainId ?? 4314);
+        if (!net) {
+          throw new Error("Active Fortitude network not configured for audit receipt verification.");
         }
-        const bundle: AuditReceiptBundle = {
-          version: "fort-audit-receipt-v1",
-          chainId: viewSession?.grant.chainId ?? 4314,
-          txHash: currentConsent.txHash.replace(/^0x/i, "").toLowerCase(),
+        // Independently verify note commitment + local Merkle path against quorum-finalized note_root
+        // (supporting both active epoch and retained historical epochs — `INTERCHAIN-002`, `WALLET-015` M2)!
+        const [{ commitments, commitmentsByEpoch, activeEpoch }, finality] = await Promise.all([
+          getFortitudeUnspentNotes(net, activeAccount.fortitude),
+          getFortitudeFinalityLatest(net),
+        ]);
+        const leafIdx =
+          typeof currentConsent.merklePath?.leafIndex === "number"
+            ? currentConsent.merklePath.leafIndex
+            : currentConsent.outputIndex;
+        const reqRootHex = (currentConsent.merklePath?.rootHex || "").replace(/^0x/i, "").toLowerCase();
+        let targetCommitments = commitments;
+        let verifiedNoteRoot =
+          typeof finality.roots.note_root === "string"
+            ? hexToBytes(finality.roots.note_root)
+            : Uint8Array.from(finality.roots.note_root);
+        // Check if requested historical epoch root matches a certified retained_epoch_note_roots entry
+        if (reqRootHex && reqRootHex !== bytesToHex(verifiedNoteRoot)) {
+          for (let ep = 0; ep < activeEpoch; ep++) {
+            const epRootInfo = resolveCertifiedRootForEpoch(finality, ep);
+            if (!epRootInfo) continue;
+            const epRootBytes =
+              typeof epRootInfo.root === "string"
+                ? hexToBytes(epRootInfo.root)
+                : Uint8Array.from(epRootInfo.root);
+            if (bytesToHex(epRootBytes) === reqRootHex && commitmentsByEpoch[ep]?.length) {
+              targetCommitments = commitmentsByEpoch[ep];
+              verifiedNoteRoot = epRootBytes;
+              break;
+            }
+          }
+        }
+        const bundle = await verifyAndBuildAuditReceipt({
+          account: activeAccount.fortitude,
+          chainId: net.chainId,
+          txHash: currentConsent.txHash,
           blockHeight: currentConsent.blockHeight,
-          commitmentHex: (
-            currentConsent.note.commitmentHex || "0".repeat(64)
-          )
-            .replace(/^0x/i, "")
-            .toLowerCase(),
-          valueBaseUnits: opened.valueBaseUnits,
-          assetIdHex: opened.assetIdHex,
-          memoUtf8: opened.memoUtf8,
-          blindingHex: opened.blindingHex,
-          merklePath: currentConsent.merklePath ?? {
-            leafIndex: currentConsent.outputIndex,
-            rootHex: "0".repeat(64),
-            siblingsHex: [],
-          },
-        };
-        setLastLog(`Exported single-note audit receipt for output #${currentConsent.outputIndex}.`);
+          leafIndex: leafIdx,
+          note: currentConsent.note,
+          commitments: targetCommitments,
+          verifiedNoteRoot,
+        });
+        setLastLog(`Verified & exported single-note audit receipt for leaf #${leafIdx}.`);
         replyOk(currentConsent.req.id, bundle);
         popConsent();
         return;
       }
 
       if (currentConsent.kind === "write_call") {
+        if (currentConsent.simResult && !currentConsent.simResult.ok && !simFailAck) {
+          throw new Error("Check the acknowledgement box to proceed despite dry-run simulation failure.");
+        }
         if (onAuthorizeAction) {
           await onAuthorizeAction("Sign Fortitude contract call");
         }
         const net = findFortNetwork(currentConsent.chainId);
-        if (!net) {
-          throw new Error(`Fortitude chain ${currentConsent.chainId} is not configured in Honeypot.`);
+        if (!net || net.isComingSoon) {
+          throw new Error(`Fortitude chain ${currentConsent.chainId} is not live in Honeypot.`);
         }
         await ensureFortZkReady();
         const [status, finality] = await Promise.all([
           getFortitudeStatus(net),
           getFortitudeFinalityLatest(net),
         ]);
-        const { notes, commitments } = await getFortitudeUnspentNotes(net, activeAccount.fortitude);
-        const gasLimit = currentConsent.call.l2CircuitId
-          ? FORT_FRC34_GAS_LIMIT
-          : FORT_FRC20_GAS_LIMIT;
+        // Prefer pinned network genesisHash and verify live status agrees (`WALLET-003`)!
+        const statusGen = (status.genesis_hash || "").replace(/^0x/i, "").toLowerCase();
+        const pinnedGen = (net.genesisHash || "").replace(/^0x/i, "").toLowerCase();
+        if (pinnedGen && statusGen && pinnedGen !== statusGen) {
+          throw new Error("RPC genesis_hash disagrees with Honeypot's pinned network genesisHash.");
+        }
+        const effectiveGenesis = pinnedGen || statusGen;
+        const { notes, commitments, commitmentsByEpoch } = await getFortitudeUnspentNotes(
+          net,
+          activeAccount.fortitude
+        );
+        const gasLimit = FORT_FRC20_GAS_LIMIT;
         const totalNeeded = currentConsent.feeBaseUnits + currentConsent.attachedBaseUnits;
         const chosen = selectFortNotesForSpend(notes, totalNeeded);
         const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
           net,
           chosen,
           finality,
-          commitments
+          commitments,
+          commitmentsByEpoch
         );
-        const payloadBytes = hexToBytes(
-          currentConsent.call.calldataHex.trim().replace(/^0x/i, "")
-        );
+        // Sign the COMPLETE verified selector + args calldata (`WALLET-003`)!
         const env = buildFortShieldedContractCall({
           account: activeAccount.fortitude,
           spends,
-          contractAddress: currentConsent.call.contractAddress,
-          payload: payloadBytes,
+          contractAddress: currentConsent.assembled.contractAddress,
+          payload: currentConsent.assembled.fullCalldataBytes,
           attachedValue: currentConsent.attachedBaseUnits,
           disclosedValue:
             currentConsent.attachedBaseUnits > 0n ? currentConsent.attachedBaseUnits : null,
           gasLimit,
-          scoped: !currentConsent.call.l2CircuitId,
+          scoped: true,
           anchorRoot,
           chainId: net.chainId,
-          genesisHash: status.genesis_hash || net.genesisHash,
+          genesisHash: effectiveGenesis,
         });
         const submitted = await submitFortitudeTx(net, env);
         const txHashClean = String(submitted.tx_hash || "").replace(/^0x/i, "").toLowerCase();
@@ -1026,18 +1093,39 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
 
               {currentConsent.kind === "write_call" && (
                 <div className="hp-card-box" style={{ marginBottom: 16, display: "grid", gap: 8, fontSize: "13px" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                    <span style={{ color: "var(--text-muted)" }}>Contract</span>
-                    <code style={{ fontFamily: "var(--font-mono)", fontSize: "12px", color: "var(--text)" }}>
-                      {currentConsent.call.contractAddress.slice(0, 14)}…
-                      {currentConsent.call.contractAddress.slice(-6)}
+                  <div>
+                    <span style={{ color: "var(--text-muted)", fontSize: "12px" }}>Contract (Full)</span>
+                    <code style={{ display: "block", fontFamily: "var(--font-mono)", fontSize: "11.5px", color: "var(--text)", wordBreak: "break-all", marginTop: 2 }}>
+                      {currentConsent.assembled.contractAddress}
                     </code>
                   </div>
                   <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                    <span style={{ color: "var(--text-muted)" }}>Method</span>
+                    <span style={{ color: "var(--text-muted)" }}>Verified Method</span>
                     <strong style={{ fontFamily: "var(--font-mono)", fontSize: "12px", color: "var(--text)" }}>
-                      {currentConsent.call.methodSignature}
+                      {currentConsent.assembled.methodSignature} (0x{currentConsent.assembled.selectorHex})
                     </strong>
+                  </div>
+                  <div>
+                    <span style={{ color: "var(--text-muted)", fontSize: "12px" }}>
+                      Full Calldata ({currentConsent.assembled.fullCalldataBytes.length} bytes)
+                    </span>
+                    <code
+                      style={{
+                        display: "block",
+                        fontFamily: "var(--font-mono)",
+                        fontSize: "11px",
+                        color: "var(--text)",
+                        wordBreak: "break-all",
+                        maxHeight: 90,
+                        overflowY: "auto",
+                        padding: "5px 7px",
+                        borderRadius: 6,
+                        background: "rgba(0,0,0,0.16)",
+                        marginTop: 2,
+                      }}
+                    >
+                      0x{currentConsent.assembled.fullCalldataHex}
+                    </code>
                   </div>
                   <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
                     <span style={{ color: "var(--text-muted)" }}>Attached FORT</span>
@@ -1071,6 +1159,26 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
                           : `⚠ ${currentConsent.simResult?.error || "Simulation warning"}`}
                     </span>
                   </div>
+                  {currentConsent.simResult && !currentConsent.simResult.ok && (
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        fontSize: "12px",
+                        color: "var(--danger)",
+                        cursor: "pointer",
+                        marginTop: 4,
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={simFailAck}
+                        onChange={(e) => setSimFailAck(e.target.checked)}
+                      />
+                      Dry-run simulation failed — I understand the risks and want to proceed anyway
+                    </label>
+                  )}
                 </div>
               )}
 

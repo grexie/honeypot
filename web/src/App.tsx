@@ -64,6 +64,7 @@ import {
   fromBase64Url,
   toBase64Url,
   unwrapSessionSecrets,
+  verifyRevealPassphrase,
   wrapSessionSecrets,
   type SessionSecretsPlaintext,
   type VaultPayload,
@@ -93,6 +94,7 @@ import {
   resolveLiveFortitudeIdentity,
   shouldRedirectFaucetToGistUi,
   validateFortSignTransactionRequest,
+  validateSlotSpecsForBytes,
 } from "./services/wcGuard";
 import {
   buildFrc34ClaimFromEscrowEnvelope,
@@ -202,7 +204,18 @@ function zeroizeDerivedAccounts(accounts: DerivedWalletAccount[]): void {
   }
 }
 
+function constantTimeStringEqual(a: string, b: string): boolean {
+  const te = new TextEncoder();
+  const ab = te.encode(a);
+  const bb = te.encode(b);
+  if (ab.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
+  return diff === 0;
+}
+
 const DEFAULT_AUTO_LOCK_MINUTES = 15;
+const MAX_AUTO_LOCK_MINUTES = 60;
 const MAX_WC_EVM_GAS_LIMIT = 30_000_000n;
 
 export const App: React.FC = () => {
@@ -265,11 +278,23 @@ export const App: React.FC = () => {
   // Fortitude Faucet busy state
   const [faucetBusy, setFaucetBusy] = useState(false);
 
+  // Passphrase re-auth confirmation modal for non-passkey fallback vaults (`WALLET-011`)
+  const [passConfirmReq, setPassConfirmReq] = useState<{
+    actionLabel: string;
+    resolve: () => void;
+    reject: (err: Error) => void;
+  } | null>(null);
+  const [passConfirmInput, setPassConfirmInput] = useState("");
+  const [passConfirmErr, setPassConfirmErr] = useState<string | null>(null);
+  const [passConfirmBusy, setPassConfirmBusy] = useState(false);
+
   // WalletConnect E2E engine
   const wcRef = useRef<HoneypotWcWalletEngine | null>(null);
   const balanceConsentRef = useRef<Map<string, { granted: Set<string>; decided: Set<string> }>>(
     new Map()
   );
+  const activeAccountRef = useRef<DerivedWalletAccount | null>(null);
+  const allNetworksRef = useRef<NetworkConfig[]>(DEFAULT_NETWORKS);
   const [wcSessions, setWcSessions] = useState<WcActiveSession[]>([]);
   const [wcProposal, setWcProposal] = useState<WcSessionProposal | null>(null);
   const [wcRequestQueue, setWcRequestQueue] = useState<WcPendingRequest[]>([]);
@@ -409,7 +434,7 @@ export const App: React.FC = () => {
   const establishBrowserSession = useCallback(async (unlocked: UnlockedSession) => {
     const prevStored = loadSessionStorageRecord();
     const ttlMinutes = Math.min(
-      120,
+      MAX_AUTO_LOCK_MINUTES,
       Math.max(1, Math.floor(unlocked.payload.autoLockMinutes ?? DEFAULT_AUTO_LOCK_MINUTES))
     );
     const created = await createApiSession({
@@ -422,6 +447,8 @@ export const App: React.FC = () => {
       ...(unlocked.prfSecret ? { prfSecretB64: toBase64Url(unlocked.prfSecret) } : {}),
       ...(unlocked.passphrase ? { passphrase: unlocked.passphrase } : {}),
       ...(unlocked.passphraseSaltB64 ? { passphraseSaltB64: unlocked.passphraseSaltB64 } : {}),
+      ...(unlocked.passphraseScheme ? { passphraseScheme: unlocked.passphraseScheme } : {}),
+      ...(unlocked.passphraseKdfParams ? { passphraseKdfParams: unlocked.passphraseKdfParams } : {}),
       authToken: unlocked.authToken,
       authHash: unlocked.authHash,
     };
@@ -515,13 +542,20 @@ export const App: React.FC = () => {
           return;
         }
         let cloudSynced = !needsCloudPush;
+        const resolvedScheme = secrets.passphraseScheme ?? rec.envelope.scheme;
+        const resolvedKdfParams = secrets.passphraseKdfParams ?? rec.envelope.kdfParams;
         if (needsCloudPush) {
+          const pushScheme =
+            resolvedScheme === "passphrase-argon2id-hkdf-aes256gcm"
+              ? "passphrase-argon2id-hkdf-aes256gcm"
+              : "passphrase-pbkdf2-hkdf-aes256gcm";
           const reEnvelope = prfSecret
             ? await encryptVaultWithPrf(payload, prfSecret)
             : await encryptVaultWithPassphrase(
                 payload,
                 secrets.passphrase ?? "",
-                secrets.passphraseSaltB64 ?? rec.envelope.saltB64
+                secrets.passphraseSaltB64 ?? rec.envelope.saltB64,
+                { scheme: pushScheme, kdfParams: resolvedKdfParams, enforceMinLength: false }
               );
           const pushed = await pushEncryptedVaultToCloud({
             vaultId: rec.vaultId,
@@ -545,6 +579,8 @@ export const App: React.FC = () => {
           prfSecret,
           passphrase: secrets.passphrase,
           passphraseSaltB64: secrets.passphraseSaltB64 ?? rec.envelope.saltB64,
+          passphraseScheme: resolvedScheme,
+          passphraseKdfParams: resolvedKdfParams,
           authToken: secrets.authToken,
           authHash: secrets.authHash,
           payload,
@@ -563,12 +599,22 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  const authorizeDestructiveAction = useCallback(async (_actionLabel: string): Promise<void> => {
+  const authorizeDestructiveAction = useCallback(async (actionLabel: string): Promise<void> => {
     const cur = latestSessionRef.current;
     if (!cur) {
       throw new Error("Honeypot is locked. Unlock with your Passkey first.");
     }
-    await confirmPasskeyAction(cur.credentialId, cur.prfSecret);
+    if (cur.credentialId) {
+      await confirmPasskeyAction(cur.credentialId, cur.prfSecret);
+      return;
+    }
+    // Passphrase-fallback vaults MUST re-authenticate via in-app passphrase confirmation (`WALLET-011`)
+    await new Promise<void>((resolve, reject) => {
+      setPassConfirmInput("");
+      setPassConfirmErr(null);
+      setPassConfirmBusy(false);
+      setPassConfirmReq({ actionLabel, resolve, reject });
+    });
   }, []);
 
   const lockWallet = useCallback(
@@ -598,12 +644,12 @@ export const App: React.FC = () => {
     [derivedAccounts, flash]
   );
 
-  // Configurable inactivity auto-lock (default 15 minutes — [HP-09]).
+  // Configurable inactivity auto-lock (default 15 minutes, capped at 60 minutes — [HP-09], `Grok WALLET-006`).
   // Tracks wall-clock `lastActivityAt` so OS sleep / background tab timer throttling cannot bypass lock.
   useEffect(() => {
     if (!session) return;
     const rawMin = session.payload.autoLockMinutes ?? DEFAULT_AUTO_LOCK_MINUTES;
-    const lockMin = Math.min(120, Math.max(1, Math.floor(rawMin)));
+    const lockMin = Math.min(MAX_AUTO_LOCK_MINUTES, Math.max(1, Math.floor(rawMin)));
     const timeoutMs = lockMin * 60 * 1000;
     let lastActivityAt = Date.now();
     let timer = window.setTimeout(() => {
@@ -645,6 +691,7 @@ export const App: React.FC = () => {
       derivedAccounts.find((a) => a.id === session.payload.activeAccountId) ?? derivedAccounts[0]
     );
   }, [session, derivedAccounts]);
+  activeAccountRef.current = activeAccount;
 
   const allNetworks = useMemo<NetworkConfig[]>(() => {
     const custom: NetworkConfig[] = (session?.payload.customNetworks ?? []).map((n) => ({
@@ -658,6 +705,7 @@ export const App: React.FC = () => {
     }));
     return [...DEFAULT_NETWORKS, ...custom];
   }, [session]);
+  allNetworksRef.current = allNetworks;
 
   const activeNetwork = useMemo(() => {
     const key = session?.payload.activeChainKey ?? "eth-mainnet";
@@ -711,12 +759,21 @@ export const App: React.FC = () => {
       const job = persistQueueRef.current.then(async () => {
         const active = latestSessionRef.current;
         if (!active || active.vaultId !== cur.vaultId) return;
+        const passScheme =
+          active.passphraseScheme === "passphrase-argon2id-hkdf-aes256gcm"
+            ? "passphrase-argon2id-hkdf-aes256gcm"
+            : "passphrase-pbkdf2-hkdf-aes256gcm";
         const envelope = active.prfSecret
           ? await encryptVaultWithPrf(stamped, active.prfSecret)
           : await encryptVaultWithPassphrase(
               stamped,
               active.passphrase ?? "",
-              active.passphraseSaltB64
+              active.passphraseSaltB64,
+              {
+                scheme: passScheme,
+                kdfParams: active.passphraseKdfParams,
+                enforceMinLength: false,
+              }
             );
 
         const seedFingerprint = computeSeedFingerprint(stamped.mnemonic);
@@ -736,7 +793,13 @@ export const App: React.FC = () => {
           return updated;
         });
         if (!sync.synced) {
-          flash(`Saved locally — cloud sync failed (${sync.error || "retry needed"}).`);
+          if (sync.conflict) {
+            flash(
+              "Cloud vault has a newer update from another device (409 conflict) — reload to merge before editing."
+            );
+          } else {
+            flash(`Saved locally — cloud sync failed (${sync.error || "retry needed"}).`);
+          }
         }
         if (stamped.autoLockMinutes !== prevAutoLock) {
           void establishBrowserSession({ ...active, payload: stamped, cloudSynced: sync.synced });
@@ -810,14 +873,18 @@ export const App: React.FC = () => {
     void refreshBalances();
   }, [refreshBalances]);
 
-  // Keep read-only public MCP account directory synced whenever accounts/network change (only if MCP was authorized).
+  // Scrub legacy global `honeypot:mcp_linked` localStorage flag on boot so a second vault on the
+  // same browser never silently publishes its addresses (`WALLET-015`).
+  useEffect(() => {
+    try {
+      localStorage.removeItem("honeypot:mcp_linked");
+    } catch {}
+  }, []);
+
+  // Keep read-only public MCP account directory synced ONLY when THIS vault explicitly opted in (`payload.mcpLinked === true`).
   useEffect(() => {
     if (!session || !activeAccount) return;
-    let linked = false;
-    try {
-      linked = localStorage.getItem("honeypot:mcp_linked") === "1";
-    } catch {}
-    if (!linked) return;
+    if (session.payload.mcpLinked !== true) return;
     let cancelled = false;
     void buildPublicMcpProfile({
       payload: session.payload,
@@ -852,32 +919,47 @@ export const App: React.FC = () => {
     engine.onSessionsChanged = (list) => {
       setWcSessions(list);
       const liveTopics = new Set(list.map((s) => s.sessionTopic));
-      for (const topic of Array.from(balanceConsentRef.current.keys())) {
-        if (!liveTopics.has(topic)) balanceConsentRef.current.delete(topic);
+      for (const compositeKey of Array.from(balanceConsentRef.current.keys())) {
+        const topic = compositeKey.split(":")[0];
+        if (!liveTopics.has(topic)) balanceConsentRef.current.delete(compositeKey);
       }
     };
     engine.onProposal = (p) => setWcProposal(p);
     engine.onRequest = (r) => {
-      // B5: If every requested key in `fort_getShieldedBalance` was already decided in this session,
-      // answer using only previously-granted keys without re-prompting.
+      // B5 + `WALLET-007`: Fast-path answer for `fort_getShieldedBalance` uses live refs (never
+      // stale closures), checks session method/chain/account authorization, and scopes consent by
+      // `(sessionTopic, chainId, mode, accountId)` so sufficient != exact and switching accounts/chains
+      // always re-prompts!
       if (r.method === "fort_getShieldedBalance") {
-        const consent = balanceConsentRef.current.get(r.sessionTopic);
-        if (consent && activeAccount?.fortitude) {
+        const liveSess = engine.getSession(r.sessionTopic);
+        const liveAcct = activeAccountRef.current;
+        const liveNets = allNetworksRef.current;
+        if (
+          liveSess &&
+          liveSess.methods.includes(r.method) &&
+          liveSess.chains.includes(r.chainId) &&
+          liveAcct?.fortitude &&
+          liveSess.accounts.some(
+            (a) => a.toLowerCase() === `${r.chainId}:${liveAcct.fortitude!.address}`.toLowerCase()
+          )
+        ) {
           try {
             const norm = normalizeShieldedBalanceRequests(r.params[0]);
-            const allDecided = norm.requests.every((it) =>
-              consent.decided.has(shieldedBalanceConsentKey(it))
-            );
-            const targetNet = findNetwork(r.chainId, allNetworks);
+            const scopeKey = `${r.sessionTopic}:${r.chainId}:${norm.mode}:${liveAcct.id}`;
+            const consent = balanceConsentRef.current.get(scopeKey);
+            const allDecided =
+              Boolean(consent) &&
+              norm.requests.every((it) => consent!.decided.has(shieldedBalanceConsentKey(it)));
+            const targetNet = findNetwork(r.chainId, liveNets);
             if (allDecided && targetNet && targetNet.kind === "fortitude" && !targetNet.isComingSoon) {
               void evaluateShieldedBalances({
                 network: targetNet,
-                account: activeAccount.fortitude,
+                account: liveAcct.fortitude,
                 requests: norm.requests,
                 mode: norm.mode,
-                consentedKeys: consent.granted,
+                consentedKeys: consent!.granted,
               })
-                .then((balances) => engine.respondToRequest(r, { result: { balances } }))
+                .then((balancesOut) => engine.respondToRequest(r, { result: { balances: balancesOut } }))
                 .catch((err: any) =>
                   engine.respondToRequest(r, {
                     error: { code: -32603, message: err?.message || "Failed reading shielded balances" },
@@ -1070,7 +1152,7 @@ export const App: React.FC = () => {
       const identity = resolveLiveFortitudeIdentity(status, finality);
       if (!identity.ok) throw new Error(identity.error);
       try {
-        // Try full Vault resumable exit first
+        // Try full Vault resumable exit first (internal pre-scoped label from encrypted vault — `WALLET-005` B2)
         const res = await executeResumableVaultRedeemClaim({
           network: activeNetwork,
           account: activeAccount.fortitude,
@@ -1078,7 +1160,9 @@ export const App: React.FC = () => {
           chainId: identity.chainId,
           genesisHash: identity.genesisHash,
           vaultAddress: claim.contractAddress,
+          fromPool: claim.fromContract,
           claimLabel: claim.scopedLabel,
+          allowInternalPreScoped: true,
           claimNonceHex: claim.claimNonceHex,
           onStatus: (m) => flash(m),
           onPersistExit: persistPendingVaultExit,
@@ -1088,7 +1172,7 @@ export const App: React.FC = () => {
         flash(`Claim "${claim.claimLabel}" redeemed! (${res.tx_hashes.length} tx)`);
       } catch (vaultErr: any) {
         // Fallback: token-direct FRC-34 escrow claim (B6 shorter route)
-        const [{ notes, commitments }, fin2] = await Promise.all([
+        const [{ notes, commitments, commitmentsByEpoch }, fin2] = await Promise.all([
           getFortitudeUnspentNotes(activeNetwork, activeAccount.fortitude),
           getFortitudeFinalityLatest(activeNetwork),
         ]);
@@ -1097,14 +1181,17 @@ export const App: React.FC = () => {
           activeNetwork,
           chosen,
           fin2,
-          commitments
+          commitments,
+          commitmentsByEpoch
         );
         try {
           const built = await buildFrc34ClaimFromEscrowEnvelope({
             network: activeNetwork,
             account: activeAccount.fortitude,
             tokenAddress: claim.contractAddress,
+            fromContract: claim.fromContract || "",
             claimLabel: claim.scopedLabel,
+            allowInternalPreScoped: true,
             claimNonceHex: claim.claimNonceHex,
             l1Spends: spends,
             l1AnchorRoot: anchorRoot,
@@ -1146,7 +1233,9 @@ export const App: React.FC = () => {
         chainId: identity.chainId,
         genesisHash: identity.genesisHash,
         vaultAddress: exitEntry.vaultAddress,
+        fromPool: exitEntry.fromPool,
         claimLabel: exitEntry.claimLabel,
+        allowInternalPreScoped: true,
         claimNonceHex: exitEntry.claimNonceHex,
         existingExit: exitEntry,
         onStatus: (m) => flash(m),
@@ -1164,7 +1253,11 @@ export const App: React.FC = () => {
   };
 
   // Handle confirmed E2E WalletConnect request in Wallet tab
-  const handleConfirmWcRequest = async (options?: { consentedBalanceKeys?: string[] }) => {
+  const handleConfirmWcRequest = async (options?: {
+    consentedBalanceKeys?: string[];
+    allowGlobalSpendSk?: boolean;
+    allowedScopedTagContracts?: string[];
+  }) => {
     if (!wcRequest || !wcRef.current || !activeAccount || !session) return;
     const req = wcRequest;
     const popRequest = () => setWcRequestQueue((prev) => prev.filter((item) => item.id !== req.id));
@@ -1309,13 +1402,14 @@ export const App: React.FC = () => {
           submittedTxHash = submitted.tx_hash;
         } else {
           // Layer 1 FIP-103 Mode B: attached FORT value comes from user notes, 0 FORT network fee paid by sponsor.
-          const { notes, commitments } = await getFortitudeUnspentNotes(validatedNet, activeAccount.fortitude);
+          const { notes, commitments, commitmentsByEpoch } = await getFortitudeUnspentNotes(validatedNet, activeAccount.fortitude);
           const chosen = selectFortNotesForSpend(notes, attachedValue);
           const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
             validatedNet,
             chosen,
             finality,
-            commitments
+            commitments,
+            commitmentsByEpoch
           );
           const env = buildFortShieldedContractCall({
             account: activeAccount.fortitude,
@@ -1341,7 +1435,7 @@ export const App: React.FC = () => {
           submittedTxHash = submitted.tx_hash;
         }
       } else {
-        const { notes, commitments } = await getFortitudeUnspentNotes(validatedNet, activeAccount.fortitude);
+        const { notes, commitments, commitmentsByEpoch } = await getFortitudeUnspentNotes(validatedNet, activeAccount.fortitude);
         if (patchedPayload.length > 0) {
           const attachedValue = validation.value;
           const callFee = fortShieldedCallFee(validation.gasLimit);
@@ -1350,7 +1444,8 @@ export const App: React.FC = () => {
             validatedNet,
             chosen,
             finality,
-            commitments
+            commitments,
+            commitmentsByEpoch
           );
           const env = buildFortShieldedContractCall({
             account: activeAccount.fortitude,
@@ -1373,7 +1468,8 @@ export const App: React.FC = () => {
             validatedNet,
             chosen,
             finality,
-            commitments
+            commitments,
+            commitmentsByEpoch
           );
           const env = buildFortShieldedTransfer({
             account: activeAccount.fortitude,
@@ -1555,6 +1651,48 @@ export const App: React.FC = () => {
           throw new Error("RPC genesis_hash mismatch.");
         }
       }
+      let finalCallbackDataHex: string | undefined =
+        p.callback_data_hex ?? p.callbackDataHex;
+      let permitClaimsOut: Array<Record<string, any>> = [];
+      const rawPermitDerived = p.derived_slots ?? p.derivedSlots;
+      const rawPermitPayout = p.payout_slots ?? p.payoutSlots;
+      const rawPermitScopedTags = p.scoped_tag_slots ?? p.scopedTagSlots;
+      if (rawPermitDerived || rawPermitPayout || rawPermitScopedTags) {
+        const cleanCb = String(finalCallbackDataHex ?? "").trim().replace(/^0x/i, "");
+        if (!cleanCb || cleanCb.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(cleanCb)) {
+          throw new Error(
+            "fort_signScopedPermit requires valid hex callback_data_hex when derived_slots/payout_slots/scoped_tag_slots are provided."
+          );
+        }
+        const rawCbBytes = hexToBytes(cleanCb);
+        const slotCheck = validateSlotSpecsForBytes(
+          rawCbBytes,
+          rawPermitDerived,
+          rawPermitPayout,
+          rawPermitScopedTags,
+          0
+        );
+        if (!slotCheck.ok) {
+          throw new Error(slotCheck.error);
+        }
+        const patchedCb = await patchCalldataWithSlots({
+          network: targetNet,
+          account: activeAccount.fortitude,
+          accountId: activeAccount.id,
+          rawPayload: rawCbBytes,
+          origin: req.peer.url || req.peer.name,
+          derivedSlots: slotCheck.derivedSlots,
+          payoutSlots: slotCheck.payoutSlots,
+          scopedTagSlots: slotCheck.scopedTagSlots,
+          minOffset: 0,
+        });
+        // Persist derived claims to encrypted vault BEFORE broadcasting/returning permit (`WALLET-001`, `R4-6`)
+        if (patchedCb.savedClaimsToPersist.length > 0) {
+          await persistSavedClaims(patchedCb.savedClaimsToPersist);
+        }
+        finalCallbackDataHex = bytesToHex(patchedCb.payload);
+        permitClaimsOut = patchedCb.claims;
+      }
       const permit = await buildFrc2634ScopedPermit({
         network: targetNet,
         account: activeAccount.fortitude,
@@ -1565,15 +1703,18 @@ export const App: React.FC = () => {
         maxAmount,
         amount: exactAmount,
         expiryMs,
-        callbackDataHex: p.callback_data_hex ?? p.callbackDataHex,
-        operationHashHex: p.operation_hash_hex ?? p.operationHashHex,
+        callbackDataHex: finalCallbackDataHex,
+        operationHashHex:
+          permitClaimsOut.length > 0 || rawPermitDerived || rawPermitPayout || rawPermitScopedTags
+            ? undefined
+            : p.operation_hash_hex ?? p.operationHashHex,
       });
       if (p.submit === true) {
         const gasLimit = Math.min(
           10_000_000,
           Math.max(100_000, Number(p.gas_limit ?? p.gasLimit ?? 6_000_000))
         );
-        const { notes, commitments } = await getFortitudeUnspentNotes(
+        const { notes, commitments, commitmentsByEpoch } = await getFortitudeUnspentNotes(
           targetNet,
           activeAccount.fortitude
         );
@@ -1583,7 +1724,8 @@ export const App: React.FC = () => {
           targetNet,
           chosen,
           finality,
-          commitments
+          commitments,
+          commitmentsByEpoch
         );
         const env = buildFortShieldedContractCall({
           account: activeAccount.fortitude,
@@ -1611,11 +1753,15 @@ export const App: React.FC = () => {
           max_amount: permit.max_amount,
           expiry_ms: permit.expiry_ms,
           verifier_id_hex: permit.verifier_id_hex,
+          ...(permitClaimsOut.length > 0 ? { claims: permitClaimsOut } : {}),
         };
       } else {
         // Omit duplicate `zk_proof_hex` (already embedded inside `calldata_hex`) to halve relay payload size
         const { zk_proof_hex: _omitDup, ...compactPermit } = permit;
-        result = compactPermit;
+        result =
+          permitClaimsOut.length > 0
+            ? { ...compactPermit, claims: permitClaimsOut }
+            : compactPermit;
       }
     } else if (req.method === "fort_getClaimCommitment") {
       targetNet = findNetwork(req.chainId, allNetworks);
@@ -1668,7 +1814,8 @@ export const App: React.FC = () => {
       if (!activeAccount.fortitude) throw new Error("Active account has no Fortitude key.");
       assertSessionAccountAuthorized(req.chainId, activeAccount.fortitude.address);
       const norm = normalizeShieldedBalanceRequests(req.params[0]);
-      const consentState = balanceConsentRef.current.get(req.sessionTopic) ?? {
+      const scopeKey = `${req.sessionTopic}:${req.chainId}:${norm.mode}:${activeAccount.id}`;
+      const consentState = balanceConsentRef.current.get(scopeKey) ?? {
         granted: new Set<string>(),
         decided: new Set<string>(),
       };
@@ -1679,7 +1826,7 @@ export const App: React.FC = () => {
         if (approvedNow.has(k)) consentState.granted.add(k);
         else consentState.granted.delete(k);
       }
-      balanceConsentRef.current.set(req.sessionTopic, consentState);
+      balanceConsentRef.current.set(scopeKey, consentState);
       const balancesOut = await evaluateShieldedBalances({
         network: targetNet,
         account: activeAccount.fortitude,
@@ -1711,7 +1858,7 @@ export const App: React.FC = () => {
         : 0n;
       const peerOrigin = req.peer.url || req.peer.name;
       await ensureFortZkReady();
-      const [{ notes, commitments }, status, finality] = await Promise.all([
+      const [{ notes, commitments, commitmentsByEpoch }, status, finality] = await Promise.all([
         getFortitudeUnspentNotes(targetNet, activeAccount.fortitude),
         getFortitudeStatus(targetNet),
         getFortitudeFinalityLatest(targetNet),
@@ -1736,6 +1883,7 @@ export const App: React.FC = () => {
           chainId: identity.chainId,
           genesisHash: identity.genesisHash,
           vaultAddress: contractAddress,
+          fromPool: String(sp.from_pool ?? sp.fromPool ?? ""),
           claimLabel: String(sp.claim_label ?? sp.claimLabel ?? ""),
           origin: peerOrigin,
           claimNonceHex: sp.claim_nonce_hex ?? sp.claimNonceHex,
@@ -1759,7 +1907,8 @@ export const App: React.FC = () => {
           targetNet,
           chosen,
           finality,
-          commitments
+          commitments,
+          commitmentsByEpoch
         );
 
         let env;
@@ -1819,6 +1968,7 @@ export const App: React.FC = () => {
             network: targetNet,
             account: activeAccount.fortitude,
             tokenAddress: contractAddress,
+            fromContract: String(sp.from_contract ?? sp.fromContract ?? ""),
             claimLabel: sp.claim_label ?? sp.claimLabel,
             origin: peerOrigin,
             claimSecretHex: sp.claim_secret_hex ?? sp.claimSecretHex,
@@ -1843,6 +1993,7 @@ export const App: React.FC = () => {
             network: targetNet,
             account: activeAccount.fortitude,
             vaultAddress: contractAddress,
+            fromPool: String(sp.from_pool ?? sp.fromPool ?? ""),
             claimLabel: sp.claim_label ?? sp.claimLabel,
             origin: peerOrigin,
             claimSecretHex: sp.claim_secret_hex ?? sp.claimSecretHex,
@@ -1874,6 +2025,26 @@ export const App: React.FC = () => {
             genesisHash: identity.genesisHash,
             gasLimit,
           });
+          // Persist FRC-34 token escrow claim BEFORE broadcasting step 1 so it is never lost (`WALLET-001`, `WALLET-005` B2)
+          if (built.tokenClaim) {
+            await persistSavedClaims([
+              {
+                id: `claim_${targetNet.chainId}_${built.tokenClaim.claimCommitmentHex.slice(0, 16)}`,
+                chainId: targetNet.chainId,
+                accountId: activeAccount.id,
+                contractAddress: String(sp.asset),
+                fromContract: contractAddress,
+                kind: "frc34",
+                origin: peerOrigin,
+                claimLabel: built.tokenClaim.claimLabel,
+                scopedLabel: built.tokenClaim.claimLabel,
+                domainSepHex: built.tokenClaim.domainSepHex,
+                claimNonceHex: built.tokenClaim.claimNonceHex,
+                claimCommitmentHex: built.tokenClaim.claimCommitmentHex,
+                createdAt: Date.now(),
+              },
+            ]);
+          }
           const sub1 = await submitFortitudeTx(targetNet, built.envelope);
           let settleTxHash: string | undefined;
           if (
@@ -1882,7 +2053,7 @@ export const App: React.FC = () => {
             built.tokenClaim
           ) {
             await waitForFortitudeTxReceipt(targetNet, sub1.tx_hash, 60_000, 2_000);
-            const [{ notes: n2, commitments: c2 }, fin2] = await Promise.all([
+            const [{ notes: n2, commitments: c2, commitmentsByEpoch: cbe2 }, fin2] = await Promise.all([
               getFortitudeUnspentNotes(targetNet, activeAccount.fortitude),
               getFortitudeFinalityLatest(targetNet),
             ]);
@@ -1891,12 +2062,15 @@ export const App: React.FC = () => {
               targetNet,
               sel2,
               fin2,
-              c2
+              c2,
+              cbe2
             );
             const settleBuilt = await buildVaultSettleFrc34Envelope({
               network: targetNet,
               account: activeAccount.fortitude,
               tokenAddress: String(sp.asset),
+              vaultAddress: contractAddress,
+              fromContract: String(sp.from_contract ?? sp.fromContract ?? contractAddress),
               claimLabel: built.tokenClaim.claimLabel,
               claimNonceHex: built.tokenClaim.claimNonceHex,
               amount: built.amount,
@@ -1942,6 +2116,8 @@ export const App: React.FC = () => {
               scoped: sp.scoped !== false,
               attachedValue: attached,
               origin: peerOrigin,
+              allowGlobalSpendSk: Boolean(options?.allowGlobalSpendSk),
+              allowedScopedTagContracts: options?.allowedScopedTagContracts ?? [],
             },
             l1Spends: spends,
             l1AnchorRoot: anchorRoot,
@@ -2001,6 +2177,112 @@ export const App: React.FC = () => {
     flash(`Confirmed ${req.method} for ${req.peer.name}`);
   };
 
+  const handlePassConfirmSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!passConfirmReq) return;
+    const cur = latestSessionRef.current;
+    if (!cur) {
+      const req = passConfirmReq;
+      setPassConfirmReq(null);
+      req.reject(new Error("Honeypot is locked."));
+      return;
+    }
+    setPassConfirmBusy(true);
+    setPassConfirmErr(null);
+    try {
+      let ok = false;
+      if (cur.passphrase) {
+        ok = constantTimeStringEqual(passConfirmInput, cur.passphrase);
+      } else if (cur.payload.revealPassphrase) {
+        ok = await verifyRevealPassphrase(passConfirmInput, cur.payload.revealPassphrase);
+      }
+      if (!ok) {
+        setPassConfirmErr("Incorrect vault passphrase.");
+        setPassConfirmBusy(false);
+        return;
+      }
+      const req = passConfirmReq;
+      setPassConfirmReq(null);
+      setPassConfirmInput("");
+      setPassConfirmBusy(false);
+      req.resolve();
+    } catch (err: any) {
+      setPassConfirmErr(err?.message || "Passphrase verification failed.");
+      setPassConfirmBusy(false);
+    }
+  };
+
+  const passConfirmModal = passConfirmReq ? (
+    <div
+      className="hp-modal-backdrop"
+      style={{ zIndex: 1200 }}
+      onClick={() => {
+        if (passConfirmBusy) return;
+        const req = passConfirmReq;
+        setPassConfirmReq(null);
+        setPassConfirmInput("");
+        req.reject(new Error("Action cancelled by user."));
+      }}
+    >
+      <div className="hp-modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 400 }}>
+        <div className="hp-modal-header">
+          <div className="hp-modal-title">
+            <Lock size={17} color="#f5a623" />
+            Confirm Vault Passphrase
+          </div>
+          <button
+            className="hp-icon-btn"
+            disabled={passConfirmBusy}
+            onClick={() => {
+              const req = passConfirmReq;
+              setPassConfirmReq(null);
+              setPassConfirmInput("");
+              req.reject(new Error("Action cancelled by user."));
+            }}
+            aria-label="Cancel"
+          >
+            <X size={16} />
+          </button>
+        </div>
+        <form className="hp-modal-body" onSubmit={handlePassConfirmSubmit}>
+          <div className="hp-alert" style={{ fontSize: "0.78rem", marginBottom: 10 }}>
+            Re-enter your vault passphrase to authorize: <strong>{passConfirmReq.actionLabel}</strong>
+          </div>
+          {passConfirmErr && <div className="hp-alert error">{passConfirmErr}</div>}
+          <div className="hp-field">
+            <input
+              type="password"
+              className="hp-input"
+              placeholder="Vault passphrase"
+              value={passConfirmInput}
+              onChange={(e) => setPassConfirmInput(e.target.value)}
+              autoFocus
+              required
+            />
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+            <button
+              type="button"
+              className="hp-btn-secondary"
+              disabled={passConfirmBusy}
+              onClick={() => {
+                const req = passConfirmReq;
+                setPassConfirmReq(null);
+                setPassConfirmInput("");
+                req.reject(new Error("Action cancelled by user."));
+              }}
+            >
+              Cancel
+            </button>
+            <button type="submit" className="hp-btn-primary" disabled={passConfirmBusy}>
+              {passConfirmBusy ? "Verifying..." : "Confirm"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  ) : null;
+
   const pathname = typeof window !== "undefined" ? window.location.pathname : "/";
   const isOracleBridge = pathname.startsWith("/oracle-bridge");
   const isDeployRoute = pathname === "/deploy" || pathname.startsWith("/deploy/");
@@ -2009,6 +2291,7 @@ export const App: React.FC = () => {
 
   if (isDeployRoute) {
     return (
+      <>
       <DeployIntentPanel
         unlocked={Boolean(session && activeAccount)}
         activeAccount={activeAccount}
@@ -2043,13 +2326,18 @@ export const App: React.FC = () => {
       >
         <Onboarding onUnlocked={handleSessionUnlocked} pendingWcUri={pendingWcUri} />
       </DeployIntentPanel>
+      {passConfirmModal}
+      </>
     );
   }
 
   if (isActionRoute) {
     return (
+      <>
       <ActionIntentPanel
         unlocked={Boolean(session && activeAccount)}
+        vaultId={session?.vaultId}
+        authToken={session?.authToken}
         activeAccount={activeAccount}
         derivedAccounts={derivedAccounts}
         allNetworks={allNetworks}
@@ -2086,11 +2374,14 @@ export const App: React.FC = () => {
       >
         <Onboarding onUnlocked={handleSessionUnlocked} pendingWcUri={pendingWcUri} />
       </ActionIntentPanel>
+      {passConfirmModal}
+      </>
     );
   }
 
   if (isOAuthAuthorizeRoute) {
     return (
+      <>
       <McpAuthorizePanel
         unlocked={Boolean(session && activeAccount)}
         vaultId={session?.vaultId ?? ""}
@@ -2100,15 +2391,21 @@ export const App: React.FC = () => {
         derivedAccounts={derivedAccounts}
         activeNetwork={activeNetwork}
         onAuthorizeAction={authorizeDestructiveAction}
+        onMcpLinked={async () => {
+          await persistPayload((prev) => ({ ...prev, mcpLinked: true }));
+        }}
         onLock={() => lockWallet("Honeypot locked.")}
       >
         <Onboarding onUnlocked={handleSessionUnlocked} pendingWcUri={pendingWcUri} />
       </McpAuthorizePanel>
+      {passConfirmModal}
+      </>
     );
   }
 
   if (isOracleBridge) {
     return (
+      <>
       <OracleBridgePanel
         unlocked={Boolean(session && activeAccount)}
         activeAccount={activeAccount}
@@ -2143,6 +2440,8 @@ export const App: React.FC = () => {
       >
         <Onboarding onUnlocked={handleSessionUnlocked} pendingWcUri={pendingWcUri} />
       </OracleBridgePanel>
+      {passConfirmModal}
+      </>
     );
   }
 
@@ -2908,7 +3207,11 @@ export const App: React.FC = () => {
                     <div key={ev.id} className="hp-card-box">
                       <div className="hp-row" style={{ marginBottom: 4 }}>
                         <strong style={{ fontSize: "0.85rem" }}>{ev.summary}</strong>
-                        <span className="hp-badge green">{ev.chainName}</span>
+                        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                          {ev.status === "pending" && <span className="hp-badge">Pending</span>}
+                          {ev.status === "failed" && <span className="hp-badge red">Failed</span>}
+                          <span className="hp-badge green">{ev.chainName}</span>
+                        </div>
                       </div>
                       <div className="hp-row hp-muted" style={{ fontSize: "0.74rem" }}>
                         <span>{new Date(ev.ts).toLocaleString()}</span>
@@ -3282,14 +3585,17 @@ export const App: React.FC = () => {
           onAuthorizeAction={authorizeDestructiveAction}
           onClose={() => setShowSend(false)}
           onSuccess={async (rec) => {
+            const actId = `send_${Date.now()}`;
+            const isFort = activeNetwork.kind === "fortitude";
+            const netSnapshot = activeNetwork;
             await persistPayload((prev) => ({
               ...prev,
               activity: [
                 {
-                  id: `send_${Date.now()}`,
+                  id: actId,
                   ts: Date.now(),
-                  chainKey: activeNetwork.key,
-                  chainName: activeNetwork.shortName,
+                  chainKey: netSnapshot.key,
+                  chainName: netSnapshot.shortName,
                   type: "send" as const,
                   summary: `Sent ${rec.amount} ${rec.symbol}`,
                   amount: rec.amount,
@@ -3297,13 +3603,41 @@ export const App: React.FC = () => {
                   to: rec.to,
                   from: activeAddress,
                   txHash: rec.txHash,
-                  status: "confirmed" as const,
+                  status: isFort ? ("pending" as const) : ("confirmed" as const),
                 },
                 ...prev.activity,
               ].slice(0, 60),
             }));
-            flash(`Sent ${rec.amount} ${rec.symbol}! Tx: ${rec.txHash.slice(0, 14)}…`);
-            setTimeout(() => void refreshBalances(), 2500);
+            flash(
+              isFort
+                ? `Submitted ${rec.amount} ${rec.symbol} — awaiting finality… Tx: ${rec.txHash.slice(0, 14)}…`
+                : `Sent ${rec.amount} ${rec.symbol}! Tx: ${rec.txHash.slice(0, 14)}…`
+            );
+            if (isFort && rec.txHash) {
+              // Confirm Fortitude finality via `/tx/<hash>` and update activity status (`WALLET-001`)
+              void waitForFortitudeTxReceipt(netSnapshot, rec.txHash, 60_000, 2_500)
+                .then(async () => {
+                  await persistPayload((prev) => ({
+                    ...prev,
+                    activity: prev.activity.map((ev) =>
+                      ev.id === actId ? { ...ev, status: "confirmed" as const } : ev
+                    ),
+                  }));
+                  flash(`Confirmed ${rec.amount} ${rec.symbol} on ${netSnapshot.shortName}!`);
+                  void refreshBalances();
+                })
+                .catch(async (err: any) => {
+                  await persistPayload((prev) => ({
+                    ...prev,
+                    activity: prev.activity.map((ev) =>
+                      ev.id === actId ? { ...ev, status: "failed" as const } : ev
+                    ),
+                  }));
+                  flash(err?.message || `Transaction ${rec.txHash.slice(0, 12)}… failed on-chain.`);
+                });
+            } else {
+              setTimeout(() => void refreshBalances(), 2500);
+            }
           }}
         />
       )}
@@ -3329,6 +3663,8 @@ export const App: React.FC = () => {
         <SeedVaultModal
           payload={session.payload}
           cloudSynced={session.cloudSynced}
+          vaultId={session.vaultId}
+          authToken={session.authToken}
           activeNetwork={activeNetwork}
           activeAccount={activeAccount}
           primaryAccount={derivedAccounts[0]}
@@ -3351,7 +3687,11 @@ export const App: React.FC = () => {
             setShowWcModal(false);
           }}
           onDisconnect={async (topic) => {
-            balanceConsentRef.current.delete(topic);
+            for (const key of Array.from(balanceConsentRef.current.keys())) {
+              if (key === topic || key.startsWith(`${topic}:`)) {
+                balanceConsentRef.current.delete(key);
+              }
+            }
             await wcRef.current?.disconnectSession(topic);
             flash("Disconnected WalletConnect session.");
           }}
@@ -3463,9 +3803,16 @@ export const App: React.FC = () => {
           account={activeAccount}
           activeNetwork={activeNetwork}
           allNetworks={allNetworks}
-          initialGrantedBalanceKeys={Array.from(
-            balanceConsentRef.current.get(wcRequest.sessionTopic)?.granted ?? []
-          )}
+          initialGrantedBalanceKeys={(() => {
+            if (wcRequest.method !== "fort_getShieldedBalance") return [];
+            try {
+              const norm = normalizeShieldedBalanceRequests(wcRequest.params[0]);
+              const scopeKey = `${wcRequest.sessionTopic}:${wcRequest.chainId}:${norm.mode}:${activeAccount.id}`;
+              return Array.from(balanceConsentRef.current.get(scopeKey)?.granted ?? []);
+            } catch {
+              return [];
+            }
+          })()}
           onConfirm={handleConfirmWcRequest}
           onReject={async () => {
             const rejectedId = wcRequest.id;
@@ -3476,6 +3823,7 @@ export const App: React.FC = () => {
           }}
         />
       )}
+      {passConfirmModal}
     </div>
   );
 };

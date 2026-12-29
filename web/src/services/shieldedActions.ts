@@ -68,6 +68,8 @@ export async function patchCalldataWithSlots(args: {
   scopedTagSlots?: ScopedTagSlotSpec[];
   derivedSlots?: FortDerivedSlotSpec[];
   payoutSlots?: FortPayoutSlotSpec[];
+  /** Minimum legal byte offset (`4` for contract calldata with 4B FIP-4 selector; `0` for permit callback_data_hex — `R4-6`). */
+  minOffset?: number;
 }): Promise<{
   payload: Uint8Array;
   claims: PatchedClaimSummary[];
@@ -78,13 +80,14 @@ export async function patchCalldataWithSlots(args: {
   const claims: PatchedClaimSummary[] = [];
   const savedClaimsToPersist: SavedClaimEntry[] = [];
   const payouts: PatchedPayoutSummary[] = [];
+  const minOffset = args.minOffset ?? 4;
 
   await ensureFortZkReady();
 
   if (args.scopedTagSlots?.length) {
     for (const slot of args.scopedTagSlots) {
       const off = Number(slot.byte_offset);
-      if (!Number.isInteger(off) || off < 4 || off + 32 > payload.length) {
+      if (!Number.isInteger(off) || off < minOffset || off + 32 > payload.length) {
         throw new Error(`Invalid scoped_tag_slots byte_offset ${slot.byte_offset}`);
       }
       const derived = await getFortShieldedContractTag(args.account, slot.contract_address);
@@ -95,7 +98,7 @@ export async function patchCalldataWithSlots(args: {
   if (args.derivedSlots?.length) {
     for (const slot of args.derivedSlots) {
       const off = Number(slot.byte_offset);
-      if (!Number.isInteger(off) || off < 4 || off + 32 > payload.length) {
+      if (!Number.isInteger(off) || off < minOffset || off + 32 > payload.length) {
         throw new Error(`Invalid derived_slots byte_offset ${slot.byte_offset}`);
       }
       if (slot.claim) {
@@ -146,7 +149,7 @@ export async function patchCalldataWithSlots(args: {
       const off = Number(slot.byte_offset);
       if (
         !Number.isInteger(off) ||
-        off < 4 ||
+        off < minOffset ||
         off + CUSTODY_SEALED_ENVELOPE_BYTES > payload.length
       ) {
         throw new Error(
@@ -327,8 +330,12 @@ export async function executeResumableVaultRedeemClaim(args: {
   chainId: number;
   genesisHash: string;
   vaultAddress: string;
+  /** FortSwap v0.8.7 pool/router contract that opened the Vault claim (`fromPool`, `SWAP-009`). */
+  fromPool?: string;
   claimLabel: string;
   origin?: string | null;
+  /** Internal-only opt-in for redeeming pre-scoped saved claims from the encrypted vault (`WALLET-005` B2). */
+  allowInternalPreScoped?: boolean;
   claimNonceHex?: string;
   claimSecretHex?: string;
   gasLimit?: number;
@@ -344,24 +351,38 @@ export async function executeResumableVaultRedeemClaim(args: {
 }> {
   await ensureFortZkReady();
   const gasLimit = Math.min(10_000_000, Math.max(100_000, args.gasLimit ?? 6_000_000));
-  const scopedLabel = args.existingExit?.scopedLabel || namespaceClaimLabel(args.claimLabel, args.origin);
+  const scopedLabel =
+    args.existingExit?.scopedLabel ||
+    namespaceClaimLabel(args.claimLabel, args.origin, {
+      allowInternalPreScoped: args.allowInternalPreScoped,
+    });
 
   const fetchL1Spends = async (needed: bigint) => {
-    const [{ notes, commitments }, finality] = await Promise.all([
+    const [{ notes, commitments, commitmentsByEpoch }, finality] = await Promise.all([
       getFortitudeUnspentNotes(args.network, args.account),
       getFortitudeFinalityLatest(args.network),
     ]);
     const chosen = selectFortNotesForSpend(notes, needed);
-    return fetchFortConsistentMerklePaths(args.network, chosen, finality, commitments);
+    return fetchFortConsistentMerklePaths(
+      args.network,
+      chosen,
+      finality,
+      commitments,
+      commitmentsByEpoch
+    );
   };
 
   let state: PendingVaultExitEntry = args.existingExit
-    ? { ...args.existingExit }
+    ? {
+        ...args.existingExit,
+        ...(args.fromPool && !args.existingExit.fromPool ? { fromPool: args.fromPool } : {}),
+      }
     : {
         id: `exit_${args.chainId}_${Date.now().toString(36)}`,
         chainId: args.chainId,
         accountId: args.accountId,
         vaultAddress: args.vaultAddress,
+        ...(args.fromPool ? { fromPool: args.fromPool } : {}),
         claimLabel: args.claimLabel.trim(),
         scopedLabel,
         claimCommitmentHex: "",
@@ -383,7 +404,9 @@ export async function executeResumableVaultRedeemClaim(args: {
       network: args.network,
       account: args.account,
       vaultAddress: args.vaultAddress,
+      fromPool: state.fromPool || args.fromPool || "",
       claimLabel: args.claimSecretHex ? undefined : state.scopedLabel,
+      allowInternalPreScoped: true,
       claimSecretHex: args.claimSecretHex,
       claimNonceHex: state.claimNonceHex || undefined,
       l1Spends: spends,
@@ -467,6 +490,7 @@ export async function executeResumableVaultRedeemClaim(args: {
       network: args.network,
       account: args.account,
       tokenAddress: state.assetAddress,
+      vaultAddress: args.vaultAddress,
       claimLabel: state.tokenClaimLabel,
       claimNonceHex: state.tokenClaimNonceHex,
       amount: state.amountBaseUnits ? BigInt(state.amountBaseUnits) : undefined,

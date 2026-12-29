@@ -21,7 +21,7 @@ export interface TokenConfig {
 
 export const NATIVE_ZERO = "0x0000000000000000000000000000000000000000";
 export const DEFAULT_FORT_TFRC20_ADDR =
-  "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9";
+  "fort1t3quaxxvfrmlk9rtvftddn7wv7khzfsdntv76tq7wnvpz77vhdpq2cy7kj";
 export const FORT_GRANTS_DAO_MARANAIA_ADDR =
   "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h";
 export const FORT_GRANTS_DAO_MAINNET_ADDR =

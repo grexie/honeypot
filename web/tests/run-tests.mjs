@@ -22,9 +22,17 @@ try {
     "src/services/networks.ts",
     "src/services/tokens.ts",
     "src/services/swapBridge.ts",
+    "src/services/vaultApi.ts",
+    "src/services/verifiedCircuits.ts",
+    "src/services/oracleBridge.ts",
+    "src/services/rpc.ts",
+    "src/services/noteSyncCache.ts",
+    "src/services/calldataDecoders.ts",
+    "src/services/deployCallback.ts",
     "src/crypto/fortitude.ts",
     "src/crypto/wcCrypto.ts",
     "src/crypto/bip.ts",
+    "src/crypto/passkey.ts",
   ].map((p) => path.join(webRoot, p));
 
   await build({
@@ -38,11 +46,16 @@ try {
     packages: "external",
   });
 
-  const testFiles = [
-    path.join(__dirname, "verified-l2-call.test.mjs"),
-    path.join(__dirname, "wc.test.mjs"),
-    path.join(__dirname, "fortitude-import.test.mjs"),
-  ];
+  // Auto-discover ALL *.test.mjs files so no test suite is ever left unwired (`WALLET-018`)
+  const cliArgs = process.argv.slice(2);
+  const testFiles = (
+    cliArgs.length > 0
+      ? cliArgs
+      : fs
+          .readdirSync(__dirname)
+          .filter((f) => f.endsWith(".test.mjs"))
+          .sort()
+  ).map((f) => (path.isAbsolute(f) ? f : path.join(__dirname, f)));
 
   execFileSync(process.execPath, ["--test", ...testFiles], {
     stdio: "inherit",
