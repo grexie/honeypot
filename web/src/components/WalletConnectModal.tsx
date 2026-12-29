@@ -3,6 +3,7 @@ import { AlertTriangle, Check, ExternalLink, Link2, Lock, ShieldCheck, Trash2, X
 import { bytesToHex, hexToBytes, type DerivedWalletAccount } from "../crypto/bip";
 import { formatTokenBalance } from "../crypto/evm";
 import { decodeU256Le, fip4Selector } from "../crypto/fortitude";
+import { decodePermitCallbackPreview } from "../services/l2Prover";
 import type { NetworkConfig } from "../services/networks";
 import {
   normalizeGenesisHash,
@@ -140,7 +141,7 @@ interface WcProposalModalProps {
   proposal: WcSessionProposal;
   account: DerivedWalletAccount;
   allNetworks?: NetworkConfig[];
-  onApprove: () => Promise<void>;
+  onApprove: (approvedContractTagTargets: string[]) => Promise<void>;
   onReject: () => Promise<void>;
 }
 
@@ -152,6 +153,12 @@ export const WcProposalModal: React.FC<WcProposalModalProps> = ({
   onReject,
 }) => {
   const [busy, setBusy] = useState(false);
+  const requestedTagTargets = proposal.contractTagTargets ?? [];
+  const [selectedTagTargets, setSelectedTagTargets] = useState<Record<string, boolean>>(() => {
+    const init: Record<string, boolean> = {};
+    for (const t of requestedTagTargets) init[t] = true;
+    return init;
+  });
 
   const isUnsupportedFortChain = (caip2: string): boolean => {
     if (!caip2.startsWith("fortitude:")) return false;
@@ -240,6 +247,46 @@ export const WcProposalModal: React.FC<WcProposalModalProps> = ({
             </div>
           </div>
 
+          {requestedTagTargets.length > 0 && (
+            <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
+              <div className="hp-label">
+                Scoped Contract Tag Access ({requestedTagTargets.length} requested)
+              </div>
+              <div className="hp-muted" style={{ fontSize: "0.72rem", marginBottom: 8 }}>
+                Uncheck any contract you do not want this dApp to read balances or link your
+                contract-scoped tag for:
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {requestedTagTargets.map((target) => (
+                  <label
+                    key={target}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      cursor: "pointer",
+                      padding: "4px 6px",
+                      borderRadius: 6,
+                      background: "rgba(147, 64, 255, 0.06)",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={selectedTagTargets[target] !== false}
+                      onChange={(e) =>
+                        setSelectedTagTargets((prev) => ({ ...prev, [target]: e.target.checked }))
+                      }
+                      style={{ accentColor: "#9340ff" }}
+                    />
+                    <span className="hp-mono" style={{ fontSize: "0.7rem", wordBreak: "break-all" }}>
+                      {target}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
             <button
               className="hp-btn-secondary"
@@ -257,7 +304,10 @@ export const WcProposalModal: React.FC<WcProposalModalProps> = ({
               disabled={busy}
               onClick={async () => {
                 setBusy(true);
-                await onApprove();
+                const consented = requestedTagTargets.filter(
+                  (t) => selectedTagTargets[t] !== false
+                );
+                await onApprove(consented);
                 setBusy(false);
               }}
             >
@@ -792,6 +842,52 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                   {permitReqObj.submit === true ? "Prove & Submit On-Chain" : "Sign Permit Locally"}
                 </span>
               </div>
+              {(() => {
+                const cbPreview = decodePermitCallbackPreview(
+                  String(permitReqObj.callback_data_hex ?? permitReqObj.callbackDataHex ?? "")
+                );
+                if (!cbPreview) return null;
+                return (
+                  <div
+                    style={{
+                      marginBottom: 8,
+                      padding: "6px 8px",
+                      borderRadius: 6,
+                      background: "rgba(147, 64, 255, 0.08)",
+                      border: "1px solid rgba(147, 64, 255, 0.25)",
+                      fontSize: "0.72rem",
+                    }}
+                  >
+                    <div style={{ fontWeight: 700, marginBottom: 3 }}>
+                      Decoded Bound Callback ({cbPreview.byteLength}B)
+                    </div>
+                    <div>{cbPreview.summary}</div>
+                    {cbPreview.beneficiaryTagHex && (
+                      <div className="hp-mono" style={{ marginTop: 2, wordBreak: "break-all" }}>
+                        Beneficiary: 0x{cbPreview.beneficiaryTagHex}
+                      </div>
+                    )}
+                    {cbPreview.tokenOutTagHex && (
+                      <div className="hp-mono" style={{ marginTop: 2, wordBreak: "break-all" }}>
+                        Token Out: 0x{cbPreview.tokenOutTagHex}
+                      </div>
+                    )}
+                    {cbPreview.recipientTagHex && (
+                      <div className="hp-mono" style={{ marginTop: 2, wordBreak: "break-all" }}>
+                        Recipient: 0x{cbPreview.recipientTagHex}
+                      </div>
+                    )}
+                    {cbPreview.amountOutMin !== undefined && (
+                      <div className="hp-mono" style={{ marginTop: 2 }}>
+                        Min Output: {cbPreview.amountOutMin}
+                        {cbPreview.deadlineMs
+                          ? ` · Deadline: ${new Date(cbPreview.deadlineMs).toLocaleString()}`
+                          : ""}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
               <div className="hp-alert" style={{ marginBottom: 0, fontSize: "0.73rem" }}>
                 <strong>Public FRC-20 Notice:</strong> FRC-20 balances and swap amounts are public.
                 This single-use STARK permit binds token, spender, amount cap, operation, and expiry
@@ -820,6 +916,59 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                   {String(proveL2ReqObj.contract_address ?? proveL2ReqObj.contractAddress ?? "missing")}
                 </span>
               </div>
+              {(() => {
+                const sp = (proveL2ReqObj.params ?? {}) as Record<string, any>;
+                const fnName = sp.function_name ?? sp.functionName;
+                const privs = (sp.private_digests ?? sp.privateDigests ?? {}) as Record<string, string>;
+                const pubs = (sp.public_bytes32 ?? sp.publicBytes32 ?? {}) as Record<string, string>;
+                const pubU128 = (sp.public_u128s ?? sp.publicU128s ?? {}) as Record<string, string>;
+                const usesSpendSk = Object.values(privs).some((v) =>
+                  typeof v === "string" && v.includes("$wallet.spendSk")
+                );
+                const pubKeys = [...Object.keys(pubs), ...Object.keys(pubU128)];
+                return (
+                  <>
+                    {fnName && (
+                      <div className="hp-row" style={{ marginBottom: 4 }}>
+                        <span className="hp-muted">Circuit Function</span>
+                        <span className="hp-mono" style={{ fontWeight: 700 }}>{String(fnName)}</span>
+                      </div>
+                    )}
+                    {String(proveL2ReqObj.action_type ?? proveL2ReqObj.actionType) === "verified_l2_call" && (
+                      <div className="hp-row" style={{ marginBottom: 4 }}>
+                        <span className="hp-muted">Caller Identity</span>
+                        <span className="hp-mono">
+                          {sp.scoped === false ? "Ephemeral (unscoped)" : "Scoped contract tag"}
+                        </span>
+                      </div>
+                    )}
+                    {pubKeys.length > 0 && (
+                      <div style={{ marginBottom: 6, fontSize: "0.71rem" }}>
+                        <div className="hp-muted">Public Circuit Inputs ({pubKeys.length})</div>
+                        <div className="hp-mono" style={{ wordBreak: "break-all", marginTop: 2 }}>
+                          {Object.entries(pubU128)
+                            .map(([k, v]) => `${k}=${v}`)
+                            .concat(
+                              Object.entries(pubs).map(
+                                ([k, v]) => `${k}=${String(v).slice(0, 26)}${String(v).length > 26 ? "…" : ""}`
+                              )
+                            )
+                            .join(" · ")}
+                        </div>
+                      </div>
+                    )}
+                    {usesSpendSk && (
+                      <div className="hp-alert error" style={{ marginBottom: 6, fontSize: "0.72rem" }}>
+                        <AlertTriangle size={12} style={{ display: "inline", marginRight: 5 }} />
+                        <strong>Spend-Key Authority Proof:</strong> This generic circuit uses your
+                        wallet&apos;s <code>spendSk</code> privately to prove authority. Raw{" "}
+                        <code>spendSk</code> is strictly blocked from public inputs, but only approve
+                        contracts you trust.
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
               <div className="hp-row" style={{ marginBottom: 6 }}>
                 <span className="hp-muted">Gas Limit</span>
                 <span className="hp-mono">

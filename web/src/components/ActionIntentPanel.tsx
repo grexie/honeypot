@@ -9,7 +9,7 @@ import {
   Shield,
   ShieldCheck,
 } from "lucide-react";
-import { hexToBytes, type DerivedWalletAccount } from "../crypto/bip";
+import { bytesToHex, hexToBytes, type DerivedWalletAccount } from "../crypto/bip";
 import { formatTokenBalance, parseTokenAmount, signEvmTransaction } from "../crypto/evm";
 import {
   buildFortShieldedContractCall,
@@ -17,6 +17,7 @@ import {
   ensureFortZkReady,
   fortShieldedCallFee,
   FORT_SHIELDED_TRANSFER_FEE,
+  getFortShieldedContractTag,
 } from "../crypto/fortitude";
 import {
   buildFrc34ClaimFromEscrowEnvelope,
@@ -26,6 +27,7 @@ import {
 import {
   buildFrc2634ScopedPermit,
   buildVerifiedGenericL2CallEnvelope,
+  decodePermitCallbackPreview,
   type SignedFrc2634ScopedPermit,
 } from "../services/l2Prover";
 import type { NetworkConfig } from "../services/networks";
@@ -43,7 +45,7 @@ import { normalizeGenesisHash, resolveLiveFortitudeIdentity } from "../services/
 
 interface StagedActionIntent {
   action_id: string;
-  kind: "send" | "contract_call" | "scoped_permit" | "shielded_action";
+  kind: "send" | "contract_call" | "scoped_permit" | "shielded_action" | "scoped_tags";
   chain_id: number;
   label: string;
   target: string;
@@ -58,6 +60,7 @@ interface StagedActionIntent {
   tx_hash?: string;
   tx_url?: string;
   permit_artifact?: Record<string, any>;
+  contract_tags?: Record<string, string>;
 }
 
 export interface ActionIntentPanelProps {
@@ -102,6 +105,8 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [txHash, setTxHash] = useState<string | null>(null);
   const [signedPermit, setSignedPermit] = useState<SignedFrc2634ScopedPermit | null>(null);
+  const [derivedTags, setDerivedTags] = useState<Record<string, string> | null>(null);
+  const [consentedTagContracts, setConsentedTagContracts] = useState<Record<string, boolean>>({});
   const [copiedPermit, setCopiedPermit] = useState(false);
 
   useEffect(() => {
@@ -120,9 +125,19 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
         if (!res.ok) throw new Error(data.error || `Failed to load action (HTTP ${res.status})`);
         if (!active) return;
         setAction(data);
+        if (data.kind === "scoped_tags" && Array.isArray(data.payload?.contract_addresses)) {
+          const init: Record<string, boolean> = {};
+          for (const addr of data.payload.contract_addresses) {
+            if (typeof addr === "string") init[addr] = true;
+          }
+          setConsentedTagContracts(init);
+        }
         if (data.status === "completed" && data.tx_hash) setTxHash(data.tx_hash);
         if (data.status === "completed" && data.permit_artifact) {
           setSignedPermit(data.permit_artifact as SignedFrc2634ScopedPermit);
+        }
+        if (data.status === "completed" && data.contract_tags) {
+          setDerivedTags(data.contract_tags as Record<string, string>);
         }
       } catch (err: any) {
         if (active) setError(err?.message || "Failed to load action link.");
@@ -154,6 +169,38 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
       let hash = "";
       let permitResult: SignedFrc2634ScopedPermit | null = null;
       let verifierIdHex: string | undefined;
+
+      if (action.kind === "scoped_tags") {
+        if (!activeAccount.fortitude) {
+          throw new Error("Selected account does not have a Fortitude key.");
+        }
+        const requestedList: string[] = Array.isArray(action.payload?.contract_addresses)
+          ? action.payload.contract_addresses
+          : [];
+        const consented = requestedList.filter((addr) => consentedTagContracts[addr] !== false);
+        if (consented.length === 0) {
+          throw new Error("Select at least one contract address to derive and share.");
+        }
+        setBusyLabel("Deriving Scoped Contract Tags in RAM...");
+        await ensureFortZkReady();
+        const tagsOut: Record<string, string> = {};
+        for (const addr of consented) {
+          const tagBytes = await getFortShieldedContractTag(activeAccount.fortitude, addr);
+          tagsOut[addr] = `0x${bytesToHex(tagBytes)}`;
+        }
+        const compRes = await fetch(`/api/mcp/action/${encodeURIComponent(action.action_id)}/complete`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ contract_tags: tagsOut }),
+        });
+        if (!compRes.ok) {
+          const errBody = await compRes.json().catch(() => ({}));
+          throw new Error(errBody.error || `Failed to report derived tags (HTTP ${compRes.status})`);
+        }
+        setDerivedTags(tagsOut);
+        setBusy(false);
+        return;
+      }
 
       if (targetNetwork.kind === "fortitude") {
         if (!activeAccount.fortitude) {
@@ -306,8 +353,9 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
               network: targetNetwork,
               account: activeAccount.fortitude,
               tokenAddress: contractAddress,
-              claimSecretHex: String(sp.claim_secret_hex),
-              claimNonceHex: String(sp.claim_nonce_hex),
+              claimLabel: sp.claim_label ?? sp.claimLabel,
+              claimSecretHex: sp.claim_secret_hex ?? sp.claimSecretHex,
+              claimNonceHex: String(sp.claim_nonce_hex ?? sp.claimNonceHex),
               amount: BigInt(String(sp.amount_base_units)),
               l1Spends: spends,
               l1AnchorRoot: anchorRoot,
@@ -333,7 +381,7 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                 publicU128s: sp.public_u128s,
                 publicU64s: sp.public_u64s,
                 gasLimit,
-                scoped: Boolean(sp.scoped),
+                scoped: sp.scoped !== false,
                 attachedValue: attached,
               },
               l1Spends: spends,
@@ -361,7 +409,23 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
             finality,
             commitments
           );
-          const payload = hexToBytes(action.calldata_hex || "");
+          const payload = new Uint8Array(hexToBytes(action.calldata_hex || ""));
+          const tagSlots: Array<{ byte_offset: number; contract_address: string }> = Array.isArray(
+            action.payload?.scoped_tag_slots
+          )
+            ? action.payload.scoped_tag_slots
+            : [];
+          for (const slot of tagSlots) {
+            const off = Number(slot.byte_offset);
+            if (!Number.isInteger(off) || off < 4 || off + 32 > payload.length) {
+              throw new Error(`Invalid scoped_tag_slots byte_offset ${slot.byte_offset}`);
+            }
+            const derived = await getFortShieldedContractTag(
+              activeAccount.fortitude,
+              slot.contract_address
+            );
+            payload.set(derived, off);
+          }
           const tx = buildFortShieldedContractCall({
             account: activeAccount.fortitude,
             spends,
@@ -471,9 +535,22 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
         : `${targetNetwork.explorerUrl}/tx/${txHash}`
       : null;
 
-  const isCompleted = Boolean(txHash || (action?.kind === "scoped_permit" && signedPermit));
+  const isCompleted = Boolean(
+    txHash || (action?.kind === "scoped_permit" && signedPermit) || derivedTags
+  );
   const permitPayload = action?.kind === "scoped_permit" ? action.payload || {} : null;
   const shieldedPayload = action?.kind === "shielded_action" ? action.payload || {} : null;
+  const scopedTagsList: string[] =
+    action?.kind === "scoped_tags" && Array.isArray(action.payload?.contract_addresses)
+      ? action.payload.contract_addresses
+      : [];
+  const callTagSlots: Array<{ byte_offset: number; contract_address: string }> =
+    action?.kind === "contract_call" && Array.isArray(action.payload?.scoped_tag_slots)
+      ? action.payload.scoped_tag_slots
+      : [];
+  const permitCbPreview = permitPayload?.callback_data_hex
+    ? decodePermitCallbackPreview(String(permitPayload.callback_data_hex))
+    : null;
 
   const formatBaseUnitsPreview = (raw?: string, sym?: string): string => {
     if (!raw) return "0";
@@ -517,7 +594,9 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                 ? "Authorize Scoped Permit"
                 : action?.kind === "shielded_action"
                   ? "Authorize Shielded Action"
-                  : "Authorize Transaction"}
+                  : action?.kind === "scoped_tags"
+                    ? "Share Scoped Contract Tags"
+                    : "Authorize Transaction"}
             </div>
             <span className="hp-badge purple">Passkey Protected</span>
           </div>
@@ -544,8 +623,19 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                 <strong>
                   {txHash
                     ? "Transaction Confirmed & Broadcast!"
-                    : "FRC-2634 Scoped Permit Signed Locally!"}
+                    : derivedTags
+                      ? "Scoped Contract Tags Shared!"
+                      : "FRC-2634 Scoped Permit Signed Locally!"}
                 </strong>
+                {derivedTags && (
+                  <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
+                    {Object.entries(derivedTags).map(([addr, tag]) => (
+                      <div key={addr} className="hp-mono" style={{ fontSize: "0.7rem", wordBreak: "break-all" }}>
+                        {addr} → {tag}
+                      </div>
+                    ))}
+                  </div>
+                )}
                 {txHash && (
                   <div className="hp-mono" style={{ marginTop: 6, fontSize: "0.75rem", wordBreak: "break-all" }}>
                     Tx: {txHash}
@@ -619,7 +709,9 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                         ? "FRC-2634 Scoped Permit"
                         : action.kind === "shielded_action"
                           ? `Shielded L2 · ${String(shieldedPayload?.action_type || "")}`
-                          : "Contract Call"}
+                          : action.kind === "scoped_tags"
+                            ? `Scoped Tags (${scopedTagsList.length})`
+                            : "Contract Call"}
                   </span>
                 </div>
 
@@ -666,6 +758,45 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                         {permitPayload.spender_address}
                       </div>
                     </div>
+                    {permitCbPreview && (
+                      <div
+                        style={{
+                          padding: "7px 9px",
+                          borderRadius: 6,
+                          background: "rgba(147, 64, 255, 0.08)",
+                          border: "1px solid rgba(147, 64, 255, 0.25)",
+                          fontSize: "0.73rem",
+                        }}
+                      >
+                        <div style={{ fontWeight: 700, marginBottom: 3 }}>
+                          Decoded Bound Callback ({permitCbPreview.byteLength}B)
+                        </div>
+                        <div>{permitCbPreview.summary}</div>
+                        {permitCbPreview.beneficiaryTagHex && (
+                          <div className="hp-mono" style={{ marginTop: 2, wordBreak: "break-all" }}>
+                            Beneficiary: 0x{permitCbPreview.beneficiaryTagHex}
+                          </div>
+                        )}
+                        {permitCbPreview.tokenOutTagHex && (
+                          <div className="hp-mono" style={{ marginTop: 2, wordBreak: "break-all" }}>
+                            Token Out: 0x{permitCbPreview.tokenOutTagHex}
+                          </div>
+                        )}
+                        {permitCbPreview.recipientTagHex && (
+                          <div className="hp-mono" style={{ marginTop: 2, wordBreak: "break-all" }}>
+                            Recipient: 0x{permitCbPreview.recipientTagHex}
+                          </div>
+                        )}
+                        {permitCbPreview.amountOutMin !== undefined && (
+                          <div className="hp-mono" style={{ marginTop: 2 }}>
+                            Min Output: {permitCbPreview.amountOutMin}
+                            {permitCbPreview.deadlineMs
+                              ? ` · Deadline: ${new Date(permitCbPreview.deadlineMs).toLocaleString()}`
+                              : ""}
+                          </div>
+                        )}
+                      </div>
+                    )}
                     {permitPayload.operation_hash_hex && (
                       <div>
                         <div className="hp-muted" style={{ fontSize: "0.74rem" }}>Bound Operation Hash</div>
@@ -711,12 +842,32 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                       </div>
                     )}
                     {shieldedPayload.params?.function_name && (
-                      <div className="hp-row">
-                        <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Circuit Function</span>
-                        <span className="hp-mono" style={{ fontWeight: 700, fontSize: "0.78rem" }}>
-                          {String(shieldedPayload.params.function_name)}
-                        </span>
-                      </div>
+                      <>
+                        <div className="hp-row">
+                          <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Circuit Function</span>
+                          <span className="hp-mono" style={{ fontWeight: 700, fontSize: "0.78rem" }}>
+                            {String(shieldedPayload.params.function_name)}
+                          </span>
+                        </div>
+                        <div className="hp-row">
+                          <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Caller Identity</span>
+                          <span className="hp-mono" style={{ fontSize: "0.76rem" }}>
+                            {shieldedPayload.params.scoped === false
+                              ? "Ephemeral (unscoped)"
+                              : "Scoped contract tag"}
+                          </span>
+                        </div>
+                        {Object.values(
+                          (shieldedPayload.params.private_digests ?? {}) as Record<string, string>
+                        ).some((v) => typeof v === "string" && v.includes("$wallet.spendSk")) && (
+                          <div className="hp-alert error" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.74rem" }}>
+                            <AlertTriangle size={13} style={{ display: "inline", marginRight: 5 }} />
+                            <strong>Spend-Key Authority Proof:</strong> This generic circuit uses your
+                            wallet&apos;s <code>spendSk</code> privately. Raw <code>spendSk</code> is
+                            strictly blocked from public inputs, but only approve contracts you trust.
+                          </div>
+                        )}
+                      </>
                     )}
                     <div className="hp-alert" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.75rem" }}>
                       <ShieldCheck size={13} style={{ display: "inline", marginRight: 5 }} />
@@ -727,8 +878,65 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                   </>
                 )}
 
+                {action.kind === "scoped_tags" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div className="hp-muted" style={{ fontSize: "0.74rem" }}>
+                      Select which contracts may have your per-contract scoped <code>tag32</code>{" "}
+                      derived and shared back to the requesting agent:
+                    </div>
+                    {scopedTagsList.map((addr) => (
+                      <label
+                        key={addr}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          cursor: "pointer",
+                          padding: "5px 7px",
+                          borderRadius: 6,
+                          background: "rgba(147, 64, 255, 0.06)",
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={consentedTagContracts[addr] !== false}
+                          onChange={(e) =>
+                            setConsentedTagContracts((prev) => ({
+                              ...prev,
+                              [addr]: e.target.checked,
+                            }))
+                          }
+                          style={{ accentColor: "#9340ff" }}
+                        />
+                        <span className="hp-mono" style={{ fontSize: "0.71rem", wordBreak: "break-all" }}>
+                          {addr}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+
                 {(action.kind === "send" || action.kind === "contract_call") && (
                   <>
+                    {callTagSlots.length > 0 && (
+                      <div
+                        style={{
+                          padding: "6px 8px",
+                          borderRadius: 6,
+                          background: "rgba(147, 64, 255, 0.07)",
+                          fontSize: "0.72rem",
+                        }}
+                      >
+                        <div style={{ fontWeight: 600, marginBottom: 3 }}>
+                          Wallet-Substituted Scoped Tag Slots ({callTagSlots.length})
+                        </div>
+                        {callTagSlots.map((s, idx) => (
+                          <div key={idx} className="hp-mono" style={{ fontSize: "0.69rem", wordBreak: "break-all" }}>
+                            offset {s.byte_offset}: $wallet.scopedTag({s.contract_address})
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     {action.amount && (
                       <div className="hp-row">
                         <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Amount</span>
@@ -786,13 +994,15 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                 <Fingerprint size={16} />
                 {busy
                   ? busyLabel
-                  : action.kind === "scoped_permit"
-                    ? permitPayload?.auto_submit !== false
-                      ? "Confirm with Passkey, Prove & Submit"
-                      : "Confirm with Passkey & Sign Permit"
-                    : action.kind === "shielded_action"
-                      ? "Confirm with Passkey, Prove & Submit"
-                      : "Confirm with Passkey & Execute"}
+                  : action.kind === "scoped_tags"
+                    ? "Confirm with Passkey & Share Consented Tags"
+                    : action.kind === "scoped_permit"
+                      ? permitPayload?.auto_submit !== false
+                        ? "Confirm with Passkey, Prove & Submit"
+                        : "Confirm with Passkey & Sign Permit"
+                      : action.kind === "shielded_action"
+                        ? "Confirm with Passkey, Prove & Submit"
+                        : "Confirm with Passkey & Execute"}
               </button>
             </div>
           )}

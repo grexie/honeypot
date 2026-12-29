@@ -1310,9 +1310,23 @@ export const App: React.FC = () => {
           genesisHash: identity.genesisHash,
         });
         const submitted = await submitFortitudeTx(targetNet, env);
-        result = { tx_hash: submitted.tx_hash, permit };
+        // Keep relay reply compact (< 1 KiB) so /api/wc/publish never drops it with 413
+        result = {
+          tx_hash: submitted.tx_hash,
+          permit_nf_hex: permit.permit_nf_hex,
+          operation_hash_hex: permit.operation_hash_hex,
+          spender_hash_hex: permit.spender_hash_hex,
+          token_address: permit.token_address,
+          spender_address: permit.spender_address,
+          amount: permit.amount,
+          max_amount: permit.max_amount,
+          expiry_ms: permit.expiry_ms,
+          verifier_id_hex: permit.verifier_id_hex,
+        };
       } else {
-        result = permit;
+        // Omit duplicate `zk_proof_hex` (already embedded inside `calldata_hex`) to halve relay payload size
+        const { zk_proof_hex: _omitDup, ...compactPermit } = permit;
+        result = compactPermit;
       }
     } else if (req.method === "fort_proveAndCallL2") {
       targetNet = findNetwork(req.chainId, allNetworks);
@@ -1398,7 +1412,8 @@ export const App: React.FC = () => {
           network: targetNet,
           account: activeAccount.fortitude,
           tokenAddress: contractAddress,
-          claimSecretHex: String(sp.claim_secret_hex ?? sp.claimSecretHex),
+          claimLabel: sp.claim_label ?? sp.claimLabel,
+          claimSecretHex: sp.claim_secret_hex ?? sp.claimSecretHex,
           claimNonceHex: String(sp.claim_nonce_hex ?? sp.claimNonceHex),
           amount: BigInt(String(sp.amount_base_units ?? sp.amount ?? "0")),
           l1Spends: spends,
@@ -1426,7 +1441,7 @@ export const App: React.FC = () => {
             publicU128s: sp.public_u128s ?? sp.publicU128s,
             publicU64s: sp.public_u64s ?? sp.publicU64s,
             gasLimit,
-            scoped: Boolean(sp.scoped),
+            scoped: sp.scoped !== false,
             attachedValue: attached,
           },
           l1Spends: spends,
@@ -2754,7 +2769,7 @@ export const App: React.FC = () => {
           proposal={wcProposal}
           account={activeAccount}
           allNetworks={allNetworks}
-          onApprove={async () => {
+          onApprove={async (approvedContractTagTargets) => {
             if (!wcRef.current) return;
             const approvedChains: string[] = [];
             const caipAccounts: string[] = [];
@@ -2810,7 +2825,7 @@ export const App: React.FC = () => {
                 const hashBuf = await crypto.subtle.digest("SHA-256", payloadBytes);
                 const shieldedRecipientHash = bytesToHex(new Uint8Array(hashBuf));
                 const contractTags: Record<string, string> = {};
-                for (const target of wcProposal.contractTagTargets ?? []) {
+                for (const target of approvedContractTagTargets) {
                   const tagBytes = await getFortShieldedContractTag(
                     activeAccount.fortitude,
                     target

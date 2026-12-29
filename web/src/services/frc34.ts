@@ -893,7 +893,10 @@ export async function buildFrc34ClaimFromEscrowEnvelope(args: {
   network: NetworkConfig;
   account: FortitudeAccount;
   tokenAddress: string;
-  claimSecretHex: string;
+  /** Optional raw 32-byte claim secret hex; prefer `claimLabel` so dApps never hold secrets. */
+  claimSecretHex?: string;
+  /** Wallet-local deterministic label used to derive `claimSecret` inside Honeypot RAM. */
+  claimLabel?: string;
   claimNonceHex: string;
   amount: bigint;
   l1Spends: Array<{ note: OwnedShieldedNote; merklePath: NoteMerklePath }>;
@@ -914,10 +917,19 @@ export async function buildFrc34ClaimFromEscrowEnvelope(args: {
 
   const DOM_FS_CLAIM = 0x46545306;
   const DOM_FS_CLAIM_NF = 0x46545307;
+  const DOM_WALLET_CLAIM_SECRET = 0x46545343;
   const spendSk = deriveFrcKoalaSpendSk(args.account.spendKey);
   const ownerPk = deriveFrcOwnerPk(spendSk);
   const domainSep = state.domainSeparator;
-  const claimSecret = hexToBytes(args.claimSecretHex);
+  let claimSecret: Uint8Array;
+  if (args.claimLabel && args.claimLabel.trim()) {
+    const labelHash = zkPoseidon2HashBytes(new TextEncoder().encode(args.claimLabel.trim()));
+    claimSecret = zkPoseidon2Sponge(DOM_WALLET_CLAIM_SECRET, [spendSk, labelHash]);
+  } else if (args.claimSecretHex && args.claimSecretHex.trim()) {
+    claimSecret = hexToBytes(args.claimSecretHex);
+  } else {
+    throw new Error("frc34_claim_from_escrow requires `claim_label` (recommended) or `claim_secret_hex`.");
+  }
   const claimNonce = hexToBytes(args.claimNonceHex);
   const claimCommitment = zkPoseidon2Sponge(DOM_FS_CLAIM, [domainSep, claimSecret, claimNonce]);
   const claimNf = zkPoseidon2Sponge(DOM_FS_CLAIM_NF, [domainSep, claimSecret, claimCommitment]);

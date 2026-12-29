@@ -207,7 +207,7 @@ async function publishEncrypted(
   } catch {}
 
   // 3. Durable solid:db encrypted mailbox (guarantees delivery across tabs/devices/replicas)
-  await fetch(`${relayOrigin}/api/wc/publish`, {
+  const pubRes = await fetch(`${relayOrigin}/api/wc/publish`, {
     method: "POST",
     credentials: "omit",
     cache: "no-store",
@@ -215,6 +215,14 @@ async function publishEncrypted(
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ ...env, auth }),
   });
+  if (!pubRes.ok) {
+    let errText = `HTTP ${pubRes.status}`;
+    try {
+      const errJson = (await pubRes.json()) as { error?: string };
+      if (errJson?.error) errText = `${errJson.error} (HTTP ${pubRes.status})`;
+    } catch {}
+    throw new Error(`WalletConnect relay publish failed: ${errText}`);
+  }
 }
 
 async function pollTopic(
@@ -404,14 +412,17 @@ export class HoneypotWcWalletEngine {
               url: typeof rawProp?.url === "string" ? rawProp.url.trim() : "",
               icon: typeof rawProp?.icon === "string" ? rawProp.icon : undefined,
             };
-            const contractTagTargets = Array.isArray(dec.contractTagTargets)
-              ? dec.contractTagTargets
-                  .filter(
-                    (t: unknown): t is string =>
-                      typeof t === "string" && /^fort1[a-z0-9]{58}$/.test(t.trim())
+            const contractTagTargets: string[] | undefined = Array.isArray(dec.contractTagTargets)
+              ? Array.from(
+                  new Set<string>(
+                    dec.contractTagTargets
+                      .filter(
+                        (t: unknown): t is string =>
+                          typeof t === "string" && /^fort1[a-z0-9]{58}$/.test(t.trim())
+                      )
+                      .map((t: string) => t.trim())
                   )
-                  .map((t: string) => t.trim())
-                  .slice(0, 4)
+                ).slice(0, 12)
               : undefined;
             const proposal: WcSessionProposal = {
               id: propId,

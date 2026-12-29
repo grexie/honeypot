@@ -43,7 +43,89 @@ const SCOPED_PERMIT_CIRCUITS = scopedPermitCircuitsRaw as unknown as readonly Co
 const DOM_FRC2634_SCOPED_SCOPE = 0x46542606;
 const DOM_FRC2634_SCOPED_NF = 0x46542607;
 const DOM_FRC2634_SCOPED_DIGEST = 0x46542608;
+const DOM_WALLET_CLAIM_SECRET = 0x46545343; // "FTSC" — deterministic wallet-held claim secret
+const DOM_FS_CLAIM = 0x46545306;
 const ZERO_32 = new Uint8Array(32);
+
+export interface DecodedPermitCallbackPreview {
+  kind: "router_deposit" | "v2_swap" | "raw";
+  summary: string;
+  byteLength: number;
+  beneficiaryTagHex?: string;
+  tokenOutTagHex?: string;
+  recipientTagHex?: string;
+  amountOutMin?: string;
+  deadlineMs?: number;
+}
+
+function decodeU256LeLocal(bytes: Uint8Array): bigint {
+  let out = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) {
+    out = (out << 8n) | BigInt(bytes[i]);
+  }
+  return out;
+}
+
+function decodeU64LeLocal(bytes: Uint8Array): bigint {
+  let out = 0n;
+  for (let i = 7; i >= 0; i--) {
+    out = (out << 8n) | BigInt(bytes[i]);
+  }
+  return out;
+}
+
+/**
+ * Decodes known FortSwap / FRC-2634 `callback_data_hex` payloads so users see the exact
+ * recipient tag, output token, minimum output, and deadline before authorizing a permit.
+ */
+export function decodePermitCallbackPreview(rawHex?: string | null): DecodedPermitCallbackPreview | null {
+  if (!rawHex || typeof rawHex !== "string") return null;
+  const clean = rawHex.trim().replace(/^0x/i, "");
+  if (!clean || clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) return null;
+  const bytes = hexToBytes(clean);
+  if (bytes.length === 32) {
+    const tagHex = bytesToHex(bytes);
+    return {
+      kind: "router_deposit",
+      summary: `Credit Beneficiary Tag 0x${tagHex.slice(0, 12)}…${tagHex.slice(-8)}`,
+      byteLength: 32,
+      beneficiaryTagHex: tagHex,
+    };
+  }
+  if (bytes.length === 104) {
+    const tokenOutTagHex = bytesToHex(bytes.slice(0, 32));
+    const recipientTagHex = bytesToHex(bytes.slice(32, 64));
+    const amountOutMin = decodeU256LeLocal(bytes.slice(64, 96)).toString();
+    const deadlineMs = Number(decodeU64LeLocal(bytes.slice(96, 104)));
+    return {
+      kind: "v2_swap",
+      summary: `Atomic V2 Swap -> Recipient 0x${recipientTagHex.slice(0, 10)}… (minOut ${amountOutMin})`,
+      byteLength: 104,
+      tokenOutTagHex,
+      recipientTagHex,
+      amountOutMin,
+      deadlineMs,
+    };
+  }
+  return {
+    kind: "raw",
+    summary: `${bytes.length} bytes opaque callbackData (0x${clean.slice(0, 32)}${clean.length > 32 ? "…" : ""})`,
+    byteLength: bytes.length,
+  };
+}
+
+/**
+ * Derives a deterministic, per-account, wallet-local claim secret from a public `claimLabel`
+ * so dApps and MCP agents never generate, hold, or transmit raw `claim_secret_hex`.
+ */
+export function deriveWalletClaimSecret(spendSk: Uint8Array, claimLabel: string): Uint8Array {
+  const clean = claimLabel.trim();
+  if (!clean || clean.length > 128) {
+    throw new Error("claim_label must be 1..=128 characters.");
+  }
+  const labelHash = zkPoseidon2HashBytes(new TextEncoder().encode(clean));
+  return zkPoseidon2Sponge(DOM_WALLET_CLAIM_SECRET, [spendSk, labelHash]);
+}
 
 function concatBytes(...chunks: Uint8Array[]): Uint8Array {
   const total = chunks.reduce((a, b) => a + b.length, 0);
@@ -304,24 +386,112 @@ export interface GenericVerifiedL2CallParams {
   attachedValue?: bigint;
 }
 
+function splitTopLevelArgs(inner: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth < 0) throw new Error("Unbalanced parentheses in wallet derivation expression.");
+    } else if (ch === "," && depth === 0) {
+      parts.push(inner.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  if (depth !== 0) throw new Error("Unbalanced parentheses in wallet derivation expression.");
+  const tail = inner.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
 /**
- * Resolves wallet-local secret placeholders (`$wallet.spendSk`, `$wallet.ownerPk`,
- * `$wallet.scopedTag:<fort1...>`) strictly inside Honeypot's browser RAM so external dApps
- * can request Plonky3 STARK proofs for ANY Fortscan-verified contract without ever seeing
- * `spend_sk` or private note openings.
+ * Resolves wallet-local placeholders & Poseidon2 derivations strictly inside Honeypot's browser RAM.
+ *
+ * Security invariant (`allowTopLevelSecrets === false` for all `publicBytes32`):
+ * - `$wallet.spendSk`, `$wallet.ownerPk`, and `$wallet.claimSecret:<label>` are STRICTLY FORBIDDEN
+ *   as top-level public inputs so no malicious contract/dApp can ever exfiltrate the user's spend
+ *   key, stable owner key, or claim secret into a public input.
+ * - Derived expressions (`$wallet.scopedTag:<fort1...>`, `$wallet.claimCommitment:<domHex>:<label>:<nonceHex>`,
+ *   and `$wallet.poseidon2(<domain>, <arg1>, ...)`) ARE allowed in both private and public inputs
+ *   because Poseidon2 is one-way over KoalaBear.
  */
-async function resolveWalletDigestPlaceholder(
+export async function resolveWalletDigestPlaceholder(
   raw: string,
   account: FortitudeAccount,
   spendSk: Uint8Array,
-  ownerPk: Uint8Array
+  ownerPk: Uint8Array,
+  allowTopLevelSecrets: boolean,
+  depth = 0
 ): Promise<Uint8Array> {
+  if (depth > 4) {
+    throw new Error("Wallet derivation expression exceeds max nesting depth (4).");
+  }
   const trimmed = raw.trim();
-  if (trimmed === "$wallet.spendSk") return spendSk;
-  if (trimmed === "$wallet.ownerPk") return ownerPk;
+  if (trimmed === "$wallet.spendSk") {
+    if (!allowTopLevelSecrets) {
+      throw new Error(
+        "Security block: `$wallet.spendSk` is strictly forbidden in public inputs (private_digests or hashed inside $wallet.poseidon2 only)."
+      );
+    }
+    return spendSk;
+  }
+  if (trimmed === "$wallet.ownerPk") {
+    if (!allowTopLevelSecrets) {
+      throw new Error(
+        "Security block: `$wallet.ownerPk` is forbidden in public inputs to prevent cross-protocol linking (use `$wallet.scopedTag:<addr>` or `$wallet.poseidon2(...)`)."
+      );
+    }
+    return ownerPk;
+  }
+  if (trimmed.startsWith("$wallet.claimSecret:")) {
+    if (!allowTopLevelSecrets) {
+      throw new Error(
+        "Security block: `$wallet.claimSecret:<label>` is strictly forbidden in public inputs (use `$wallet.claimCommitment:<domainHex>:<label>:<nonceHex>`)."
+      );
+    }
+    const label = trimmed.slice("$wallet.claimSecret:".length).trim();
+    return deriveWalletClaimSecret(spendSk, label);
+  }
   if (trimmed.startsWith("$wallet.scopedTag:")) {
     const target = trimmed.slice("$wallet.scopedTag:".length).trim();
     return await getFortShieldedContractTag(account, target);
+  }
+  if (trimmed.startsWith("$wallet.claimCommitment:")) {
+    const parts = trimmed.slice("$wallet.claimCommitment:".length).split(":");
+    if (parts.length !== 3) {
+      throw new Error(
+        "Invalid `$wallet.claimCommitment`: expected `$wallet.claimCommitment:<domainSepHex>:<claimLabel>:<nonceHex>`."
+      );
+    }
+    const domainSep = hexToBytes(parts[0].trim());
+    const claimSecret = deriveWalletClaimSecret(spendSk, parts[1].trim());
+    const claimNonce = hexToBytes(parts[2].trim());
+    return zkPoseidon2Sponge(DOM_FS_CLAIM, [domainSep, claimSecret, claimNonce]);
+  }
+  if (trimmed.startsWith("$wallet.poseidon2(") && trimmed.endsWith(")")) {
+    const inner = trimmed.slice("$wallet.poseidon2(".length, -1);
+    const args = splitTopLevelArgs(inner);
+    if (args.length < 2 || args.length > 8) {
+      throw new Error("`$wallet.poseidon2(domain, arg1, ...)` requires a domain and 1..=7 digest inputs.");
+    }
+    const domStr = args[0];
+    const domain = domStr.startsWith("0x") || domStr.startsWith("0X")
+      ? parseInt(domStr.slice(2), 16)
+      : Number(domStr);
+    if (!Number.isSafeInteger(domain) || domain < 0 || domain > 0xffffffff) {
+      throw new Error(`Invalid Poseidon2 domain separator: ${domStr}`);
+    }
+    const resolvedArgs: Uint8Array[] = [];
+    for (let i = 1; i < args.length; i++) {
+      // Secrets are allowed INSIDE a Poseidon2 hash because the output is a one-way digest
+      resolvedArgs.push(
+        await resolveWalletDigestPlaceholder(args[i], account, spendSk, ownerPk, true, depth + 1)
+      );
+    }
+    return zkPoseidon2Sponge(domain, resolvedArgs);
   }
   return hexToBytes(trimmed);
 }
@@ -349,7 +519,7 @@ export async function buildVerifiedGenericL2CallEnvelope(args: {
 
   const privateDigests: Record<string, Uint8Array> = {};
   for (const [k, v] of Object.entries(args.params.privateDigests ?? {})) {
-    privateDigests[k] = await resolveWalletDigestPlaceholder(v, args.account, spendSk, ownerPk);
+    privateDigests[k] = await resolveWalletDigestPlaceholder(v, args.account, spendSk, ownerPk, true);
   }
   const privateU128s: Record<string, bigint> = {};
   for (const [k, v] of Object.entries(args.params.privateU128s ?? {})) {
@@ -364,7 +534,8 @@ export async function buildVerifiedGenericL2CallEnvelope(args: {
   }
   const publicBytes32: Record<string, Uint8Array> = {};
   for (const [k, v] of Object.entries(args.params.publicBytes32 ?? {})) {
-    publicBytes32[k] = await resolveWalletDigestPlaceholder(v, args.account, spendSk, ownerPk);
+    // STRICTLY forbid raw secrets ($wallet.spendSk, $wallet.ownerPk, $wallet.claimSecret) in public inputs!
+    publicBytes32[k] = await resolveWalletDigestPlaceholder(v, args.account, spendSk, ownerPk, false);
   }
   const publicU128s: Record<string, bigint> = {};
   for (const [k, v] of Object.entries(args.params.publicU128s ?? {})) {
@@ -415,7 +586,8 @@ export async function buildVerifiedGenericL2CallEnvelope(args: {
     disclosedValue: attachedValue > 0n ? attachedValue : null,
     fee: fortShieldedCallFee(gasLimit),
     gasLimit,
-    scoped: args.params.scoped ?? false,
+    // Default to `scoped: true` so router/vault calls bind to the user's persistent contract tag
+    scoped: args.params.scoped !== false,
     anchorRoot: args.l1AnchorRoot,
     chainId: args.chainId,
     genesisHash: args.genesisHash,
