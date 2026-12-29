@@ -915,6 +915,82 @@ export async function fetchAllTokenBalances(
   return { balances, errors };
 }
 
+export interface FortitudeTxReceiptResult {
+  txHash: string;
+  blockHeight: number;
+  success: boolean;
+  status: string;
+  fuelConsumed?: number;
+  gasPaid?: string;
+  deployedContract?: string | null;
+  error?: string | null;
+}
+
+/**
+ * Polls Fortitude RPC `/tx/<hash>` until the transaction is finalized/included with a receipt.
+ * Throws if the on-chain receipt reports `success === false` (reverted) or times out.
+ */
+export async function waitForFortitudeTxReceipt(
+  network: NetworkConfig,
+  txHash: string,
+  timeoutMs = 45_000,
+  pollMs = 2_000
+): Promise<FortitudeTxReceiptResult> {
+  const cleanHash = txHash.trim().replace(/^0x/i, "").toLowerCase();
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const data = await fortitudeApi<{
+        status?: string;
+        block_height?: number;
+        finalized?: boolean;
+        receipt?: {
+          success?: boolean;
+          status?: string;
+          block_height?: number;
+          fuel_consumed?: number;
+          gas_paid?: string | number;
+          deployed_contract?: string | null;
+          error?: string | null;
+        } | null;
+      }>(network, `/tx/${cleanHash}`);
+      const rcpt = data?.receipt;
+      if (rcpt && typeof rcpt.success === "boolean") {
+        const result: FortitudeTxReceiptResult = {
+          txHash: cleanHash,
+          blockHeight: Number(rcpt.block_height ?? data.block_height ?? 0),
+          success: rcpt.success,
+          status: String(rcpt.status || data.status || (rcpt.success ? "finalized" : "failed")),
+          fuelConsumed: rcpt.fuel_consumed,
+          gasPaid: rcpt.gas_paid !== undefined ? String(rcpt.gas_paid) : undefined,
+          deployedContract: rcpt.deployed_contract ?? null,
+          error: rcpt.error ?? null,
+        };
+        if (!result.success) {
+          throw new Error(
+            result.error ||
+              `On-chain transaction reverted (status: ${result.status}, block #${result.blockHeight}).`
+          );
+        }
+        return result;
+      }
+      if (data?.status === "failed" || data?.status === "reverted") {
+        throw new Error(`Transaction failed on-chain (status: ${data.status}).`);
+      }
+    } catch (err: any) {
+      const msg = String(err?.message || "");
+      // Re-throw explicit on-chain revert failures immediately; keep polling on transient 404/mempool lag
+      if (msg.includes("reverted") || msg.includes("failed on-chain")) {
+        throw err;
+      }
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  throw new Error(
+    `Timed out waiting for on-chain receipt for tx 0x${cleanHash.slice(0, 12)}… (check Fortscan to confirm finality).`
+  );
+}
+
 export async function fetchSpotUsdPrices(priceKeys: string[]): Promise<Record<string, number>> {
   const unique = Array.from(new Set(priceKeys.filter(Boolean)));
   if (unique.length === 0) return {};

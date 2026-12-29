@@ -27,6 +27,7 @@ import {
   getFortitudeUnspentNotes,
   selectFortNotesForSpend,
   submitFortitudeTx,
+  waitForFortitudeTxReceipt,
 } from "../services/rpc";
 import { normalizeGenesisHash, resolveLiveFortitudeIdentity } from "../services/wcGuard";
 
@@ -41,6 +42,7 @@ interface StagedDeployIntent {
   code_size: number;
   estimated_fee_base_units: string;
   gas_limit: number;
+  init_gas_limit?: number | null;
   deploy_salt_hex?: string | null;
   init_calldata_hex?: string | null;
   creator_only_init?: boolean;
@@ -72,17 +74,27 @@ export interface DeployIntentPanelProps {
   children?: React.ReactNode;
 }
 
-const ALLOWED_INTENT_SOURCES = new Set([
+const PROD_ALLOWED_INTENT_SOURCES = new Set([
   "https://fortscan.grexie.com",
   "https://fortscan.grexie.dev",
-  "http://127.0.0.1:18089",
-  "http://localhost:8080",
 ]);
+
+function isLocalDevHost(): boolean {
+  const host = window.location.hostname.toLowerCase();
+  return host === "localhost" || host === "127.0.0.1";
+}
 
 function resolveIntentSource(): string {
   const qs = new URLSearchParams(window.location.search);
   const raw = (qs.get("source") || "").trim().replace(/\/+$/, "");
-  if (raw && ALLOWED_INTENT_SOURCES.has(raw)) return raw;
+  if (raw && PROD_ALLOWED_INTENT_SOURCES.has(raw)) return raw;
+  if (
+    raw &&
+    isLocalDevHost() &&
+    (raw === "http://127.0.0.1:18089" || raw === "http://localhost:8080")
+  ) {
+    return raw;
+  }
   return "https://fortscan.grexie.com";
 }
 
@@ -120,8 +132,13 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
     txHash: string;
     contractAddress: string;
     initTxHash?: string;
+    initConfirmed?: boolean;
+    initBlockHeight?: number;
   } | null>(null);
   const [initBusy, setInitBusy] = useState(false);
+  const [initStepMsg, setInitStepMsg] = useState<string | null>(null);
+  const [initGasLimitInput, setInitGasLimitInput] = useState<string>("5000000");
+  const [reportWarning, setReportWarning] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
 
   const fortAccounts = useMemo(
@@ -149,6 +166,9 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
         }
         if (!active) return;
         setIntent(data);
+        if (typeof data.init_gas_limit === "number" && data.init_gas_limit >= 100_000) {
+          setInitGasLimitInput(String(Math.min(data.init_gas_limit, 10_000_000)));
+        }
         if (data.status === "deployed" && data.tx_hash && data.contract_address) {
           setDeployResult({
             txHash: data.tx_hash,
@@ -253,15 +273,42 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
       }
 
       // Report completion back to Fortscan so the AI agent can retrieve tx_hash & contract_address!
+      setStepMsg("Waiting for deployment receipt...");
+      try {
+        await waitForFortitudeTxReceipt(targetNetwork, submitRes.tx_hash, 45_000, 2_000);
+      } catch (waitErr: any) {
+        if (String(waitErr?.message || "").includes("reverted")) {
+          throw waitErr;
+        }
+        setReportWarning(
+          `Deployment broadcast (tx 0x${submitRes.tx_hash.slice(0, 12)}…), but receipt confirmation timed out: ${waitErr?.message || "check Fortscan"}`
+        );
+      }
+
       setStepMsg("Reporting deployment receipt to Fortscan...");
-      await fetch(`${sourceOrigin}/api/v1/deploy-intents/${encodeURIComponent(intent.intent_id)}/complete`, {
-        method: "POST",
-        headers: { "content-type": "application/json", accept: "application/json" },
-        body: JSON.stringify({
-          tx_hash: submitRes.tx_hash,
-          contract_address: deployedAddr,
-        }),
-      }).catch(() => {});
+      try {
+        const rep = await fetch(
+          `${sourceOrigin}/api/v1/deploy-intents/${encodeURIComponent(intent.intent_id)}/complete`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json", accept: "application/json" },
+            body: JSON.stringify({
+              tx_hash: submitRes.tx_hash,
+              contract_address: deployedAddr,
+            }),
+          }
+        );
+        if (!rep.ok) {
+          const bodyTxt = await rep.text().catch(() => "");
+          setReportWarning(
+            `Deployed on-chain, but Fortscan callback returned HTTP ${rep.status}${bodyTxt ? `: ${bodyTxt.slice(0, 140)}` : ""}. Copy the contract address below.`
+          );
+        }
+      } catch (repErr: any) {
+        setReportWarning(
+          `Deployed on-chain, but reporting back to Fortscan failed (${repErr?.message || "network error"}). Copy the contract address below.`
+        );
+      }
 
       setDeployResult({
         txHash: submitRes.tx_hash,
@@ -288,11 +335,28 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
     if (!intent?.init_calldata_hex || !deployResult || !activeAccount?.fortitude || !targetNetwork) {
       return;
     }
+    const cleanInitHex = intent.init_calldata_hex.trim().replace(/^0x/i, "").toLowerCase();
+    if (!cleanInitHex.startsWith("00000000")) {
+      setError(
+        "Invalid init_calldata_hex: constructor calldata must start with the 4-byte FIP-4 init selector 0x00000000."
+      );
+      return;
+    }
+    const parsedGas = Number(initGasLimitInput.trim());
+    const gasLimit =
+      Number.isSafeInteger(parsedGas) && parsedGas >= 100_000 && parsedGas <= 10_000_000
+        ? parsedGas
+        : Math.min(Math.max(intent.init_gas_limit || 5_000_000, 100_000), 10_000_000);
+
     setInitBusy(true);
+    setInitStepMsg("Waiting for Passkey confirmation...");
     setError(null);
+    setReportWarning(null);
     try {
       await onAuthorizeAction(`Run constructor init on "${intent.name}"`);
+      setInitStepMsg("Initializing post-quantum ZK-STARK prover...");
       await ensureFortZkReady();
+      setInitStepMsg("Scanning shielded FORT notes...");
       const [{ notes, commitments }, status, finality] = await Promise.all([
         getFortitudeUnspentNotes(targetNetwork, activeAccount.fortitude),
         getFortitudeStatus(targetNetwork),
@@ -300,16 +364,17 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
       ]);
       const identity = resolveLiveFortitudeIdentity(status, finality);
       if (!identity.ok) throw new Error(identity.error);
-      const gasLimit = 2_000_000;
       const fee = fortShieldedCallFee(gasLimit);
       const selected = selectFortNotesForSpend(notes, fee);
+      setInitStepMsg("Fetching Merkle note proofs...");
       const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
         targetNetwork,
         selected,
         finality,
         commitments
       );
-      const payload = hexToBytes(intent.init_calldata_hex);
+      const payload = hexToBytes(cleanInitHex);
+      setInitStepMsg("Proving ZK-STARK constructor init call...");
       const tx = buildFortShieldedContractCall({
         account: activeAccount.fortitude,
         spends,
@@ -322,21 +387,48 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
         chainId: identity.chainId,
         genesisHash: identity.genesisHash,
       });
+      setInitStepMsg("Broadcasting constructor init transaction...");
       const res = await submitFortitudeTx(targetNetwork, tx);
-      setDeployResult((prev) => (prev ? { ...prev, initTxHash: res.tx_hash } : prev));
-      await fetch(`${sourceOrigin}/api/v1/deploy-intents/${encodeURIComponent(intent.intent_id)}/complete`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          tx_hash: deployResult.txHash,
-          contract_address: deployResult.contractAddress,
-          init_tx_hash: res.tx_hash,
-        }),
-      }).catch(() => {});
+      setInitStepMsg("Waiting for on-chain finality & receipt verification...");
+      const rcpt = await waitForFortitudeTxReceipt(targetNetwork, res.tx_hash, 45_000, 2_000);
+      setDeployResult((prev) =>
+        prev
+          ? {
+              ...prev,
+              initTxHash: res.tx_hash,
+              initConfirmed: rcpt.success,
+              initBlockHeight: rcpt.blockHeight,
+            }
+          : prev
+      );
+      try {
+        const rep = await fetch(
+          `${sourceOrigin}/api/v1/deploy-intents/${encodeURIComponent(intent.intent_id)}/complete`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json", accept: "application/json" },
+            body: JSON.stringify({
+              tx_hash: deployResult.txHash,
+              contract_address: deployResult.contractAddress,
+              init_tx_hash: res.tx_hash,
+            }),
+          }
+        );
+        if (!rep.ok) {
+          setReportWarning(
+            `Constructor init confirmed on-chain (block #${rcpt.blockHeight}), but reporting init_tx_hash to Fortscan returned HTTP ${rep.status}.`
+          );
+        }
+      } catch (repErr: any) {
+        setReportWarning(
+          `Constructor init confirmed on-chain (block #${rcpt.blockHeight}), but reporting init_tx_hash to Fortscan failed (${repErr?.message || "network error"}).`
+        );
+      }
     } catch (err: any) {
       setError(err?.message || "Constructor init call failed.");
     } finally {
       setInitBusy(false);
+      setInitStepMsg(null);
     }
   };
 
@@ -440,22 +532,57 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
                 </div>
               </div>
 
-              {intent.init_calldata_hex && !deployResult.initTxHash && (
-                <button
-                  className="hp-btn-secondary"
-                  disabled={initBusy}
-                  onClick={() => void handleRunConstructorInit()}
-                >
-                  <Fingerprint size={15} />
-                  {initBusy ? "Running Constructor Init..." : "Run Creator Constructor Init (0x00000000)"}
-                </button>
+              {reportWarning && (
+                <div className="hp-alert warn" style={{ fontSize: "0.8rem" }}>
+                  <AlertTriangle size={14} style={{ display: "inline", marginRight: 6 }} />
+                  {reportWarning}
+                </div>
               )}
 
-              {deployResult.initTxHash && (
+              {intent.init_calldata_hex && !deployResult.initConfirmed && (
+                <div className="hp-card-box" style={{ borderColor: "#f59e0b" }}>
+                  <div style={{ fontWeight: 600, fontSize: "0.85rem", marginBottom: 6 }}>
+                    Step 2 Required: Creator Constructor Init (<code>0x00000000</code>)
+                  </div>
+                  <div className="hp-muted" style={{ fontSize: "0.76rem", marginBottom: 8 }}>
+                    Contract code is deployed, but its constructor has not been initialized yet.
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
+                    <label className="hp-muted" style={{ fontSize: "0.74rem", whiteSpace: "nowrap" }}>
+                      Init Gas Limit
+                    </label>
+                    <input
+                      className="hp-input hp-mono"
+                      type="number"
+                      min={100000}
+                      max={10000000}
+                      step={100000}
+                      value={initGasLimitInput}
+                      onChange={(e) => setInitGasLimitInput(e.target.value)}
+                      disabled={initBusy}
+                      style={{ padding: "5px 8px", fontSize: "0.78rem" }}
+                    />
+                  </div>
+                  <button
+                    className="hp-btn-primary"
+                    style={{ width: "100%" }}
+                    disabled={initBusy}
+                    onClick={() => void handleRunConstructorInit()}
+                  >
+                    <Fingerprint size={15} />
+                    {initBusy
+                      ? initStepMsg || "Running Constructor Init..."
+                      : "Sign & Confirm Constructor Init (0x00000000)"}
+                  </button>
+                </div>
+              )}
+
+              {deployResult.initTxHash && deployResult.initConfirmed && (
                 <div className="hp-alert success" style={{ fontSize: "0.8rem" }}>
-                  Constructor <code>init</code> confirmed! Tx:{" "}
+                  Constructor <code>init</code> confirmed on-chain
+                  {deployResult.initBlockHeight ? ` (block #${deployResult.initBlockHeight})` : ""}! Tx:{" "}
                   <a
-                    href={`${sourceOrigin}/tx/${deployResult.initTxHash.replace(/^0x/i, "")}`}
+                    href={`${sourceOrigin}/${intent.chain_id === 4134 ? "mainnet" : "testnet-maranaia"}/tx/${deployResult.initTxHash.replace(/^0x/i, "")}`}
                     target="_blank"
                     rel="noreferrer"
                     style={{ textDecoration: "underline" }}
@@ -468,7 +595,7 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                 <a
                   className="hp-btn-primary"
-                  href={`${sourceOrigin}/tx/${deployResult.txHash.replace(/^0x/i, "")}`}
+                  href={`${sourceOrigin}/${intent.chain_id === 4134 ? "mainnet" : "testnet-maranaia"}/tx/${deployResult.txHash.replace(/^0x/i, "")}`}
                   target="_blank"
                   rel="noreferrer"
                   style={{ textDecoration: "none" }}
@@ -477,7 +604,7 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
                 </a>
                 <a
                   className="hp-btn-secondary"
-                  href={`${sourceOrigin}/contract/${deployResult.contractAddress}`}
+                  href={`${sourceOrigin}/${intent.chain_id === 4134 ? "mainnet" : "testnet-maranaia"}/contract/${deployResult.contractAddress}`}
                   target="_blank"
                   rel="noreferrer"
                   style={{ textDecoration: "none" }}

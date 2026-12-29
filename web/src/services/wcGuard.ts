@@ -469,7 +469,7 @@ export function validateFortSignTransactionRequest(input: {
     };
   }
 
-  let gasLimit = 800_000;
+  let gasLimit = 5_000_000;
   if (tx.gas_limit !== undefined && tx.gas_limit !== null) {
     if (
       typeof tx.gas_limit !== "number" ||

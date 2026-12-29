@@ -177,7 +177,7 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
           const res = await submitFortitudeTx(targetNetwork, tx);
           hash = res.tx_hash;
         } else {
-          const gasLimit = action.gas_limit || 2_000_000;
+          const gasLimit = action.gas_limit || 5_000_000;
           const attached = action.amount ? BigInt(action.amount) : 0n;
           const fee = fortShieldedCallFee(gasLimit);
           const selected = selectFortNotesForSpend(notes, attached + fee);

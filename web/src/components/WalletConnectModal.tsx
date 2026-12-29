@@ -783,7 +783,7 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                   </div>
                   <div className="hp-row" style={{ marginBottom: 6 }}>
                     <span className="hp-muted">Gas Limit</span>
-                    <span className="hp-mono">{String(txObj.gas_limit ?? 800000)}</span>
+                    <span className="hp-mono">{String(txObj.gas_limit ?? 5000000)}</span>
                   </div>
                   {txObj.sponsored === true && typeof (txObj.sponsor_url ?? txObj.sponsorUrl) === "string" && (
                     <div
