@@ -26,6 +26,7 @@ import {
   bytesToHex,
   computeSeedFingerprint,
   deriveAccountAt,
+  hexToBytes,
   importEvmPrivateKeyAccount,
   importFortitudePrivateKeyAccount,
   type DerivedWalletAccount,
@@ -86,11 +87,23 @@ import {
 import {
   extractWcUriFromLocation,
   FORTITUDE_WEBSITE_FAUCET_URL,
+  normalizeGenesisHash,
   parseFortitudeCaip2,
+  resolveLiveFortitudeIdentity,
   shouldRedirectFaucetToGistUi,
   validateFortSignTransactionRequest,
 } from "./services/wcGuard";
-import { clearVolatileFrc34Cache, detectFortTokenMetadata } from "./services/frc34";
+import {
+  buildFrc34ClaimFromEscrowEnvelope,
+  buildFrc34DepositToEscrowEnvelope,
+  buildFrc34ShieldedTransferEnvelope,
+  clearVolatileFrc34Cache,
+  detectFortTokenMetadata,
+} from "./services/frc34";
+import {
+  buildFrc2634ScopedPermit,
+  buildVerifiedGenericL2CallEnvelope,
+} from "./services/l2Prover";
 import { clearVolatileNoteSyncCache } from "./services/noteSyncCache";
 import { DEFAULT_FORT_TFRC20_ADDR, getTokensForChain, type TokenConfig } from "./services/tokens";
 import {
@@ -1218,6 +1231,221 @@ export const App: React.FC = () => {
       }
       const sig = signFortMessage(activeAccount.fortitude.secretKey, String(req.params[0] ?? ""));
       result = `0x${bytesToHex(sig)}`;
+    } else if (req.method === "fort_signScopedPermit") {
+      targetNet = findNetwork(req.chainId, allNetworks);
+      if (!targetNet || targetNet.kind !== "fortitude" || targetNet.isComingSoon) {
+        throw new Error(`Unsupported live Fortitude chain for fort_signScopedPermit: ${req.chainId}`);
+      }
+      if (!activeAccount.fortitude) throw new Error("Active account has no Fortitude key.");
+      assertSessionAccountAuthorized(req.chainId, activeAccount.fortitude.address);
+      const p = (req.params[0] ?? {}) as Record<string, any>;
+      const tokenAddress = String(p.token_address ?? p.tokenAddress ?? "").trim();
+      const spenderAddress = String(p.spender_address ?? p.spenderAddress ?? "").trim();
+      if (!isValidFortAddress(tokenAddress) || !isValidFortAddress(spenderAddress)) {
+        throw new Error("fort_signScopedPermit requires valid fort1... token_address and spender_address.");
+      }
+      const maxAmount = BigInt(String(p.max_amount ?? p.maxAmount ?? "0"));
+      const exactAmount =
+        p.amount !== undefined && p.amount !== null && p.amount !== ""
+          ? BigInt(String(p.amount))
+          : maxAmount;
+      const expiryMs = Number(p.expiry_ms ?? p.expiryMs ?? Date.now() + 1_800_000);
+      await ensureFortZkReady();
+      const [status, finality] = await Promise.all([
+        getFortitudeStatus(targetNet),
+        getFortitudeFinalityLatest(targetNet),
+      ]);
+      const identity = resolveLiveFortitudeIdentity(status, finality);
+      if (!identity.ok) throw new Error(identity.error);
+      if (identity.chainId !== targetNet.chainId) {
+        throw new Error(`RPC chain_id ${identity.chainId} != ${targetNet.chainId}`);
+      }
+      if (targetNet.genesisHash) {
+        const pinned = normalizeGenesisHash(targetNet.genesisHash);
+        if (!pinned || pinned !== identity.genesisHash) {
+          throw new Error("RPC genesis_hash mismatch.");
+        }
+      }
+      const permit = await buildFrc2634ScopedPermit({
+        network: targetNet,
+        account: activeAccount.fortitude,
+        chainId: identity.chainId,
+        genesisHashHex: identity.genesisHash,
+        tokenAddress,
+        spenderAddress,
+        maxAmount,
+        amount: exactAmount,
+        expiryMs,
+        callbackDataHex: p.callback_data_hex ?? p.callbackDataHex,
+        operationHashHex: p.operation_hash_hex ?? p.operationHashHex,
+      });
+      if (p.submit === true) {
+        const gasLimit = Math.min(
+          10_000_000,
+          Math.max(100_000, Number(p.gas_limit ?? p.gasLimit ?? 6_000_000))
+        );
+        const { notes, commitments } = await getFortitudeUnspentNotes(
+          targetNet,
+          activeAccount.fortitude
+        );
+        const fee = fortShieldedCallFee(gasLimit);
+        const chosen = selectFortNotesForSpend(notes, fee);
+        const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+          targetNet,
+          chosen,
+          finality,
+          commitments
+        );
+        const env = buildFortShieldedContractCall({
+          account: activeAccount.fortitude,
+          spends,
+          contractAddress: tokenAddress,
+          payload: hexToBytes(permit.calldata_hex),
+          attachedValue: 0n,
+          fee,
+          gasLimit,
+          scoped: false,
+          anchorRoot,
+          chainId: identity.chainId,
+          genesisHash: identity.genesisHash,
+        });
+        const submitted = await submitFortitudeTx(targetNet, env);
+        result = { tx_hash: submitted.tx_hash, permit };
+      } else {
+        result = permit;
+      }
+    } else if (req.method === "fort_proveAndCallL2") {
+      targetNet = findNetwork(req.chainId, allNetworks);
+      if (!targetNet || targetNet.kind !== "fortitude" || targetNet.isComingSoon) {
+        throw new Error(`Unsupported live Fortitude chain for fort_proveAndCallL2: ${req.chainId}`);
+      }
+      if (!activeAccount.fortitude) throw new Error("Active account has no Fortitude key.");
+      assertSessionAccountAuthorized(req.chainId, activeAccount.fortitude.address);
+      const p = (req.params[0] ?? {}) as Record<string, any>;
+      const actionType = String(p.action_type ?? p.actionType ?? "").trim();
+      const contractAddress = String(p.contract_address ?? p.contractAddress ?? "").trim();
+      if (!isValidFortAddress(contractAddress)) {
+        throw new Error("fort_proveAndCallL2 requires a valid fort1... contract_address.");
+      }
+      const sp = (p.params ?? {}) as Record<string, any>;
+      const gasLimit = Math.min(
+        10_000_000,
+        Math.max(100_000, Number(p.gas_limit ?? p.gasLimit ?? 6_000_000))
+      );
+      const attached = sp.attached_value_base_units
+        ? BigInt(String(sp.attached_value_base_units))
+        : 0n;
+      await ensureFortZkReady();
+      const [{ notes, commitments }, status, finality] = await Promise.all([
+        getFortitudeUnspentNotes(targetNet, activeAccount.fortitude),
+        getFortitudeStatus(targetNet),
+        getFortitudeFinalityLatest(targetNet),
+      ]);
+      const identity = resolveLiveFortitudeIdentity(status, finality);
+      if (!identity.ok) throw new Error(identity.error);
+      if (identity.chainId !== targetNet.chainId) {
+        throw new Error(`RPC chain_id ${identity.chainId} != ${targetNet.chainId}`);
+      }
+      if (targetNet.genesisHash) {
+        const pinned = normalizeGenesisHash(targetNet.genesisHash);
+        if (!pinned || pinned !== identity.genesisHash) {
+          throw new Error("RPC genesis_hash mismatch.");
+        }
+      }
+      const fee = fortShieldedCallFee(gasLimit);
+      const chosen = selectFortNotesForSpend(notes, attached + fee);
+      const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+        targetNet,
+        chosen,
+        finality,
+        commitments
+      );
+
+      let env;
+      let verifierIdHex = "";
+      let codeHash = "";
+      if (actionType === "frc34_transfer") {
+        env = await buildFrc34ShieldedTransferEnvelope({
+          network: targetNet,
+          account: activeAccount.fortitude,
+          contractAddress,
+          recipientShieldedAddress: String(sp.recipient),
+          amount: BigInt(String(sp.amount_base_units ?? sp.amount ?? "0")),
+          l1Spends: spends,
+          l1AnchorRoot: anchorRoot,
+          chainId: identity.chainId,
+          genesisHash: identity.genesisHash,
+        });
+      } else if (actionType === "frc34_deposit_to_escrow") {
+        const built = await buildFrc34DepositToEscrowEnvelope({
+          network: targetNet,
+          account: activeAccount.fortitude,
+          tokenAddress: contractAddress,
+          targetContract: String(sp.target_contract ?? sp.targetContract),
+          depositCommitmentHex: String(sp.deposit_commitment_hex ?? sp.depositCommitmentHex),
+          amount: BigInt(String(sp.amount_base_units ?? sp.amount ?? "0")),
+          l1Spends: spends,
+          l1AnchorRoot: anchorRoot,
+          chainId: identity.chainId,
+          genesisHash: identity.genesisHash,
+          gasLimit,
+        });
+        env = built.envelope;
+        verifierIdHex = built.verifierIdHex;
+        codeHash = built.codeHash;
+      } else if (actionType === "frc34_claim_from_escrow") {
+        const built = await buildFrc34ClaimFromEscrowEnvelope({
+          network: targetNet,
+          account: activeAccount.fortitude,
+          tokenAddress: contractAddress,
+          claimSecretHex: String(sp.claim_secret_hex ?? sp.claimSecretHex),
+          claimNonceHex: String(sp.claim_nonce_hex ?? sp.claimNonceHex),
+          amount: BigInt(String(sp.amount_base_units ?? sp.amount ?? "0")),
+          l1Spends: spends,
+          l1AnchorRoot: anchorRoot,
+          chainId: identity.chainId,
+          genesisHash: identity.genesisHash,
+          gasLimit,
+        });
+        env = built.envelope;
+        verifierIdHex = built.verifierIdHex;
+        codeHash = built.codeHash;
+      } else if (actionType === "verified_l2_call") {
+        const built = await buildVerifiedGenericL2CallEnvelope({
+          network: targetNet,
+          account: activeAccount.fortitude,
+          params: {
+            contractAddress,
+            functionName: String(sp.function_name ?? sp.functionName),
+            calldataPrefixHex: String(sp.calldata_prefix_hex ?? sp.calldataPrefixHex),
+            privateDigests: sp.private_digests ?? sp.privateDigests,
+            privateU128s: sp.private_u128s ?? sp.privateU128s,
+            privateBools: sp.private_bools ?? sp.privateBools,
+            privateMerklePaths: sp.private_merkle_paths ?? sp.privateMerklePaths,
+            publicBytes32: sp.public_bytes32 ?? sp.publicBytes32,
+            publicU128s: sp.public_u128s ?? sp.publicU128s,
+            publicU64s: sp.public_u64s ?? sp.publicU64s,
+            gasLimit,
+            scoped: Boolean(sp.scoped),
+            attachedValue: attached,
+          },
+          l1Spends: spends,
+          l1AnchorRoot: anchorRoot,
+          chainId: identity.chainId,
+          genesisHash: identity.genesisHash,
+        });
+        env = built.envelope;
+        verifierIdHex = built.verifierIdHex;
+        codeHash = built.codeHash;
+      } else {
+        throw new Error(`Unsupported fort_proveAndCallL2 action_type: ${actionType}`);
+      }
+      const submitted = await submitFortitudeTx(targetNet, env);
+      result = {
+        tx_hash: submitted.tx_hash,
+        verifier_id_hex: verifierIdHex,
+        code_hash: codeHash,
+      };
     } else {
       throw new Error(`Unsupported WalletConnect method: ${req.method}`);
     }
@@ -1239,7 +1467,12 @@ export const App: React.FC = () => {
             targetNet!.kind === "fortitude"
               ? activeAccount.fortitude?.address ?? ""
               : activeAccount.evmAddress ?? "",
-          txHash: typeof result === "string" ? result : undefined,
+          txHash:
+            typeof result === "string"
+              ? result
+              : typeof (result as any)?.tx_hash === "string"
+                ? String((result as any).tx_hash)
+                : undefined,
           status: "confirmed" as const,
         },
         ...prev.activity,
@@ -2560,6 +2793,7 @@ export const App: React.FC = () => {
               | {
                   shieldedDisplayId?: string;
                   shieldedRecipientHash?: string;
+                  publicKeyHex?: string;
                   contractTags?: Record<string, string>;
                 }
               | undefined;
@@ -2586,6 +2820,7 @@ export const App: React.FC = () => {
                 fortitudeMeta = {
                   shieldedDisplayId: sh.display_id,
                   shieldedRecipientHash,
+                  publicKeyHex: bytesToHex(activeAccount.fortitude.publicKey),
                   ...(Object.keys(contractTags).length > 0 ? { contractTags } : {}),
                 };
               } catch {

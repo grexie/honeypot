@@ -665,7 +665,7 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
               <div>
                 <label className="hp-label">Deployer Honeypot Account</label>
                 <select
-                  className="hp-input"
+                  className="hp-select"
                   value={activeAccount?.id || ""}
                   onChange={(e) => onSelectAccount(e.target.value)}
                   disabled={busy}

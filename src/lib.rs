@@ -165,6 +165,12 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 handle_icon_proxy(&raw_path, response_out);
                 return;
             }
+            if matches!(method, Method::Get) {
+                if let Some(addr) = path.strip_prefix("/api/fortscan/sources/") {
+                    handle_fortscan_sources_proxy(addr, response_out);
+                    return;
+                }
+            }
             let body_cap = if is_wc_relay_path(path) {
                 MAX_WC_BODY
             } else if path.starts_with("/api/session/") {
@@ -1757,6 +1763,33 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
         return Some("image/x-icon");
     }
     None
+}
+
+fn handle_fortscan_sources_proxy(addr: &str, out: ResponseOutparam) {
+    let clean = addr.trim();
+    if !mcp::is_valid_fort1_bech32m(clean) {
+        send_err(out, 400, "invalid Fortitude contract address");
+        return;
+    }
+    let mut url = String::from("https://fortscan.grexie.com/api/v1/sources/");
+    url.push_str(clean);
+    match forward_http(
+        "GET",
+        &url,
+        None,
+        &[("accept", "application/json")],
+        2 * 1024 * 1024,
+    ) {
+        Ok((st, bytes)) => {
+            let cc = if (200..300).contains(&st) {
+                "public, max-age=60"
+            } else {
+                "no-store"
+            };
+            send_bytes(out, st, "application/json; charset=utf-8", cc, &bytes, false);
+        }
+        Err(e) => send_err(out, 502, e),
+    }
 }
 
 fn handle_icon_proxy(raw_path: &str, out: ResponseOutparam) {

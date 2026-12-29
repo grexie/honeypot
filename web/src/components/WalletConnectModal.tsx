@@ -488,6 +488,16 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
   const isTypedData =
     request.method === "eth_signTypedData_v4" || request.method === "eth_signTypedData";
   const isFortSignMsg = request.method === "fort_signMessage";
+  const isFortScopedPermit = request.method === "fort_signScopedPermit";
+  const isFortProveL2 = request.method === "fort_proveAndCallL2";
+  const permitReqObj =
+    isFortScopedPermit && request.params[0] && typeof request.params[0] === "object"
+      ? (request.params[0] as Record<string, unknown>)
+      : null;
+  const proveL2ReqObj =
+    isFortProveL2 && request.params[0] && typeof request.params[0] === "object"
+      ? (request.params[0] as Record<string, unknown>)
+      : null;
   const evmTxObj =
     isEvmSendTx && request.params[0] && typeof request.params[0] === "object"
       ? (request.params[0] as Record<string, unknown>)
@@ -733,6 +743,94 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
               >
                 {String(request.params[0] ?? "")}
               </pre>
+            </div>
+          )}
+
+          {isFortScopedPermit && permitReqObj && (
+            <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
+              <div className="hp-label">FRC-2634 Scoped Cross-Contract Permit</div>
+              {typeof permitReqObj.description === "string" && permitReqObj.description && (
+                <div className="hp-muted" style={{ marginBottom: 6 }}>
+                  {permitReqObj.description}
+                </div>
+              )}
+              <div className="hp-row" style={{ marginBottom: 4 }}>
+                <span className="hp-muted">Token</span>
+                <span className="hp-mono" style={{ maxWidth: 230, overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {String(permitReqObj.token_address ?? permitReqObj.tokenAddress ?? "missing")}
+                </span>
+              </div>
+              <div className="hp-row" style={{ marginBottom: 4 }}>
+                <span className="hp-muted">Spender</span>
+                <span className="hp-mono" style={{ maxWidth: 230, overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {String(permitReqObj.spender_address ?? permitReqObj.spenderAddress ?? "missing")}
+                </span>
+              </div>
+              <div className="hp-row" style={{ marginBottom: 4 }}>
+                <span className="hp-muted">Max Amount (raw)</span>
+                <span className="hp-mono" style={{ fontWeight: 700 }}>
+                  {String(permitReqObj.max_amount ?? permitReqObj.maxAmount ?? "0")}
+                </span>
+              </div>
+              {permitReqObj.amount !== undefined && (
+                <div className="hp-row" style={{ marginBottom: 4 }}>
+                  <span className="hp-muted">Exact Amount (raw)</span>
+                  <span className="hp-mono">{String(permitReqObj.amount)}</span>
+                </div>
+              )}
+              <div className="hp-row" style={{ marginBottom: 4 }}>
+                <span className="hp-muted">Expires</span>
+                <span className="hp-mono">
+                  {permitReqObj.expiry_ms ?? permitReqObj.expiryMs
+                    ? new Date(Number(permitReqObj.expiry_ms ?? permitReqObj.expiryMs)).toLocaleString()
+                    : "default (+30 min)"}
+                </span>
+              </div>
+              <div className="hp-row" style={{ marginBottom: 6 }}>
+                <span className="hp-muted">Execution</span>
+                <span className="hp-badge green">
+                  {permitReqObj.submit === true ? "Prove & Submit On-Chain" : "Sign Permit Locally"}
+                </span>
+              </div>
+              <div className="hp-alert" style={{ marginBottom: 0, fontSize: "0.73rem" }}>
+                <strong>Public FRC-20 Notice:</strong> FRC-20 balances and swap amounts are public.
+                This single-use STARK permit binds token, spender, amount cap, operation, and expiry
+                while keeping your wallet&apos;s spend key in local RAM.
+              </div>
+            </div>
+          )}
+
+          {isFortProveL2 && proveL2ReqObj && (
+            <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
+              <div className="hp-label">Verified Shielded L2 Proving Request</div>
+              {typeof proveL2ReqObj.description === "string" && proveL2ReqObj.description && (
+                <div className="hp-muted" style={{ marginBottom: 6 }}>
+                  {proveL2ReqObj.description}
+                </div>
+              )}
+              <div className="hp-row" style={{ marginBottom: 4 }}>
+                <span className="hp-muted">Action Type</span>
+                <span className="hp-badge purple">
+                  {String(proveL2ReqObj.action_type ?? proveL2ReqObj.actionType ?? "unknown")}
+                </span>
+              </div>
+              <div className="hp-row" style={{ marginBottom: 4 }}>
+                <span className="hp-muted">Contract</span>
+                <span className="hp-mono" style={{ maxWidth: 230, overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {String(proveL2ReqObj.contract_address ?? proveL2ReqObj.contractAddress ?? "missing")}
+                </span>
+              </div>
+              <div className="hp-row" style={{ marginBottom: 6 }}>
+                <span className="hp-muted">Gas Limit</span>
+                <span className="hp-mono">
+                  {String(proveL2ReqObj.gas_limit ?? proveL2ReqObj.gasLimit ?? 6000000)}
+                </span>
+              </div>
+              <div className="hp-alert" style={{ marginBottom: 0, fontSize: "0.73rem" }}>
+                <ShieldCheck size={12} style={{ display: "inline", marginRight: 5 }} />
+                Honeypot verifies the Fortscan circuit against live on-chain <code>code_hash</code>{" "}
+                and generates the Plonky3 STARK proof strictly inside local browser RAM.
+              </div>
             </div>
           )}
 

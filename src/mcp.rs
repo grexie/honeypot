@@ -59,8 +59,10 @@ Honeypot is a **zero-knowledge, Passkey-protected post-quantum wallet**:
 | `honeypot_list_networks` | List supported networks (`Fortitude` Mainnet Coming Soon, `Fortitude Maranaia` 4314, Ethereum, Base, etc.) |
 | `honeypot_create_send_link` | Create a 30-min Passkey-gated deep link (`https://honeypot.grexie.com/action?id=act_...`) to send FORT or EVM tokens |
 | `honeypot_create_contract_call_link` | Create a 30-min Passkey-gated deep link (`https://honeypot.grexie.com/action?id=act_...`) for any Fortitude FIP-4 contract call (including Grants DAO proposals & votes) |
+| `honeypot_create_permit_link` | Create a 30-min Passkey-gated deep link to sign (and optionally atomically submit) an **FRC-2634 Scoped Cross-Contract Permit** (`ScopedPermitFRC20.consumeScopedPermitAndCall`) without weakening per-contract scoped caller tags |
+| `honeypot_create_shielded_action_link` | Create a 30-min Passkey-gated deep link for **first-class FRC-34 shielded actions** (`frc34_transfer`, `frc34_deposit_to_escrow`, `frc34_claim_from_escrow`) or **generic Fortscan-verified L2 circuit calls** (`verified_l2_call`), proved locally in Honeypot's WASM enclave |
 | `honeypot_create_deploy_link` | Convert a Fortscan staged deploy intent (`dep_...`) into a Passkey-gated Honeypot link (`https://honeypot.grexie.com/deploy?intent=dep_...`) |
-| `honeypot_get_action_status` | Poll whether the user authorized & broadcast an `act_...` deep link -> returns `status`, `tx_hash`, and Fortscan URL |
+| `honeypot_get_action_status` | Poll whether the user authorized & broadcast an `act_...` deep link -> returns `status`, `tx_hash`, `permit_artifact` (for sign-only permits), and Fortscan URL |
 
 ## 3. Mandatory Workflow for Destructive Actions
 
@@ -70,11 +72,14 @@ For **any** transfer, contract call, contract deployment, or governance vote:
 3. Hand the clickable Honeypot URL to the user so they review exact parameters and confirm with their **WebAuthn Passkey** inside Honeypot.
 4. Once completed, poll `honeypot_get_action_status` (or `fortscan_get_deploy_intent`) and **ALWAYS** give the user clickable network-prefixed explorer links (`https://fortscan.grexie.com/<testnet-maranaia|mainnet>/tx/<tx_hash>` and `https://fortscan.grexie.com/<testnet-maranaia|mainnet>/contract/<address>`).
 
-## 4. Call Identity Mode, Gas Limits & Constructor Init Format
+## 4. Call Identity Mode, Gas Limits, FRC-2634 Scoped Permits & Verified L2 Proving
 
-- **Scoped Caller Tags (`msg.sender`):** All Fortitude contract calls sent via Honeypot MCP action links (`/action?id=...`), creator constructor `init`, and dApp `fort_signTransaction` use **per-contract scoped caller tags** (`Poseidon2-16(spend_sk, contract_address)`). Because each contract sees a distinct `tag32` for the same wallet, cross-contract FRC-20 deposits must use a push flow (`transferAndCall` / receiver hook) rather than `approve` + `transferFrom(msg.sender, ...)`.
+- **Scoped Caller Tags (`msg.sender`):** All Fortitude contract calls sent via Honeypot MCP action links (`/action?id=...`), creator constructor `init`, and dApp `fort_signTransaction` use **per-contract scoped caller tags** (`Poseidon2-16(spend_sk, contract_address)`). Because each contract sees a distinct `tag32` for the same wallet, cross-contract FRC-20 deposits must use either a push flow (`transferAndCall` / receiver hook) OR an **FRC-2634 Scoped Cross-Contract Permit** (`honeypot_create_permit_link` / WalletConnect `fort_signScopedPermit`) — never `approve` + `transferFrom(msg.sender, ...)`.
+- **FRC-2634 Scoped Permits (`ScopedPermitFRC20`):** Cryptographically binds `(token_address, spender_address, max_amount, amount <= max_amount, operation_hash = Poseidon2(callback_data), expiry_ms, single-use permit_nf, chain_id, genesis_hash, domain_separator)` inside a local Plonky3 STARK proof and executes atomically via `consumeScopedPermitAndCall(...) -> IFRC20Receiver(spender).onFRC20Received(...)`. Note: FRC-20 pairs are public-by-design (transparent balances, allowances, amounts, and scoped tags); use **FRC-34** for shielded balances and amounts.
+- **First-Class Shielded FRC-34 & Generic Verified L2 Proving:** Honeypot resolves contract L2 circuits dynamically from Fortscan (`/api/fortscan/sources/<addr>`) and **independently cross-checks the live RPC `/account/<addr>` `code_hash`** before proving in local WASM RAM. Supports `frc34_transfer`, `frc34_deposit_to_escrow`, `frc34_claim_from_escrow`, and generic `verified_l2_call` (with `$wallet.spendSk`, `$wallet.ownerPk`, `$wallet.scopedTag:<addr>` placeholders resolved strictly inside local RAM).
 - **Gas Limits:**
   - `honeypot_create_contract_call_link` defaults to **`5,000,000`** gas (valid range `100,000..=10,000,000`).
+  - `honeypot_create_permit_link` & `honeypot_create_shielded_action_link` default to **`6,000,000`** gas.
   - dApp `fort_signTransaction` defaults to **`5,000,000`** gas (valid range `1..=10,000,000`).
   - Heavy first-time AMM operations (e.g. creating a pair + initial liquidity mint) can take `3.5M–4.5M+` gas; pass explicit `gas_limit` (e.g. `6,000,000`–`9,000,000`) when needed.
 - **Constructor `init_calldata_hex`:** Must ALWAYS begin with the 4-byte FIP-4 init selector **`0x00000000`** (even for zero-argument constructors: `"0x00000000"`). Honeypot waits for the on-chain receipt and verifies `receipt.success === true` before confirming initialization.
@@ -84,7 +89,7 @@ For **any** transfer, contract call, contract deployment, or governance vote:
 Public web dApps connect to Honeypot without needing an authenticated MCP session:
 1. Generate an X25519 ephemeral keypair + 32-byte symmetric pairing key (`symKey`) and open `https://honeypot.grexie.com/#wc=<encoded_pairing_uri>`.
 2. Communicate via Honeypot's E2E-encrypted relay endpoints: `POST /api/wc/publish`, `GET /api/wc/poll`, `POST /api/wc/ack` (plus optional WebSocket `wss://honeypot.grexie.com/ws/wc`).
-3. **Discovering per-contract scoped tags BEFORE the first transaction:** Include `contractTagTargets: ["fort1..."]` in your `WcSessionProposal`. Upon user approval, Honeypot returns `fortitudeMeta.contractTags` mapping each consented contract address to the user's derived `tag32` so your UI can immediately query FRC-20 balances and allowances!
+3. **Discovering per-contract scoped tags BEFORE the first transaction:** Include `contractTagTargets: ["fort1..."]` in your `WcSessionProposal`. Upon user approval, Honeypot returns `fortitudeMeta.contractTags` mapping each consented contract address to the user's derived `tag32` (and `fortitudeMeta.publicKeyHex` for ML-DSA-65 message verification) so your UI can immediately query FRC-20 balances and allowances!
 4. **Signing transactions (`fort_signTransaction`):** Pass `params: [{ chain_id, genesis_hash, to, data, value, gas_limit, sponsored, sponsor_url }]`:
    - `chain_id`: live numeric chain ID (`4314` for Maranaia Testnet; `4134` Mainnet is Coming Soon).
    - `genesis_hash`: exact 64-hex genesis hash of the target chain.
@@ -93,6 +98,8 @@ Public web dApps connect to Honeypot without needing an authenticated MCP sessio
    - `value`: optional attached FORT in `10^-18` base units (default `"0"`).
    - `gas_limit`: integer `1..=10,000,000` (default `5,000,000`).
    - **Gas Sponsorship (`sponsored: true`):** Requires an explicit HTTPS `sponsor_url` hosted on the dApp's own origin or a `*.fortitude.grexie.com` sponsor endpoint (e.g. Grants DAO Pool 4). Zero-note Mode A sponsored calls execute with `msg.sender == 0`; calls that require a per-user `msg.sender` should use Mode B0 (user holds shielded notes) or user-paid gas (tiny testnet FORT fees).
+5. **Signing FRC-2634 Scoped Permits (`fort_signScopedPermit`):** Pass `params: [{ token_address, spender_address, max_amount, amount?, expiry_ms, callback_data_hex?, operation_hash_hex?, description?, submit?: boolean, gas_limit? }]`. Returns the signed FRC-2634 permit (plus `tx_hash` when `submit: true`).
+6. **Verified Shielded L2 Proving (`fort_proveAndCallL2`):** Pass `params: [{ action_type: "frc34_transfer" | "frc34_deposit_to_escrow" | "frc34_claim_from_escrow" | "verified_l2_call", contract_address, description?, gas_limit?, params: { ... } }]`. Honeypot independently verifies Fortscan `l2_circuits` against live on-chain `code_hash`, proves locally in WASM RAM, submits the shielded L1 tx, and returns `{ tx_hash, verifier_id_hex, code_hash }`.
 "#;
 
 pub fn resolve_origin(request: &IncomingRequest) -> String {
@@ -1073,13 +1080,24 @@ fn handle_get_action(act_id: &str, origin: &str, out: ResponseOutparam) {
     );
 }
 
+fn contains_forbidden_secret_field(raw: &str) -> bool {
+    raw.contains("\"mnemonic\"")
+        || raw.contains("\"privateKey")
+        || raw.contains("\"spendKey\"")
+        || raw.contains("\"spendSk\"")
+        || raw.contains("\"permitNonce\"")
+        || raw.contains("\"viewingDk\"")
+        || raw.contains("\"secretKey\"")
+        || raw.contains("fortk1:")
+}
+
 fn handle_complete_action(act_id: &str, request: &IncomingRequest, out: ResponseOutparam) {
     let id = act_id.trim();
     if !id.starts_with("act_") || !validate_id(id, 64) {
         send_err(out, 400, "invalid action ID");
         return;
     }
-    let Ok(body) = read_incoming_body_checked(request, 8 * 1024) else {
+    let Ok(body) = read_incoming_body_checked(request, 380 * 1024) else {
         send_err(out, 413, "payload too large");
         return;
     };
@@ -1087,11 +1105,27 @@ fn handle_complete_action(act_id: &str, request: &IncomingRequest, out: Response
         send_err(out, 400, "invalid utf-8");
         return;
     };
-    let Some(tx_hash) = json_get_str(body_str, "tx_hash").filter(|h| h.len() >= 64 && h.len() <= 70) else {
-        send_err(out, 400, "missing valid tx_hash");
+    let tx_hash_opt = json_get_str(body_str, "tx_hash").filter(|h| h.len() >= 64 && h.len() <= 70);
+    let permit_raw_opt = json_get_raw(body_str, "permit_artifact")
+        .map(|s| s.trim())
+        .filter(|s| *s != "null" && !s.is_empty());
+    if let Some(permit_raw) = permit_raw_opt {
+        if permit_raw.len() > 360 * 1024 || !is_valid_json_object(permit_raw) {
+            send_err(out, 400, "invalid permit_artifact JSON");
+            return;
+        }
+        if contains_forbidden_secret_field(permit_raw) {
+            send_err(out, 400, "secret key material is strictly prohibited in permit_artifact");
+            return;
+        }
+    }
+    if tx_hash_opt.is_none() && permit_raw_opt.is_none() {
+        send_err(out, 400, "missing valid tx_hash or permit_artifact");
         return;
-    };
+    }
     let contract_addr = json_get_str(body_str, "contract_address");
+    let verifier_id_hex = json_get_str(body_str, "verifier_id_hex")
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
     let key = db::KeyValue {
         pk: prefixed("ACTION#", id),
         sk: None,
@@ -1105,7 +1139,7 @@ fn handle_complete_action(act_id: &str, request: &IncomingRequest, out: Response
     let chain_id = json_get_u64(old, "chain_id").unwrap_or(4314);
     let label = json_get_str(old, "label").unwrap_or_default();
     let exp_ms = json_get_u64(old, "expiresAtMs").unwrap_or(0);
-    let clean_tx = tx_hash.trim().trim_start_matches("0x").to_ascii_lowercase();
+    let net_slug = if chain_id == 4134 { "mainnet" } else { "testnet-maranaia" };
 
     let mut next = String::from(r#"{"action_id":""#);
     push_json_escaped(&mut next, id);
@@ -1115,14 +1149,17 @@ fn handle_complete_action(act_id: &str, request: &IncomingRequest, out: Response
     push_u64(&mut next, chain_id);
     next.push_str(r#","label":""#);
     push_json_escaped(&mut next, &label);
-    let net_slug = if chain_id == 4134 { "mainnet" } else { "testnet-maranaia" };
-    next.push_str(r#"","status":"completed","tx_hash":""#);
-    push_json_escaped(&mut next, &clean_tx);
-    next.push_str(r#"","tx_url":"https://fortscan.grexie.com/"#);
-    next.push_str(net_slug);
-    next.push_str("/tx/");
-    push_json_escaped(&mut next, &clean_tx);
-    next.push('"');
+    next.push_str(r#"","status":"completed""#);
+    if let Some(ref tx_hash) = tx_hash_opt {
+        let clean_tx = tx_hash.trim().trim_start_matches("0x").to_ascii_lowercase();
+        next.push_str(r#","tx_hash":""#);
+        push_json_escaped(&mut next, &clean_tx);
+        next.push_str(r#"","tx_url":"https://fortscan.grexie.com/"#);
+        next.push_str(net_slug);
+        next.push_str("/tx/");
+        push_json_escaped(&mut next, &clean_tx);
+        next.push('"');
+    }
     if let Some(ref addr) = contract_addr {
         next.push_str(r#","contract_address":""#);
         push_json_escaped(&mut next, addr);
@@ -1131,6 +1168,15 @@ fn handle_complete_action(act_id: &str, request: &IncomingRequest, out: Response
         next.push_str("/contract/");
         push_json_escaped(&mut next, addr);
         next.push('"');
+    }
+    if let Some(ref vid) = verifier_id_hex {
+        next.push_str(r#","verifier_id_hex":""#);
+        push_json_escaped(&mut next, vid);
+        next.push('"');
+    }
+    if let Some(permit_raw) = permit_raw_opt {
+        next.push_str(r#","permit_artifact":"#);
+        next.push_str(permit_raw);
     }
     next.push_str(r#","expiresAtMs":"#);
     push_u64(&mut next, exp_ms);
@@ -1171,7 +1217,7 @@ fn handle_mcp_endpoint(
         push_json_escaped(&mut info, origin);
         info.push_str(r#"/mcp","skill":""#);
         push_json_escaped(&mut info, origin);
-        info.push_str(r#"/skill/SKILL.md","authenticated":true,"custody":"zero-knowledge-client-only","tools_count":7}"#);
+        info.push_str(r#"/skill/SKILL.md","authenticated":true,"custody":"zero-knowledge-client-only","tools_count":9}"#);
         send_cors_json(out, 200, "no-store", info.as_bytes());
         return;
     }
@@ -1291,7 +1337,7 @@ fn bech32m_polymod(values: &[u8]) -> u32 {
     chk
 }
 
-fn is_valid_fort1_bech32m(addr: &str) -> bool {
+pub(crate) fn is_valid_fort1_bech32m(addr: &str) -> bool {
     const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
     let clean = addr.trim();
     if !clean.starts_with("fort1") || clean.len() < 40 || clean.len() > 96 {
@@ -1560,6 +1606,7 @@ fn execute_honeypot_tool(name: &str, args: &str, vault_id: &str, origin: &str) -
                 None,
                 false,
                 Some(&memo),
+                None,
             )
         }
         "honeypot_create_contract_call_link" => {
@@ -1613,6 +1660,273 @@ fn execute_honeypot_tool(name: &str, args: &str, vault_id: &str, origin: &str) -
                 Some(gas_limit),
                 sponsored,
                 Some(&description),
+                None,
+            )
+        }
+        "honeypot_create_permit_link" => {
+            let chain_id = match parse_strict_chain_id(args, false) {
+                Ok(c) => c,
+                Err(msg) => return wrap_tool_err(msg),
+            };
+            let Some(token_address) = json_get_str(args, "token_address")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| is_valid_fort1_bech32m(s))
+            else {
+                return wrap_tool_err("Invalid `token_address`: expected a valid Bech32m `fort1...` ScopedPermitFRC20 contract address.");
+            };
+            let Some(spender_address) = json_get_str(args, "spender_address")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| is_valid_fort1_bech32m(s))
+            else {
+                return wrap_tool_err("Invalid `spender_address`: expected a valid Bech32m `fort1...` spender contract address.");
+            };
+            let Some(max_amt_str) = json_get_str(args, "max_amount_base_units")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            else {
+                return wrap_tool_err("Invalid `max_amount_base_units`: expected a positive u128 decimal integer string.");
+            };
+            let Ok(max_amt) = max_amt_str.parse::<u128>() else {
+                return wrap_tool_err("`max_amount_base_units` overflows u128.");
+            };
+            if max_amt == 0 {
+                return wrap_tool_err("`max_amount_base_units` must be > 0.");
+            }
+            let amt_str = match json_get_str(args, "amount_base_units") {
+                Some(s) if !s.trim().is_empty() => {
+                    let clean = s.trim().to_string();
+                    if !clean.bytes().all(|b| b.is_ascii_digit()) {
+                        return wrap_tool_err("Invalid `amount_base_units`: expected a positive u128 decimal integer string.");
+                    }
+                    let Ok(v) = clean.parse::<u128>() else {
+                        return wrap_tool_err("`amount_base_units` overflows u128.");
+                    };
+                    if v == 0 || v > max_amt {
+                        return wrap_tool_err("`amount_base_units` must be > 0 and <= `max_amount_base_units`.");
+                    }
+                    clean
+                }
+                _ => max_amt_str.clone(),
+            };
+            let now_ms = server_now_ms();
+            let max_exp_ms = now_ms.saturating_add(7 * 86_400 * 1000);
+            let expiry_ms = match parse_optional_u64_strict(
+                args,
+                "expiry_ms",
+                now_ms.saturating_add(10_000),
+                max_exp_ms,
+                now_ms.saturating_add(ACTION_TTL_MS),
+            ) {
+                Ok(v) => v,
+                Err(_) => return wrap_tool_err("Invalid `expiry_ms`: must be in the future and at most 7 days from now."),
+            };
+            let callback_data_hex = match json_get_str(args, "callback_data_hex") {
+                Some(s) if !s.trim().is_empty() => {
+                    let c = s.trim().trim_start_matches("0x").trim_start_matches("0X").to_ascii_lowercase();
+                    if c.len() > 16_384 || c.len() % 2 != 0 || !c.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return wrap_tool_err("Invalid `callback_data_hex`: must be even-length hex <= 8 KiB.");
+                    }
+                    Some(c)
+                }
+                _ => None,
+            };
+            let operation_hash_hex = match json_get_str(args, "operation_hash_hex") {
+                Some(s) if !s.trim().is_empty() => {
+                    let c = s.trim().trim_start_matches("0x").trim_start_matches("0X").to_ascii_lowercase();
+                    if c.len() != 64 || !c.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return wrap_tool_err("Invalid `operation_hash_hex`: must be 32 bytes (64 hex chars).");
+                    }
+                    Some(c)
+                }
+                _ => None,
+            };
+            let gas_limit = match parse_optional_u64_strict(args, "gas_limit", 100_000, 10_000_000, 6_000_000) {
+                Ok(g) => g,
+                Err(_) => return wrap_tool_err("Invalid `gas_limit`: must be an integer between 100000 and 10000000."),
+            };
+            let auto_submit = json_get_raw(args, "auto_submit")
+                .map(|r| r.trim() != "false")
+                .unwrap_or(true);
+            let symbol = json_get_str(args, "symbol")
+                .filter(|s| !s.trim().is_empty() && s.len() <= 24)
+                .unwrap_or_else(|| String::from("TOKEN"));
+            let label = json_get_str(args, "label")
+                .filter(|s| !s.trim().is_empty() && s.len() <= 120)
+                .unwrap_or_else(|| String::from("Sign FRC-2634 Scoped Permit"));
+            let description = json_get_str(args, "description")
+                .map(|s| s.chars().take(400).collect::<String>())
+                .unwrap_or_default();
+
+            let mut payload = String::from(r#"{"token_address":""#);
+            push_json_escaped(&mut payload, &token_address);
+            payload.push_str(r#"","spender_address":""#);
+            push_json_escaped(&mut payload, &spender_address);
+            payload.push_str(r#"","max_amount_base_units":""#);
+            push_json_escaped(&mut payload, &max_amt_str);
+            payload.push_str(r#"","amount_base_units":""#);
+            push_json_escaped(&mut payload, &amt_str);
+            payload.push_str(r#"","expiry_ms":"#);
+            push_u64(&mut payload, expiry_ms);
+            payload.push_str(r#","auto_submit":"#);
+            payload.push_str(if auto_submit { "true" } else { "false" });
+            if let Some(ref cb) = callback_data_hex {
+                payload.push_str(r#","callback_data_hex":""#);
+                push_json_escaped(&mut payload, cb);
+                payload.push('"');
+            }
+            if let Some(ref op) = operation_hash_hex {
+                payload.push_str(r#","operation_hash_hex":""#);
+                push_json_escaped(&mut payload, op);
+                payload.push('"');
+            }
+            payload.push('}');
+
+            create_action_record(
+                vault_id,
+                origin,
+                "scoped_permit",
+                chain_id,
+                &label,
+                &token_address,
+                Some(&amt_str),
+                Some(&symbol),
+                None,
+                Some(gas_limit),
+                false,
+                Some(&description),
+                Some(&payload),
+            )
+        }
+        "honeypot_create_shielded_action_link" => {
+            let chain_id = match parse_strict_chain_id(args, false) {
+                Ok(c) => c,
+                Err(msg) => return wrap_tool_err(msg),
+            };
+            let Some(action_type) = json_get_str(args, "action_type") else {
+                return wrap_tool_err("Missing `action_type` (`frc34_transfer`, `frc34_deposit_to_escrow`, `frc34_claim_from_escrow`, or `verified_l2_call`).");
+            };
+            if !matches!(
+                action_type.as_str(),
+                "frc34_transfer" | "frc34_deposit_to_escrow" | "frc34_claim_from_escrow" | "verified_l2_call"
+            ) {
+                return wrap_tool_err("Invalid `action_type`: expected `frc34_transfer`, `frc34_deposit_to_escrow`, `frc34_claim_from_escrow`, or `verified_l2_call`.");
+            }
+            let Some(contract_address) = json_get_str(args, "contract_address")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| is_valid_fort1_bech32m(s))
+            else {
+                return wrap_tool_err("Invalid `contract_address`: expected a valid Bech32m `fort1...` contract address.");
+            };
+            let Some(params_raw) = json_get_raw(args, "params").map(|s| s.trim()) else {
+                return wrap_tool_err("Missing `params` JSON object.");
+            };
+            if params_raw.len() > 16 * 1024 || !is_valid_json_object(params_raw) {
+                return wrap_tool_err("`params` must be a valid JSON object <= 16 KiB.");
+            }
+            if contains_forbidden_secret_field(params_raw) {
+                return wrap_tool_err("Secret wallet fields are prohibited in `params` — use `$wallet.spendSk` / `$wallet.ownerPk` / `$wallet.scopedTag:<addr>` placeholders so Honeypot resolves them locally in RAM.");
+            }
+            // Validate action-specific required fields
+            let mut amount_display: Option<String> = None;
+            match action_type.as_str() {
+                "frc34_transfer" => {
+                    let Some(rec) = json_get_str(params_raw, "recipient").filter(|s| is_valid_forts2_addr(s)) else {
+                        return wrap_tool_err("`params.recipient` must be a valid `forts2:...` shielded address.");
+                    };
+                    let _ = rec;
+                    let Some(amt) = json_get_str(params_raw, "amount_base_units")
+                        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u128>().map(|v| v > 0).unwrap_or(false))
+                    else {
+                        return wrap_tool_err("`params.amount_base_units` must be a positive u128 integer string.");
+                    };
+                    amount_display = Some(amt);
+                }
+                "frc34_deposit_to_escrow" => {
+                    if json_get_str(params_raw, "target_contract").filter(|s| is_valid_fort1_bech32m(s)).is_none() {
+                        return wrap_tool_err("`params.target_contract` must be a valid Bech32m `fort1...` address.");
+                    }
+                    let dep_ok = json_get_str(params_raw, "deposit_commitment_hex")
+                        .map(|s| s.trim().trim_start_matches("0x").to_string())
+                        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .is_some();
+                    if !dep_ok {
+                        return wrap_tool_err("`params.deposit_commitment_hex` must be 32 bytes (64 hex chars).");
+                    }
+                    let Some(amt) = json_get_str(params_raw, "amount_base_units")
+                        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u128>().map(|v| v > 0).unwrap_or(false))
+                    else {
+                        return wrap_tool_err("`params.amount_base_units` must be a positive u128 integer string.");
+                    };
+                    amount_display = Some(amt);
+                }
+                "frc34_claim_from_escrow" => {
+                    let sec_ok = json_get_str(params_raw, "claim_secret_hex")
+                        .map(|s| s.trim().trim_start_matches("0x").to_string())
+                        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .is_some();
+                    let nonce_ok = json_get_str(params_raw, "claim_nonce_hex")
+                        .map(|s| s.trim().trim_start_matches("0x").to_string())
+                        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .is_some();
+                    if !sec_ok || !nonce_ok {
+                        return wrap_tool_err("`params.claim_secret_hex` and `params.claim_nonce_hex` must each be 32 bytes (64 hex chars).");
+                    }
+                    let Some(amt) = json_get_str(params_raw, "amount_base_units")
+                        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u128>().map(|v| v > 0).unwrap_or(false))
+                    else {
+                        return wrap_tool_err("`params.amount_base_units` must be a positive u128 integer string.");
+                    };
+                    amount_display = Some(amt);
+                }
+                "verified_l2_call" => {
+                    let fn_ok = json_get_str(params_raw, "function_name")
+                        .filter(|s| !s.trim().is_empty() && s.len() <= 64)
+                        .is_some();
+                    let pref_ok = json_get_str(params_raw, "calldata_prefix_hex")
+                        .filter(|s| is_valid_calldata_hex(s))
+                        .is_some();
+                    if !fn_ok || !pref_ok {
+                        return wrap_tool_err("`params.function_name` and `params.calldata_prefix_hex` (>= 4 bytes hex) are required for `verified_l2_call`.");
+                    }
+                }
+                _ => {}
+            }
+            let gas_limit = match parse_optional_u64_strict(args, "gas_limit", 100_000, 10_000_000, 6_000_000) {
+                Ok(g) => g,
+                Err(_) => return wrap_tool_err("Invalid `gas_limit`: must be an integer between 100000 and 10000000."),
+            };
+            let symbol = json_get_str(args, "symbol")
+                .filter(|s| !s.trim().is_empty() && s.len() <= 24)
+                .unwrap_or_else(|| String::from("FRC-34"));
+            let label = json_get_str(args, "label")
+                .filter(|s| !s.trim().is_empty() && s.len() <= 120)
+                .unwrap_or_else(|| String::from("Approve Shielded L2 Action"));
+            let description = json_get_str(args, "description")
+                .map(|s| s.chars().take(400).collect::<String>())
+                .unwrap_or_default();
+
+            let mut payload = String::from(r#"{"action_type":""#);
+            push_json_escaped(&mut payload, &action_type);
+            payload.push_str(r#"","contract_address":""#);
+            push_json_escaped(&mut payload, &contract_address);
+            payload.push_str(r#"","params":"#);
+            payload.push_str(params_raw);
+            payload.push('}');
+
+            create_action_record(
+                vault_id,
+                origin,
+                "shielded_action",
+                chain_id,
+                &label,
+                &contract_address,
+                amount_display.as_deref(),
+                Some(&symbol),
+                None,
+                Some(gas_limit),
+                false,
+                Some(&description),
+                Some(&payload),
             )
         }
         "honeypot_get_action_status" => {
@@ -1649,6 +1963,7 @@ fn create_action_record(
     gas_limit: Option<u64>,
     sponsored: bool,
     description: Option<&str>,
+    payload_json: Option<&str>,
 ) -> String {
     let rnd = wasi_random::get_random_bytes(12);
     if rnd.len() != 12 {
@@ -1700,6 +2015,10 @@ fn create_action_record(
         push_json_escaped(&mut doc, d);
         doc.push('"');
     }
+    if let Some(p) = payload_json {
+        doc.push_str(r#","payload":"#);
+        doc.push_str(p);
+    }
     doc.push_str(r#","status":"pending","expiresAtMs":"#);
     push_u64(&mut doc, exp_ms);
     doc.push_str(r#","authorize_url":""#);
@@ -1717,4 +2036,4 @@ fn create_action_record(
     wrap_tool_ok(&doc)
 }
 
-const MCP_TOOLS_JSON: &str = r#"{"tools":[{"name":"honeypot_list_accounts","description":"List the user's configured Honeypot accounts (labels, active account ID, Fortitude fort1... & shielded forts2:... receiving addresses, EVM 0x... addresses, configured custom tokens). Strictly read-only — never returns private keys.","inputSchema":{"type":"object","properties":{}}},{"name":"honeypot_get_active_account","description":"Return the currently active Honeypot wallet account and active network (public addresses and label only).","inputSchema":{"type":"object","properties":{}}},{"name":"honeypot_list_networks","description":"List networks configured in Honeypot (Fortitude Mainnet Coming Soon, Fortitude Maranaia Testnet 4314, Ethereum, Base, Sepolia, etc.).","inputSchema":{"type":"object","properties":{}}},{"name":"honeypot_create_send_link","description":"Create a 30-minute Passkey-gated Honeypot deep link (`https://honeypot.grexie.com/action?id=act_...`) so the user can review and sign a FORT or EVM transfer inside Honeypot.","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"to":{"type":"string","description":"Recipient address (forts2:... shielded address, fort1..., or 0x... EVM address)"},"amount":{"type":"string","description":"Human-readable decimal token amount (e.g. '2.5')"},"symbol":{"type":"string","default":"FORT"},"label":{"type":"string"},"memo":{"type":"string"}},"required":["to","amount"]}},{"name":"honeypot_create_contract_call_link","description":"Create a 30-minute Passkey-gated Honeypot deep link (`https://honeypot.grexie.com/action?id=act_...`) for executing any Fortitude FIP-4 smart contract call (including Grants DAO proposals or votes).","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"contract_address":{"type":"string","description":"Target Bech32m fort1... contract address"},"calldata_hex":{"type":"string","description":"FIP-4 4-byte selector + encoded arguments hex"},"label":{"type":"string","description":"Short human-readable action title"},"description":{"type":"string","description":"Detailed explanation shown to the user before Passkey signing"},"gas_limit":{"type":"integer","default":5000000,"minimum":100000,"maximum":10000000,"description":"Gas limit for scoped contract call (default 5,000,000; max 10,000,000)"},"sponsored":{"type":"boolean","default":false,"description":"Set true for Grants DAO or FIP-103 Mode B0 gas-sponsored calls"},"attached_value_base_units":{"type":"string","description":"Optional attached FORT in 10^-18 base units"}},"required":["contract_address","calldata_hex"]}},{"name":"honeypot_create_deploy_link","description":"Generate a Passkey-gated Honeypot contract deployment link (`https://honeypot.grexie.com/deploy?intent=dep_...`) for a bytecode intent staged on Fortscan via `fortscan_create_deploy_intent`.","inputSchema":{"type":"object","properties":{"intent_id":{"type":"string","description":"Fortscan deploy intent ID (e.g. 'dep_...')"}},"required":["intent_id"]}},{"name":"honeypot_get_action_status","description":"Check whether the user has authorized & broadcast a Honeypot action deep link (`act_...`), returning status, tx_hash, and Fortscan tx_url.","inputSchema":{"type":"object","properties":{"action_id":{"type":"string","description":"Action intent ID (e.g. 'act_...')"}},"required":["action_id"]}}]}"#;
+const MCP_TOOLS_JSON: &str = r#"{"tools":[{"name":"honeypot_list_accounts","description":"List the user's configured Honeypot accounts (labels, active account ID, Fortitude fort1... & shielded forts2:... receiving addresses, EVM 0x... addresses, configured custom tokens). Strictly read-only — never returns private keys.","inputSchema":{"type":"object","properties":{}}},{"name":"honeypot_get_active_account","description":"Return the currently active Honeypot wallet account and active network (public addresses and label only).","inputSchema":{"type":"object","properties":{}}},{"name":"honeypot_list_networks","description":"List networks configured in Honeypot (Fortitude Mainnet Coming Soon, Fortitude Maranaia Testnet 4314, Ethereum, Base, Sepolia, etc.).","inputSchema":{"type":"object","properties":{}}},{"name":"honeypot_create_send_link","description":"Create a 30-minute Passkey-gated Honeypot deep link (`https://honeypot.grexie.com/action?id=act_...`) so the user can review and sign a FORT or EVM transfer inside Honeypot.","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"to":{"type":"string","description":"Recipient address (forts2:... shielded address, fort1..., or 0x... EVM address)"},"amount":{"type":"string","description":"Human-readable decimal token amount (e.g. '2.5')"},"symbol":{"type":"string","default":"FORT"},"label":{"type":"string"},"memo":{"type":"string"}},"required":["to","amount"]}},{"name":"honeypot_create_contract_call_link","description":"Create a 30-minute Passkey-gated Honeypot deep link (`https://honeypot.grexie.com/action?id=act_...`) for executing any Fortitude FIP-4 smart contract call (including Grants DAO proposals or votes).","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"contract_address":{"type":"string","description":"Target Bech32m fort1... contract address"},"calldata_hex":{"type":"string","description":"FIP-4 4-byte selector + encoded arguments hex"},"label":{"type":"string","description":"Short human-readable action title"},"description":{"type":"string","description":"Detailed explanation shown to the user before Passkey signing"},"gas_limit":{"type":"integer","default":5000000,"minimum":100000,"maximum":10000000,"description":"Gas limit for scoped contract call (default 5,000,000; max 10,000,000)"},"sponsored":{"type":"boolean","default":false,"description":"Set true for Grants DAO or FIP-103 Mode B0 gas-sponsored calls"},"attached_value_base_units":{"type":"string","description":"Optional attached FORT in 10^-18 base units"}},"required":["contract_address","calldata_hex"]}},{"name":"honeypot_create_permit_link","description":"Create a 30-minute Passkey-gated Honeypot deep link (`https://honeypot.grexie.com/action?id=act_...`) to prove an FRC-2634 Scoped Cross-Contract Permit locally in WASM RAM (binding token, spender, max amount, operation/callbackData, expiry, single-use nullifier, chain ID, and genesis hash) and optionally submit `ScopedPermitFRC20.consumeScopedPermitAndCall(...)` atomically on-chain.","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"token_address":{"type":"string","description":"Target ScopedPermitFRC20 Bech32m fort1... token contract address"},"spender_address":{"type":"string","description":"Target spender/router/vault Bech32m fort1... contract address"},"max_amount_base_units":{"type":"string","description":"Maximum authorized token base units (positive u128 string)"},"amount_base_units":{"type":"string","description":"Exact token base units to transfer now (optional, defaults to max_amount_base_units)"},"expiry_ms":{"type":"integer","description":"Permit expiry unix timestamp in ms (optional, default +30 min, max +7 days)"},"callback_data_hex":{"type":"string","description":"Optional hex callbackData passed to IFRC20Receiver(spender).onFRC20Received(...) (e.g. 32-byte pool ID or 104-byte V2 swap payload)"},"operation_hash_hex":{"type":"string","description":"Optional explicit 32-byte hex operation hash (defaults to Poseidon2(callback_data))"},"symbol":{"type":"string","default":"TOKEN"},"label":{"type":"string"},"description":{"type":"string","description":"Human-readable summary of the bound operation shown to the user before signing"},"auto_submit":{"type":"boolean","default":true,"description":"When true, Honeypot proves the permit and broadcasts consumeScopedPermitAndCall(...) directly on-chain"},"gas_limit":{"type":"integer","default":6000000,"minimum":100000,"maximum":10000000}},"required":["token_address","spender_address","max_amount_base_units"]}},{"name":"honeypot_create_shielded_action_link","description":"Create a 30-minute Passkey-gated Honeypot deep link (`https://honeypot.grexie.com/action?id=act_...`) for first-class FRC-34 shielded actions (`frc34_transfer`, `frc34_deposit_to_escrow`, `frc34_claim_from_escrow`) or generic Fortscan-verified L2 circuit calls (`verified_l2_call`). Honeypot cross-checks Fortscan circuits against live on-chain code_hash and generates the Plonky3 STARK proof strictly in local browser RAM.","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"action_type":{"type":"string","enum":["frc34_transfer","frc34_deposit_to_escrow","frc34_claim_from_escrow","verified_l2_call"]},"contract_address":{"type":"string","description":"Target Fortscan-verified Bech32m fort1... contract address"},"params":{"type":"object","description":"Action-specific parameters (never include secret keys; for verified_l2_call use $wallet.spendSk / $wallet.ownerPk / $wallet.scopedTag:<addr> placeholders)"},"symbol":{"type":"string","default":"FRC-34"},"label":{"type":"string"},"description":{"type":"string"},"gas_limit":{"type":"integer","default":6000000,"minimum":100000,"maximum":10000000}},"required":["action_type","contract_address","params"]}},{"name":"honeypot_create_deploy_link","description":"Generate a Passkey-gated Honeypot contract deployment link (`https://honeypot.grexie.com/deploy?intent=dep_...`) for a bytecode intent staged on Fortscan via `fortscan_create_deploy_intent`.","inputSchema":{"type":"object","properties":{"intent_id":{"type":"string","description":"Fortscan deploy intent ID (e.g. 'dep_...')"}},"required":["intent_id"]}},{"name":"honeypot_get_action_status","description":"Check whether the user has authorized & broadcast a Honeypot action deep link (`act_...`), returning status, tx_hash, permit_artifact (if sign-only), and Fortscan tx_url.","inputSchema":{"type":"object","properties":{"action_id":{"type":"string","description":"Action intent ID (e.g. 'act_...')"}},"required":["action_id"]}}]}"#;

@@ -36,6 +36,7 @@ export interface WcPeerMeta {
 export interface WcFortitudeMeta {
   shieldedDisplayId?: string;
   shieldedRecipientHash?: string;
+  publicKeyHex?: string;
   contractTags?: Record<string, string>;
 }
 
@@ -95,6 +96,8 @@ export const DEFAULT_WC_METHODS = [
   "wallet_switchEthereumChain",
   "fort_signTransaction",
   "fort_signMessage",
+  "fort_signScopedPermit",
+  "fort_proveAndCallL2",
 ];
 
 function isFreshTimestamp(ts: unknown): boolean {

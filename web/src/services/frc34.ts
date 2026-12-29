@@ -10,6 +10,7 @@
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { sha3_256, shake256 } from "@noble/hashes/sha3.js";
 import {
+  decodeFortAddress,
   decodeShieldedAddress,
   deriveFrc34EntryCommitment,
   deriveFrc34MapTag,
@@ -18,25 +19,30 @@ import {
   deriveFrcOwnerPk,
   deriveFrcStealthOwner,
   encodeFrc34ShieldedTransfer,
+  encodeL2Proof,
   fip4Selector,
   FRC34_CIRCUITS,
   FRC34_INTERFACE_ID,
   FRC20_INTERFACE_ID,
   proveForlicaCircuit,
   ShieldedMapTree,
+  u128le as libU128le,
   zkPoseidon2HashBytes,
+  zkPoseidon2Sponge,
 } from "libfortitude";
 import { bytesToHex, hexToBytes } from "../crypto/bip";
 import {
   buildFortShieldedContractCall,
   decodeFip4String,
   ensureFortZkReady,
+  fortShieldedCallFee,
   type FortitudeAccount,
   type NoteMerklePath,
   type OwnedShieldedNote,
   type ShieldedTxEnvelope,
 } from "../crypto/fortitude";
 import type { NetworkConfig } from "./networks";
+import { resolveVerifiedCircuit } from "./verifiedCircuits";
 
 const te = new TextEncoder();
 const FRC34_NOTE_MAGIC = new Uint8Array([0x46, 0x33, 0x34, 0x01]); // "F34\x01"
@@ -426,6 +432,8 @@ export async function syncFrc34AccountState(
       //   ShieldedMint(mintNf[32], outCm0[32], outCm1[32], amount[16], auxHash[32], encryptedNotes[u16+bytes])
       //   ShieldedTransfer(nf0[32], nf1[32], outCm0[32], outCm1[32], auxHash[32], encryptedNotes[u16+bytes])
       //   ShieldedBurn(nf0[32], nf1[32], changeCm[32], burnAmount[16], auxHash[32], encryptedNotes[u16+bytes])
+      //   ShieldedEscrowDeposited(target[32], depCm[32], nf0[32], nf1[32], changeCm[32], amount[16], auxHash[32], encryptedNotes[u16+bytes])
+      //   ShieldedEscrowClaimed(claimCm[32], claimNf[32], outCm0[32], outCm1[32], amount[16], auxHash[32], encryptedNotes[u16+bytes])
       const args = decodeLogArgsBytes(log);
       let outCms: Uint8Array[] = [];
       let encNotes: Uint8Array = new Uint8Array(0);
@@ -439,6 +447,12 @@ export async function syncFrc34AccountState(
       } else if (evName === "ShieldedBurn" && args.length >= 146) {
         outCms = [args.slice(64, 96)];
         encNotes = decodeFip4BytesAt(args, 144).bytes;
+      } else if (evName === "ShieldedEscrowDeposited" && args.length >= 210) {
+        outCms = [args.slice(128, 160)];
+        encNotes = decodeFip4BytesAt(args, 208).bytes;
+      } else if (evName === "ShieldedEscrowClaimed" && args.length >= 178) {
+        outCms = [args.slice(64, 96), args.slice(96, 128)];
+        encNotes = decodeFip4BytesAt(args, 176).bytes;
       } else {
         continue;
       }
@@ -616,10 +630,14 @@ export async function buildFrc34ShieldedTransferEnvelope(args: {
   const encryptedNotes = concatBytes(env0, env1);
   const auxHash = zkPoseidon2HashBytes(encryptedNotes);
 
-  const transferCirc = FRC34_CIRCUITS.find((c) => c.function_name === "shieldedTransfer");
-  if (!transferCirc) {
-    throw new Error("Bundled FRC-34 shieldedTransfer circuit missing in libfortitude.");
-  }
+  const resolvedTransfer = await resolveVerifiedCircuit(
+    args.network,
+    args.contractAddress,
+    "shieldedTransfer",
+    FRC34_CIRCUITS,
+    false
+  );
+  const transferCirc = resolvedTransfer.circuit;
 
   const proved = proveForlicaCircuit(transferCirc, args.contractAddress, {
     privateDigests: {
@@ -684,4 +702,320 @@ export async function buildFrc34ShieldedTransferEnvelope(args: {
     chainId: args.chainId,
     genesisHash: args.genesisHash,
   });
+}
+
+function encodeFip4BytesBuf(data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(2 + data.length);
+  new DataView(out.buffer).setUint16(0, data.length, true);
+  out.set(data, 2);
+  return out;
+}
+
+/**
+ * First-class external dApp `IFRC34Escrow.shieldedDepositToEscrow(...)` prover.
+ * Spends 1-2 wallet-owned FRC-34 notes locally inside Honeypot RAM, locks `amount` into
+ * `targetContract`'s escrow bound to `depositCommitment`, returns shielded change encrypted
+ * to the user's own `viewingEk`, and verifies the circuit against Fortscan + live on-chain `code_hash`.
+ */
+export async function buildFrc34DepositToEscrowEnvelope(args: {
+  network: NetworkConfig;
+  account: FortitudeAccount;
+  tokenAddress: string;
+  targetContract: string;
+  depositCommitmentHex: string;
+  amount: bigint;
+  l1Spends: Array<{ note: OwnedShieldedNote; merklePath: NoteMerklePath }>;
+  l1AnchorRoot: Uint8Array;
+  chainId: number;
+  genesisHash?: Uint8Array | string;
+  gasLimit?: number;
+}): Promise<{ envelope: ShieldedTxEnvelope; verifierIdHex: string; codeHash: string }> {
+  await ensureFortZkReady();
+  const state = await syncFrc34AccountState(args.network, args.tokenAddress, args.account);
+  const resolved = await resolveVerifiedCircuit(
+    args.network,
+    args.tokenAddress,
+    "shieldedDepositToEscrow",
+    undefined,
+    true
+  );
+
+  let in0: OwnedFrc34Note | undefined = state.ownedNotes.find((n) => n.value >= args.amount);
+  let in1: OwnedFrc34Note | undefined;
+  if (!in0) {
+    if (
+      state.ownedNotes.length >= 2 &&
+      state.ownedNotes[0].value + state.ownedNotes[1].value >= args.amount
+    ) {
+      in0 = state.ownedNotes[0];
+      in1 = state.ownedNotes[1];
+    } else {
+      throw new Error("Insufficient private FRC-34 note balance (max 2 notes per escrow deposit).");
+    }
+  }
+
+  const spendSk = deriveFrcKoalaSpendSk(args.account.spendKey);
+  const ownerPk = deriveFrcOwnerPk(spendSk);
+  const domainSep = state.domainSeparator;
+  const anchorRoot = state.tree.root();
+  const validRootRet = await callContractRaw(
+    args.network,
+    args.tokenAddress,
+    concatBytes(fip4Selector("isValidRoot(bytes32)"), anchorRoot)
+  );
+  if (validRootRet.length === 0 || validRootRet[validRootRet.length - 1] === 0) {
+    throw new Error("Local FRC-34 Merkle root does not match on-chain contract state.");
+  }
+
+  const path0 = state.tree.merklePath(in0.leafIndex);
+  const active1 = Boolean(in1);
+  const in1Tweak = in1 ? in1.tweak : randomBytes32();
+  const in1Map = in1 ? in1.mapId : ZERO_32;
+  const in1Slot = in1 ? in1.slotKey : ZERO_32;
+  const in1Blind = in1 ? in1.blinding : randomBytes32();
+  const in1Val = in1 ? in1.value : 0n;
+  const in1Stealth = deriveFrcStealthOwner(ownerPk, in1Tweak);
+  const in1Mtag = deriveFrc34MapTag(domainSep, in1Map, in1Slot);
+  const in1Cm = in1
+    ? in1.commitment
+    : deriveFrc34EntryCommitment(in1Mtag, in1Stealth, 0n, in1Blind);
+  const nf1 = in1 ? in1.nullifier : deriveFrc34Nullifier(domainSep, spendSk, in1Cm);
+  const path1 = in1 ? state.tree.merklePath(in1.leafIndex) : path0;
+
+  const valChange = in0.value + in1Val - args.amount;
+  const chTweak = randomBytes32();
+  const chBlind = randomBytes32();
+  const chStealth = deriveFrcStealthOwner(ownerPk, chTweak);
+  const chMtag = deriveFrc34MapTag(domainSep, ZERO_32, ZERO_32);
+  const changeCm = deriveFrc34EntryCommitment(chMtag, chStealth, valChange, chBlind);
+
+  const targetRaw = decodeFortAddress(args.targetContract);
+  const targetHash = zkPoseidon2HashBytes(targetRaw);
+  const depositCommitment = hexToBytes(args.depositCommitmentHex);
+  if (depositCommitment.length !== 32) {
+    throw new Error("depositCommitmentHex must be a 32-byte canonical KoalaBear digest.");
+  }
+
+  const encryptedNotes = sealFrc34NoteEnvelope({
+    viewingEk: args.account.viewingEk,
+    tweak: chTweak,
+    mapId: ZERO_32,
+    slotKey: ZERO_32,
+    blinding: chBlind,
+    value: valChange,
+  });
+  const auxHash = zkPoseidon2HashBytes(encryptedNotes);
+
+  const proved = proveForlicaCircuit(resolved.circuit, args.tokenAddress, {
+    privateDigests: {
+      spendSk,
+      tweak0: in0.tweak,
+      map0: in0.mapId,
+      slot0: in0.slotKey,
+      blind0: in0.blinding,
+      tweak1: in1Tweak,
+      map1: in1Map,
+      slot1: in1Slot,
+      blind1: in1Blind,
+      changeMap: ZERO_32,
+      changeSlot: ZERO_32,
+      changeStealth: chStealth,
+      changeBlind: chBlind,
+    },
+    privateU128s: {
+      valIn0: in0.value,
+      valIn1: in1Val,
+      valChange,
+    },
+    privateBools: { active1 },
+    privateMerklePaths: { path0, path1 },
+    publicBytes32: {
+      targetHash,
+      depositCommitment,
+      domainSep,
+      anchorRoot,
+      nf0: in0.nullifier,
+      nf1,
+      changeCm,
+      auxHash,
+    },
+    publicU128s: {
+      escrowAmount: args.amount,
+    },
+    zkBlindingSeedHex: bytesToHex(randomBytes32()),
+  });
+
+  const sel = fip4Selector(
+    "shieldedDepositToEscrow(tag32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes32,bytes,bytes)"
+  );
+  const payload = concatBytes(
+    sel,
+    targetRaw,
+    targetHash,
+    depositCommitment,
+    domainSep,
+    anchorRoot,
+    in0.nullifier,
+    nf1,
+    changeCm,
+    libU128le(args.amount),
+    auxHash,
+    encodeFip4BytesBuf(encryptedNotes),
+    encodeL2Proof(proved.proof)
+  );
+  const gasLimit = Math.min(10_000_000, Math.max(100_000, args.gasLimit ?? 6_000_000));
+  const envelope = buildFortShieldedContractCall({
+    account: args.account,
+    spends: args.l1Spends,
+    contractAddress: args.tokenAddress,
+    payload,
+    fee: fortShieldedCallFee(gasLimit),
+    gasLimit,
+    scoped: false,
+    anchorRoot: args.l1AnchorRoot,
+    chainId: args.chainId,
+    genesisHash: args.genesisHash,
+  });
+
+  return {
+    envelope,
+    verifierIdHex: bytesToHex(proved.verifierId),
+    codeHash: resolved.codeHash ?? "",
+  };
+}
+
+/**
+ * First-class external dApp `IFRC34Escrow.shieldedClaimFromEscrow(...)` prover.
+ * Redeems an AMM/Vault escrow claim back into fresh unlinkable FRC-34 Merkle leaves
+ * encrypted to the user's own `viewingEk`.
+ */
+export async function buildFrc34ClaimFromEscrowEnvelope(args: {
+  network: NetworkConfig;
+  account: FortitudeAccount;
+  tokenAddress: string;
+  claimSecretHex: string;
+  claimNonceHex: string;
+  amount: bigint;
+  l1Spends: Array<{ note: OwnedShieldedNote; merklePath: NoteMerklePath }>;
+  l1AnchorRoot: Uint8Array;
+  chainId: number;
+  genesisHash?: Uint8Array | string;
+  gasLimit?: number;
+}): Promise<{ envelope: ShieldedTxEnvelope; verifierIdHex: string; codeHash: string }> {
+  await ensureFortZkReady();
+  const state = await syncFrc34AccountState(args.network, args.tokenAddress, args.account);
+  const resolved = await resolveVerifiedCircuit(
+    args.network,
+    args.tokenAddress,
+    "shieldedClaimFromEscrow",
+    undefined,
+    true
+  );
+
+  const DOM_FS_CLAIM = 0x46545306;
+  const DOM_FS_CLAIM_NF = 0x46545307;
+  const spendSk = deriveFrcKoalaSpendSk(args.account.spendKey);
+  const ownerPk = deriveFrcOwnerPk(spendSk);
+  const domainSep = state.domainSeparator;
+  const claimSecret = hexToBytes(args.claimSecretHex);
+  const claimNonce = hexToBytes(args.claimNonceHex);
+  const claimCommitment = zkPoseidon2Sponge(DOM_FS_CLAIM, [domainSep, claimSecret, claimNonce]);
+  const claimNf = zkPoseidon2Sponge(DOM_FS_CLAIM_NF, [domainSep, claimSecret, claimCommitment]);
+
+  const outTweak0 = randomBytes32();
+  const outBlind0 = randomBytes32();
+  const outStealth0 = deriveFrcStealthOwner(ownerPk, outTweak0);
+  const outMtag0 = deriveFrc34MapTag(domainSep, ZERO_32, ZERO_32);
+  const outCm0 = deriveFrc34EntryCommitment(outMtag0, outStealth0, args.amount, outBlind0);
+
+  const outTweak1 = randomBytes32();
+  const outBlind1 = randomBytes32();
+  const outStealth1 = deriveFrcStealthOwner(ownerPk, outTweak1);
+  const outMtag1 = deriveFrc34MapTag(domainSep, ZERO_32, ZERO_32);
+  const outCm1 = deriveFrc34EntryCommitment(outMtag1, outStealth1, 0n, outBlind1);
+
+  const env0 = sealFrc34NoteEnvelope({
+    viewingEk: args.account.viewingEk,
+    tweak: outTweak0,
+    mapId: ZERO_32,
+    slotKey: ZERO_32,
+    blinding: outBlind0,
+    value: args.amount,
+  });
+  const env1 = sealFrc34NoteEnvelope({
+    viewingEk: args.account.viewingEk,
+    tweak: outTweak1,
+    mapId: ZERO_32,
+    slotKey: ZERO_32,
+    blinding: outBlind1,
+    value: 0n,
+  });
+  const encryptedNotes = concatBytes(env0, env1);
+  const auxHash = zkPoseidon2HashBytes(encryptedNotes);
+
+  const proved = proveForlicaCircuit(resolved.circuit, args.tokenAddress, {
+    privateDigests: {
+      claimSecret,
+      claimNonce,
+      outMap0: ZERO_32,
+      outSlot0: ZERO_32,
+      outStealth0,
+      outBlind0,
+      outMap1: ZERO_32,
+      outSlot1: ZERO_32,
+      outStealth1,
+      outBlind1,
+    },
+    privateU128s: {
+      valOut0: args.amount,
+      valOut1: 0n,
+    },
+    publicBytes32: {
+      domainSep,
+      claimCommitment,
+      claimNf,
+      outCm0,
+      outCm1,
+      auxHash,
+    },
+    publicU128s: {
+      amount: args.amount,
+    },
+    zkBlindingSeedHex: bytesToHex(randomBytes32()),
+  });
+
+  const sel = fip4Selector(
+    "shieldedClaimFromEscrow(bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes32,bytes,bytes)"
+  );
+  const payload = concatBytes(
+    sel,
+    domainSep,
+    claimCommitment,
+    claimNf,
+    outCm0,
+    outCm1,
+    libU128le(args.amount),
+    auxHash,
+    encodeFip4BytesBuf(encryptedNotes),
+    encodeL2Proof(proved.proof)
+  );
+  const gasLimit = Math.min(10_000_000, Math.max(100_000, args.gasLimit ?? 5_000_000));
+  const envelope = buildFortShieldedContractCall({
+    account: args.account,
+    spends: args.l1Spends,
+    contractAddress: args.tokenAddress,
+    payload,
+    fee: fortShieldedCallFee(gasLimit),
+    gasLimit,
+    scoped: false,
+    anchorRoot: args.l1AnchorRoot,
+    chainId: args.chainId,
+    genesisHash: args.genesisHash,
+  });
+
+  return {
+    envelope,
+    verifierIdHex: bytesToHex(proved.verifierId),
+    codeHash: resolved.codeHash ?? "",
+  };
 }

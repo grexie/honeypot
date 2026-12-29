@@ -734,27 +734,29 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
   // Unauthorized origin or direct navigation without opener -> fail closed
   if (!parentOrigin || !hasOpener) {
     return (
-      <div className="hp-shell" style={{ justifyContent: "center" }}>
-        <div className="hp-card" style={{ maxWidth: 420, padding: 24, textAlign: "center" }}>
-          <AlertTriangle size={32} color="#dc2626" style={{ margin: "0 auto 12px" }} />
-          <h2 style={{ margin: "0 0 8px", fontSize: "1.05rem" }}>
-            {!parentOrigin ? "Origin Not Allowlisted" : "Opener Window Missing"}
-          </h2>
-          <p style={{ margin: 0, fontSize: "0.84rem", color: "var(--muted)", lineHeight: 1.5 }}>
-            {!parentOrigin ? (
-              <>
-                Honeypot&apos;s isolated oracle bridge only accepts connections from{" "}
-                <strong>https://fortscan.grexie.com</strong>.
-              </>
-            ) : (
-              <>
-                Close this tab and click <strong>Connect</strong> inside{" "}
-                <strong>https://fortscan.grexie.com</strong> so the origin-isolated MessageChannel
-                can attach cleanly.
-              </>
-            )}
-          </p>
-        </div>
+      <div className="hp-shell">
+        <main className="hp-main" style={{ justifyContent: "center" }}>
+          <div className="hp-wallet-card" style={{ maxWidth: 420, padding: 24, textAlign: "center" }}>
+            <AlertTriangle size={32} color="var(--danger)" style={{ margin: "0 auto 12px" }} />
+            <h2 style={{ margin: "0 0 8px", fontSize: "1.05rem", color: "var(--text)" }}>
+              {!parentOrigin ? "Origin Not Allowlisted" : "Opener Window Missing"}
+            </h2>
+            <p style={{ margin: 0, fontSize: "0.84rem", color: "var(--text-muted)", lineHeight: 1.55 }}>
+              {!parentOrigin ? (
+                <>
+                  Honeypot&apos;s isolated oracle bridge only accepts connections from{" "}
+                  <strong>https://fortscan.grexie.com</strong>.
+                </>
+              ) : (
+                <>
+                  Close this tab and click <strong>Connect</strong> inside{" "}
+                  <strong>https://fortscan.grexie.com</strong> so the origin-isolated MessageChannel
+                  can attach cleanly.
+                </>
+              )}
+            </p>
+          </div>
+        </main>
       </div>
     );
   }
@@ -765,19 +767,20 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
       <div style={{ width: "100%" }}>
         <div
           style={{
-            background: "linear-gradient(135deg, rgba(217,147,38,0.16), rgba(217,147,38,0.06))",
+            background: "var(--bg-elevated)",
             borderBottom: "1px solid var(--border)",
             padding: "10px 16px",
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
             gap: 8,
-            fontSize: "0.8rem",
+            fontSize: "0.82rem",
+            color: "var(--text)",
           }}
         >
-          <ShieldCheck size={15} color="var(--honey)" />
+          <ShieldCheck size={15} color="var(--fortitude)" />
           <span>
-            <strong>{new URL(parentOrigin).host}</strong> is connecting to Honeypot: unlock to
+            <strong>{new URL(parentOrigin).host}</strong> is connecting to Honeypot — unlock to
             review permissions
           </span>
         </div>
@@ -787,334 +790,369 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
   }
 
   const fortAccounts = derivedAccounts.filter((a) => Boolean(a.fortitude));
+  const parentHost = (() => {
+    try {
+      return new URL(parentOrigin).host;
+    } catch {
+      return parentOrigin;
+    }
+  })();
 
   return (
-    <div className="hp-shell" style={{ paddingBottom: 24 }}>
-      {/* Top Bar */}
-      <div className="hp-topbar">
-        <div className="hp-brand">
-          <img src="/logo.png" alt="Honeypot logo" />
-          <div>
-            <div className="hp-brand-name">Honeypot Bridge</div>
-            <div className="hp-brand-tag">Origin-Isolated Enclave</div>
-          </div>
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <span
-            style={{
-              fontSize: "0.72rem",
-              padding: "4px 8px",
-              borderRadius: 999,
-              border: "1px solid var(--border)",
-              color: channelReady ? "var(--success)" : "var(--muted)",
-              fontWeight: 600,
-            }}
-          >
-            {channelReady ? "● Connected" : "○ Handshaking…"}
-          </span>
-          {onLock && (
-            <button
-              className="hp-icon-btn"
-              title="Lock Honeypot & Revoke Sessions"
-              onClick={() => {
-                setViewSession(null);
-                setWriteSession(null);
-                onLock();
-              }}
-            >
-              <Lock size={14} />
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Persistent Active Session Revoke Banner */}
-      {(viewSession || writeSession) && (
-        <div
-          className="hp-card"
-          style={{
-            width: "100%",
-            maxWidth: 440,
-            padding: "10px 14px",
-            marginBottom: 12,
-            borderColor: "rgba(22, 163, 74, 0.35)",
-            background: "rgba(22, 163, 74, 0.08)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-          }}
-        >
-          <div style={{ fontSize: "0.78rem", lineHeight: 1.4 }}>
-            <div style={{ fontWeight: 700, color: "var(--success)" }}>
-              Active Bridge: {new URL(parentOrigin).host}
-            </div>
-            <div style={{ color: "var(--muted)" }}>
-              {viewSession &&
-                `View Oracle (${Math.max(1, Math.ceil((viewSession.grant.expiresAtMs - Date.now()) / 60_000))}m left, ${viewSession.decryptedCount} notes)`}
-              {viewSession && writeSession ? ", " : ""}
-              {writeSession && `Write Bridge (${writeSession.submittedCount} sent)`}
-            </div>
-          </div>
-          <button
-            className="hp-pill-btn"
-            style={{
-              fontSize: "0.72rem",
-              padding: "5px 10px",
-              color: "#dc2626",
-              borderColor: "rgba(220,38,38,0.35)",
-              flexShrink: 0,
-            }}
-            onClick={() => {
-              setViewSession(null);
-              setWriteSession(null);
-              setLastLog("All Fortscan sessions revoked locally.");
-            }}
-          >
-            Revoke All
-          </button>
-        </div>
-      )}
-
-      {/* Account Selector */}
-      {fortAccounts.length > 1 && onSelectAccount && (
-        <div
-          className="hp-card"
-          style={{
-            width: "100%",
-            maxWidth: 440,
-            padding: "10px 14px",
-            marginBottom: 12,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            fontSize: "0.8rem",
-          }}
-        >
-          <span style={{ color: "var(--muted)" }}>Active Account</span>
-          <select
-            value={activeAccount.id}
-            onChange={(e) => onSelectAccount(e.target.value)}
-            style={{
-              background: "var(--surface-2, var(--bg))",
-              color: "var(--text)",
-              border: "1px solid var(--border)",
-              borderRadius: 8,
-              padding: "4px 8px",
-              fontSize: "0.78rem",
-            }}
-          >
-            {fortAccounts.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.label} ({a.fortitude!.address.slice(0, 10)}…{a.fortitude!.address.slice(-4)})
-              </option>
-            ))}
-          </select>
-        </div>
-      )}
-
-      {/* Active Consent / Per-Tx Confirmation Card */}
-      {currentConsent ? (
-        <div className="hp-card" style={{ width: "100%", maxWidth: 440, padding: 18 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
-            {currentConsent.kind === "view_session" && <Eye size={18} color="var(--honey)" />}
-            {currentConsent.kind === "write_session" && <KeyRound size={18} color="var(--honey)" />}
-            {currentConsent.kind === "write_call" && <Shield size={18} color="var(--honey)" />}
-            {currentConsent.kind === "audit_receipt" && (
-              <ShieldCheck size={18} color="var(--honey)" />
-            )}
+    <div className="hp-shell">
+      {/* Unified Honeypot Bridge Header */}
+      <header className="hp-site-header">
+        <div className="hp-site-header-inner" style={{ maxWidth: 520, padding: "0 16px" }}>
+          <div className="hp-brand">
+            <img src="/logo.png" alt="Honeypot logo" />
             <div>
-              <div style={{ fontWeight: 700, fontSize: "0.95rem" }}>
-                {currentConsent.kind === "view_session" && "Approve Read-Only View Session"}
-                {currentConsent.kind === "write_session" && "Approve Contract Write Bridge"}
-                {currentConsent.kind === "write_call" && "Confirm Shielded Contract Write"}
-                {currentConsent.kind === "audit_receipt" && "Export Single-Note Audit Receipt"}
+              <div className="hp-brand-name" style={{ fontSize: "15.5px" }}>
+                Honeypot Bridge
               </div>
-              <div style={{ fontSize: "0.74rem", color: "var(--muted)" }}>
-                Requested by <strong>{parentOrigin}</strong>
+              <div className="hp-brand-tag" style={{ fontSize: "11.5px" }}>
+                Origin-Isolated Enclave
               </div>
             </div>
           </div>
-
-          {currentConsent.kind === "view_session" && (
-            <div style={{ fontSize: "0.82rem", lineHeight: 1.55, color: "var(--muted)" }}>
-              <p style={{ margin: "0 0 10px" }}>
-                Allows Fortscan to request local trial-decryption of shielded notes using your{" "}
-                <strong>ML-KEM-768 viewing key only</strong> inside Honeypot.
-              </p>
-              <ul style={{ margin: "0 0 14px", paddingLeft: 18 }}>
-                <li>Zero spend access (<code>spend_sk</code> is never touched)</li>
-                <li>
-                  Auto-expires in{" "}
-                  <strong>{Math.round(currentConsent.ttlSeconds / 60)} minutes</strong>
-                </li>
-                <li>Hard cap of 64 notes per request; blinding factors are stripped</li>
-                <li>Revoke anytime with one click</li>
-              </ul>
-            </div>
-          )}
-
-          {currentConsent.kind === "write_session" && (
-            <div style={{ fontSize: "0.82rem", lineHeight: 1.55, color: "var(--muted)" }}>
-              <p style={{ margin: "0 0 10px" }}>
-                Allows Fortscan to propose smart-contract write calls on Fortitude Chain{" "}
-                <strong>{currentConsent.chainId}</strong>.
-              </p>
-              <ul style={{ margin: "0 0 14px", paddingLeft: 18 }}>
-                <li>Every single transaction requires your explicit review &amp; click here</li>
-                <li>Your <code>spend_sk</code> never leaves Honeypot</li>
-                <li>Dry-run simulation &amp; exact fees shown before proving</li>
-              </ul>
-            </div>
-          )}
-
-          {currentConsent.kind === "audit_receipt" && (
-            <div style={{ fontSize: "0.82rem", lineHeight: 1.55, color: "var(--muted)" }}>
-              <p style={{ margin: "0 0 12px" }}>
-                Export a cryptographic opening for{" "}
-                <strong>
-                  output #{currentConsent.outputIndex} in block #
-                  {currentConsent.blockHeight.toLocaleString()}
-                </strong>
-                ? Only this single note&apos;s blinding factor is exported; your viewing key remains
-                private inside Honeypot.
-              </p>
-            </div>
-          )}
-
-          {currentConsent.kind === "write_call" && (
-            <div style={{ fontSize: "0.8rem", display: "grid", gap: 8, marginBottom: 14 }}>
-              <div
-                style={{
-                  border: "1px solid var(--border)",
-                  borderRadius: 10,
-                  padding: "10px 12px",
-                  display: "grid",
-                  gap: 6,
+          <div className="hp-header-actions">
+            <span className={`hp-badge ${channelReady ? "green" : ""}`} style={{ padding: "5px 9px", fontSize: "11.5px" }}>
+              <span
+                className="hp-dot"
+                style={{ background: channelReady ? "var(--success)" : "var(--text-subtle)" }}
+              />
+              {channelReady ? "Connected" : "Handshaking…"}
+            </span>
+            {onLock && (
+              <button
+                type="button"
+                className="hp-icon-btn"
+                title="Lock Honeypot & Revoke Sessions"
+                onClick={() => {
+                  setViewSession(null);
+                  setWriteSession(null);
+                  onLock();
                 }}
               >
-                <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                  <span style={{ color: "var(--muted)" }}>Contract</span>
-                  <code style={{ fontSize: "0.75rem" }}>
-                    {currentConsent.call.contractAddress.slice(0, 14)}…
-                    {currentConsent.call.contractAddress.slice(-6)}
-                  </code>
+                <Lock size={15} />
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <main className="hp-main" style={{ padding: "18px 16px 28px" }}>
+        <div style={{ width: "100%", maxWidth: 460, display: "flex", flexDirection: "column", gap: 12 }}>
+          {/* Persistent Active Session Revoke Banner */}
+          {(viewSession || writeSession) && (
+            <div
+              className="hp-wallet-card"
+              style={{
+                padding: "12px 14px",
+                borderColor: "rgba(21, 115, 71, 0.35)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+              }}
+            >
+              <div style={{ fontSize: "12.5px", lineHeight: 1.4, minWidth: 0 }}>
+                <div style={{ fontWeight: 700, color: "var(--success)" }}>
+                  Active Bridge · {parentHost}
                 </div>
-                <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                  <span style={{ color: "var(--muted)" }}>Method</span>
-                  <strong style={{ fontFamily: "monospace", fontSize: "0.76rem" }}>
-                    {currentConsent.call.methodSignature}
-                  </strong>
-                </div>
-                <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                  <span style={{ color: "var(--muted)" }}>Attached FORT</span>
-                  <span style={{ fontFamily: "monospace" }}>
-                    {formatFortUnits(currentConsent.attachedBaseUnits, 6)} FORT
-                  </span>
-                </div>
-                <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                  <span style={{ color: "var(--muted)" }}>Protocol Fee</span>
-                  <span style={{ fontFamily: "monospace" }}>
-                    {formatFortUnits(currentConsent.feeBaseUnits, 6)} FORT
-                  </span>
-                </div>
-                <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                  <span style={{ color: "var(--muted)" }}>Dry-Run Simulation</span>
-                  <span
-                    style={{
-                      fontWeight: 600,
-                      color: currentConsent.simLoading
-                        ? "var(--muted)"
-                        : currentConsent.simResult?.ok
-                          ? "var(--success)"
-                          : "#d97706",
-                    }}
-                  >
-                    {currentConsent.simLoading
-                      ? "Simulating…"
-                      : currentConsent.simResult?.ok
-                        ? "✓ Passed"
-                        : `⚠ ${currentConsent.simResult?.error || "Simulation warning"}`}
-                  </span>
+                <div style={{ color: "var(--text-muted)", fontSize: "12px", marginTop: 2 }}>
+                  {viewSession &&
+                    `View Oracle (${Math.max(1, Math.ceil((viewSession.grant.expiresAtMs - Date.now()) / 60_000))}m left, ${viewSession.decryptedCount} notes)`}
+                  {viewSession && writeSession ? " · " : ""}
+                  {writeSession && `Write Bridge (${writeSession.submittedCount} sent)`}
                 </div>
               </div>
+              <button
+                type="button"
+                className="hp-btn-danger"
+                style={{ padding: "6px 11px", fontSize: "12px", flexShrink: 0 }}
+                onClick={() => {
+                  setViewSession(null);
+                  setWriteSession(null);
+                  setLastLog("All Fortscan sessions revoked locally.");
+                }}
+              >
+                Revoke All
+              </button>
             </div>
           )}
 
-          {statusError && (
+          {/* Account Selector Card */}
+          {fortAccounts.length > 1 && onSelectAccount && (
             <div
-              className="hp-alert"
+              className="hp-wallet-card"
               style={{
-                marginBottom: 12,
-                background: "rgba(220,38,38,0.1)",
-                borderColor: "rgba(220,38,38,0.35)",
-                color: "#dc2626",
-                fontSize: "0.78rem",
+                padding: "12px 14px",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
               }}
             >
-              {statusError}
+              <label
+                htmlFor="hp-bridge-acct-select"
+                style={{ fontSize: "12.5px", fontWeight: 600, color: "var(--text-muted)", whiteSpace: "nowrap" }}
+              >
+                Active Account
+              </label>
+              <select
+                id="hp-bridge-acct-select"
+                className="hp-select"
+                value={activeAccount.id}
+                onChange={(e) => onSelectAccount(e.target.value)}
+                style={{ width: "auto", maxWidth: 260, padding: "7px 32px 7px 11px", fontSize: "13px" }}
+              >
+                {fortAccounts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.label} ({a.fortitude!.address.slice(0, 10)}…{a.fortitude!.address.slice(-4)})
+                  </option>
+                ))}
+              </select>
             </div>
           )}
 
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-            <button
-              className="hp-btn secondary"
-              disabled={busy}
-              onClick={handleRejectConsent}
-              style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6 }}
-            >
-              <X size={15} /> Reject
-            </button>
-            <button
-              className="hp-btn primary"
-              disabled={busy}
-              onClick={() => void handleApproveConsent()}
-              style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6 }}
-            >
-              <Check size={15} />
-              {busy
-                ? currentConsent.kind === "write_call"
-                  ? "Proving STARK…"
-                  : "Approving…"
-                : currentConsent.kind === "write_call"
-                  ? "Prove & Submit"
-                  : "Approve"}
-            </button>
-          </div>
-        </div>
-      ) : (
-        <div
-          className="hp-card"
-          style={{ width: "100%", maxWidth: 440, padding: 18, textAlign: "center" }}
-        >
-          <ShieldCheck size={28} color="var(--success)" style={{ margin: "0 auto 10px" }} />
-          <div style={{ fontWeight: 700, fontSize: "0.94rem", marginBottom: 6 }}>
-            {viewSession || writeSession
-              ? "Honeypot Bridge Active"
-              : "Connected to Fortscan"}
-          </div>
-          <p style={{ margin: "0 0 12px", fontSize: "0.8rem", color: "var(--muted)", lineHeight: 1.5 }}>
-            Keep this window open in the background while using{" "}
-            <strong>{new URL(parentOrigin).host}</strong>. Your viewing key and spend key stay
-            exclusively inside Honeypot.
-          </p>
-          {lastLog && (
-            <div
-              style={{
-                fontSize: "0.75rem",
-                padding: "8px 10px",
-                borderRadius: 8,
-                background: "var(--surface-2, rgba(128,128,128,0.08))",
-                color: "var(--muted)",
-                fontFamily: "monospace",
-              }}
-            >
-              {lastLog}
+          {/* Active Consent / Per-Tx Confirmation Card */}
+          {currentConsent ? (
+            <div className="hp-wallet-card" style={{ padding: 20 }}>
+              <div style={{ display: "flex", alignItems: "flex-start", gap: 12, marginBottom: 14 }}>
+                <div
+                  style={{
+                    width: 38,
+                    height: 38,
+                    borderRadius: 10,
+                    background: "var(--bg-surface-soft)",
+                    border: "1px solid var(--border)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    flexShrink: 0,
+                    color: "var(--fortitude)",
+                  }}
+                >
+                  {currentConsent.kind === "view_session" && <Eye size={19} />}
+                  {currentConsent.kind === "write_session" && <KeyRound size={19} />}
+                  {currentConsent.kind === "write_call" && <Shield size={19} />}
+                  {currentConsent.kind === "audit_receipt" && <ShieldCheck size={19} />}
+                </div>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 700, fontSize: "15.5px", lineHeight: 1.25, color: "var(--text)" }}>
+                    {currentConsent.kind === "view_session" && "Approve Read-Only View Session"}
+                    {currentConsent.kind === "write_session" && "Approve Contract Write Bridge"}
+                    {currentConsent.kind === "write_call" && "Confirm Shielded Contract Write"}
+                    {currentConsent.kind === "audit_receipt" && "Export Single-Note Audit Receipt"}
+                  </div>
+                  <div style={{ fontSize: "12.5px", color: "var(--text-muted)", marginTop: 3 }}>
+                    Requested by <strong style={{ color: "var(--text)" }}>{parentOrigin}</strong>
+                  </div>
+                </div>
+              </div>
+
+              {currentConsent.kind === "view_session" && (
+                <div className="hp-card-box" style={{ marginBottom: 16 }}>
+                  <p style={{ margin: "0 0 12px", fontSize: "13px", lineHeight: 1.5, color: "var(--text)" }}>
+                    Allows <strong>{parentHost}</strong> to request local trial-decryption of shielded
+                    notes using your <strong>ML-KEM-768 viewing key only</strong> inside Honeypot.
+                  </p>
+                  <ul className="hp-bridge-list">
+                    <li>
+                      <ShieldCheck size={15} color="var(--success)" style={{ flexShrink: 0, marginTop: 2 }} />
+                      <span>
+                        Zero spend access — <code>spend_sk</code> is never touched
+                      </span>
+                    </li>
+                    <li>
+                      <ShieldCheck size={15} color="var(--success)" style={{ flexShrink: 0, marginTop: 2 }} />
+                      <span>
+                        Auto-expires in{" "}
+                        <strong style={{ color: "var(--text)" }}>
+                          {Math.round(currentConsent.ttlSeconds / 60)} minutes
+                        </strong>
+                      </span>
+                    </li>
+                    <li>
+                      <ShieldCheck size={15} color="var(--success)" style={{ flexShrink: 0, marginTop: 2 }} />
+                      <span>Hard cap of 64 notes per request; blinding factors are stripped</span>
+                    </li>
+                    <li>
+                      <ShieldCheck size={15} color="var(--success)" style={{ flexShrink: 0, marginTop: 2 }} />
+                      <span>Revoke anytime with one click</span>
+                    </li>
+                  </ul>
+                </div>
+              )}
+
+              {currentConsent.kind === "write_session" && (
+                <div className="hp-card-box" style={{ marginBottom: 16 }}>
+                  <p style={{ margin: "0 0 12px", fontSize: "13px", lineHeight: 1.5, color: "var(--text)" }}>
+                    Allows <strong>{parentHost}</strong> to propose smart-contract write calls on
+                    Fortitude Chain <strong>{currentConsent.chainId}</strong>.
+                  </p>
+                  <ul className="hp-bridge-list">
+                    <li>
+                      <ShieldCheck size={15} color="var(--success)" style={{ flexShrink: 0, marginTop: 2 }} />
+                      <span>Every transaction requires your explicit review &amp; approval here</span>
+                    </li>
+                    <li>
+                      <ShieldCheck size={15} color="var(--success)" style={{ flexShrink: 0, marginTop: 2 }} />
+                      <span>
+                        Your <code>spend_sk</code> never leaves Honeypot
+                      </span>
+                    </li>
+                    <li>
+                      <ShieldCheck size={15} color="var(--success)" style={{ flexShrink: 0, marginTop: 2 }} />
+                      <span>Dry-run simulation &amp; exact fees shown before proving</span>
+                    </li>
+                  </ul>
+                </div>
+              )}
+
+              {currentConsent.kind === "audit_receipt" && (
+                <div className="hp-card-box" style={{ marginBottom: 16 }}>
+                  <p style={{ margin: 0, fontSize: "13px", lineHeight: 1.55, color: "var(--text-muted)" }}>
+                    Export a cryptographic opening for{" "}
+                    <strong style={{ color: "var(--text)" }}>
+                      output #{currentConsent.outputIndex} in block #
+                      {currentConsent.blockHeight.toLocaleString()}
+                    </strong>
+                    ? Only this single note&apos;s blinding factor is exported; your viewing key
+                    remains private inside Honeypot.
+                  </p>
+                </div>
+              )}
+
+              {currentConsent.kind === "write_call" && (
+                <div className="hp-card-box" style={{ marginBottom: 16, display: "grid", gap: 8, fontSize: "13px" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                    <span style={{ color: "var(--text-muted)" }}>Contract</span>
+                    <code style={{ fontFamily: "var(--font-mono)", fontSize: "12px", color: "var(--text)" }}>
+                      {currentConsent.call.contractAddress.slice(0, 14)}…
+                      {currentConsent.call.contractAddress.slice(-6)}
+                    </code>
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                    <span style={{ color: "var(--text-muted)" }}>Method</span>
+                    <strong style={{ fontFamily: "var(--font-mono)", fontSize: "12px", color: "var(--text)" }}>
+                      {currentConsent.call.methodSignature}
+                    </strong>
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                    <span style={{ color: "var(--text-muted)" }}>Attached FORT</span>
+                    <span style={{ fontFamily: "var(--font-mono)", fontSize: "12.5px" }}>
+                      {formatFortUnits(currentConsent.attachedBaseUnits, 6)} FORT
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                    <span style={{ color: "var(--text-muted)" }}>Protocol Fee</span>
+                    <span style={{ fontFamily: "var(--font-mono)", fontSize: "12.5px" }}>
+                      {formatFortUnits(currentConsent.feeBaseUnits, 6)} FORT
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                    <span style={{ color: "var(--text-muted)" }}>Dry-Run Simulation</span>
+                    <span
+                      style={{
+                        fontWeight: 600,
+                        fontSize: "12.5px",
+                        color: currentConsent.simLoading
+                          ? "var(--text-muted)"
+                          : currentConsent.simResult?.ok
+                            ? "var(--success)"
+                            : "var(--danger)",
+                      }}
+                    >
+                      {currentConsent.simLoading
+                        ? "Simulating…"
+                        : currentConsent.simResult?.ok
+                          ? "✓ Passed"
+                          : `⚠ ${currentConsent.simResult?.error || "Simulation warning"}`}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {statusError && (
+                <div className="hp-alert error" style={{ fontSize: "12.5px" }}>
+                  {statusError}
+                </div>
+              )}
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <button
+                  type="button"
+                  className="hp-btn-secondary"
+                  disabled={busy}
+                  onClick={handleRejectConsent}
+                >
+                  <X size={15} /> Reject
+                </button>
+                <button
+                  type="button"
+                  className="hp-btn-primary"
+                  disabled={busy}
+                  onClick={() => void handleApproveConsent()}
+                >
+                  <Check size={15} />
+                  {busy
+                    ? currentConsent.kind === "write_call"
+                      ? "Proving STARK…"
+                      : "Approving…"
+                    : currentConsent.kind === "write_call"
+                      ? "Prove & Submit"
+                      : "Approve"}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="hp-wallet-card" style={{ padding: 24, textAlign: "center" }}>
+              <div
+                style={{
+                  width: 48,
+                  height: 48,
+                  borderRadius: 12,
+                  background: "var(--bg-surface-soft)",
+                  border: "1px solid var(--border)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  margin: "0 auto 12px",
+                  color: "var(--success)",
+                }}
+              >
+                <ShieldCheck size={24} />
+              </div>
+              <div style={{ fontWeight: 700, fontSize: "15.5px", marginBottom: 6, color: "var(--text)" }}>
+                {viewSession || writeSession
+                  ? "Honeypot Bridge Active"
+                  : `Connected to ${parentHost}`}
+              </div>
+              <p style={{ margin: "0 0 14px", fontSize: "13px", color: "var(--text-muted)", lineHeight: 1.55 }}>
+                Keep this window open in the background while using{" "}
+                <strong style={{ color: "var(--text)" }}>{parentHost}</strong>. Your viewing key and
+                spend key stay exclusively inside Honeypot.
+              </p>
+              {lastLog && (
+                <div
+                  className="hp-card-box"
+                  style={{
+                    marginBottom: 0,
+                    fontSize: "12px",
+                    padding: "9px 11px",
+                    color: "var(--text-muted)",
+                    fontFamily: "var(--font-mono)",
+                    wordBreak: "break-word",
+                  }}
+                >
+                  {lastLog}
+                </div>
+              )}
             </div>
           )}
         </div>
-      )}
+      </main>
     </div>
   );
 };
