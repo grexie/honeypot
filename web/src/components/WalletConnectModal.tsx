@@ -4,10 +4,12 @@ import { bytesToHex, hexToBytes, type DerivedWalletAccount } from "../crypto/bip
 import { formatTokenBalance } from "../crypto/evm";
 import { decodeEvmCalldata, decodeFrc20Calldata } from "../services/calldataDecoders";
 import {
-  decodePermitCallbackPreview,
-  extractCrossContractTagTargets,
-  inspectL2RequestForSpendAuthority,
-} from "../services/l2Prover";
+  tryParseScopedPermitRequest,
+  tryParseShieldedL2ActionRequest,
+  type NormalizedActionRequest,
+  type NormalizedScopedPermitRequest,
+} from "../services/actionIntentParser";
+import { decodePermitCallbackPreview } from "../services/l2Prover";
 import {
   normalizeShieldedBalanceRequests,
   shieldedBalanceConsentKey,
@@ -355,8 +357,8 @@ interface WcRequestModalProps {
   initialGrantedBalanceKeys?: string[];
   onConfirm: (options?: {
     consentedBalanceKeys?: string[];
-    allowGlobalSpendSk?: boolean;
-    allowedScopedTagContracts?: string[];
+    normalizedAction?: NormalizedActionRequest;
+    normalizedPermit?: NormalizedScopedPermitRequest;
   }) => Promise<void>;
   onReject: () => Promise<void>;
 }
@@ -466,35 +468,16 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
     }
     return init;
   });
-  const permitReqObj =
-    isFortScopedPermit && request.params[0] && typeof request.params[0] === "object"
-      ? (request.params[0] as Record<string, unknown>)
-      : null;
-  const proveL2ReqObj =
-    isFortProveL2 && request.params[0] && typeof request.params[0] === "object"
-      ? (request.params[0] as Record<string, unknown>)
-      : null;
-  const proveL2ActionType = proveL2ReqObj
-    ? String(proveL2ReqObj.action_type ?? proveL2ReqObj.actionType ?? "")
-    : "";
-  const proveL2Params = proveL2ReqObj
-    ? ((proveL2ReqObj.params ?? {}) as Record<string, any>)
+  const parsedPermit = isFortScopedPermit
+    ? tryParseScopedPermitRequest(request.params[0], { defaultSubmit: false })
     : null;
-  const proveL2AuthCheck =
-    isFortProveL2 && proveL2Params ? inspectL2RequestForSpendAuthority(proveL2Params) : null;
-  const proveL2CrossTagTargets =
-    isFortProveL2 && proveL2ActionType === "verified_l2_call" && proveL2Params && proveL2ReqObj
-      ? extractCrossContractTagTargets(
-          proveL2Params,
-          String(proveL2ReqObj.contract_address ?? proveL2ReqObj.contractAddress ?? "")
-        )
-      : [];
-  const [globalSpendSkConfirmed, setGlobalSpendSkConfirmed] = useState(false);
-  const [consentedCrossTags, setConsentedCrossTags] = useState<Record<string, boolean>>({});
-  const requiresGlobalSpendSkConsent = Boolean(
-    isFortProveL2 && proveL2ActionType === "verified_l2_call" && proveL2AuthCheck?.usesGlobalSpendSk
+  const parsedL2Action = isFortProveL2
+    ? tryParseShieldedL2ActionRequest(request.params[0])
+    : null;
+  const invalidCanonicalRequest = Boolean(
+    (isFortScopedPermit && parsedPermit && !parsedPermit.ok) ||
+      (isFortProveL2 && parsedL2Action && !parsedL2Action.ok)
   );
-  const missingCrossTagConsent = proveL2CrossTagTargets.some((t) => !consentedCrossTags[t]);
   const evmTxObj =
     isEvmSendTx && request.params[0] && typeof request.params[0] === "object"
       ? (request.params[0] as Record<string, unknown>)
@@ -746,58 +729,61 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
             </div>
           )}
 
-          {isFortScopedPermit && permitReqObj && (
-            <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
-              <div className="hp-label">FRC-2634 Scoped Cross-Contract Permit</div>
-              {typeof permitReqObj.description === "string" && permitReqObj.description && (
-                <div className="hp-muted" style={{ marginBottom: 6 }}>
-                  {permitReqObj.description}
+          {isFortScopedPermit && parsedPermit && !parsedPermit.ok && (
+            <div className="hp-alert error" style={{ fontSize: "0.76rem" }}>
+              <AlertTriangle size={13} style={{ display: "inline", marginRight: 5 }} />
+              <strong>Rejected Scoped Permit Request:</strong> {parsedPermit.error}
+            </div>
+          )}
+
+          {isFortScopedPermit && parsedPermit && parsedPermit.ok && (() => {
+            const p = parsedPermit.value;
+            const cbPreview = p.callbackDataHex
+              ? decodePermitCallbackPreview(p.callbackDataHex)
+              : null;
+            return (
+              <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
+                <div className="hp-label">FRC-2634 Scoped Cross-Contract Permit</div>
+                {p.description && (
+                  <div className="hp-muted" style={{ marginBottom: 6 }}>
+                    {p.description}
+                  </div>
+                )}
+                <div className="hp-row" style={{ marginBottom: 4 }}>
+                  <span className="hp-muted">Token</span>
+                  <span className="hp-mono" style={{ maxWidth: 230, overflow: "hidden", textOverflow: "ellipsis" }}>
+                    {p.tokenAddress}
+                  </span>
                 </div>
-              )}
-              <div className="hp-row" style={{ marginBottom: 4 }}>
-                <span className="hp-muted">Token</span>
-                <span className="hp-mono" style={{ maxWidth: 230, overflow: "hidden", textOverflow: "ellipsis" }}>
-                  {String(permitReqObj.token_address ?? permitReqObj.tokenAddress ?? "missing")}
-                </span>
-              </div>
-              <div className="hp-row" style={{ marginBottom: 4 }}>
-                <span className="hp-muted">Spender</span>
-                <span className="hp-mono" style={{ maxWidth: 230, overflow: "hidden", textOverflow: "ellipsis" }}>
-                  {String(permitReqObj.spender_address ?? permitReqObj.spenderAddress ?? "missing")}
-                </span>
-              </div>
-              <div className="hp-row" style={{ marginBottom: 4 }}>
-                <span className="hp-muted">Max Amount (raw)</span>
-                <span className="hp-mono" style={{ fontWeight: 700 }}>
-                  {String(permitReqObj.max_amount ?? permitReqObj.maxAmount ?? "0")}
-                </span>
-              </div>
-              {permitReqObj.amount !== undefined && (
+                <div className="hp-row" style={{ marginBottom: 4 }}>
+                  <span className="hp-muted">Spender</span>
+                  <span className="hp-mono" style={{ maxWidth: 230, overflow: "hidden", textOverflow: "ellipsis" }}>
+                    {p.spenderAddress}
+                  </span>
+                </div>
+                <div className="hp-row" style={{ marginBottom: 4 }}>
+                  <span className="hp-muted">Max Amount (raw)</span>
+                  <span className="hp-mono" style={{ fontWeight: 700 }}>
+                    {p.maxAmount.toString()}
+                  </span>
+                </div>
                 <div className="hp-row" style={{ marginBottom: 4 }}>
                   <span className="hp-muted">Exact Amount (raw)</span>
-                  <span className="hp-mono">{String(permitReqObj.amount)}</span>
+                  <span className="hp-mono">{p.amount.toString()}</span>
                 </div>
-              )}
-              <div className="hp-row" style={{ marginBottom: 4 }}>
-                <span className="hp-muted">Expires</span>
-                <span className="hp-mono">
-                  {permitReqObj.expiry_ms ?? permitReqObj.expiryMs
-                    ? new Date(Number(permitReqObj.expiry_ms ?? permitReqObj.expiryMs)).toLocaleString()
-                    : "default (+30 min)"}
-                </span>
-              </div>
-              <div className="hp-row" style={{ marginBottom: 6 }}>
-                <span className="hp-muted">Execution</span>
-                <span className="hp-badge green">
-                  {permitReqObj.submit === true ? "Prove & Submit On-Chain" : "Sign Permit Locally"}
-                </span>
-              </div>
-              {(() => {
-                const cbPreview = decodePermitCallbackPreview(
-                  String(permitReqObj.callback_data_hex ?? permitReqObj.callbackDataHex ?? "")
-                );
-                if (!cbPreview) return null;
-                return (
+                <div className="hp-row" style={{ marginBottom: 4 }}>
+                  <span className="hp-muted">Expires</span>
+                  <span className="hp-mono">
+                    {p.expiryMs ? new Date(p.expiryMs).toLocaleString() : "default (+30 min)"}
+                  </span>
+                </div>
+                <div className="hp-row" style={{ marginBottom: 6 }}>
+                  <span className="hp-muted">Execution</span>
+                  <span className="hp-badge green">
+                    {p.submit ? "Prove & Submit On-Chain" : "Sign Permit Locally"}
+                  </span>
+                </div>
+                {cbPreview && (
                   <div
                     style={{
                       marginBottom: 8,
@@ -849,10 +835,8 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                       </div>
                     </details>
                   </div>
-                );
-              })()}
-              {Array.isArray(permitReqObj.derived_slots ?? permitReqObj.derivedSlots) &&
-                ((permitReqObj.derived_slots ?? permitReqObj.derivedSlots) as any[]).length > 0 && (
+                )}
+                {p.derivedSlots && p.derivedSlots.length > 0 && (
                   <div
                     style={{
                       marginBottom: 8,
@@ -864,9 +848,9 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                     }}
                   >
                     <div style={{ fontWeight: 700, marginBottom: 3 }}>
-                      Callback Derived Claim / Tag Slots ({((permitReqObj.derived_slots ?? permitReqObj.derivedSlots) as any[]).length})
+                      Callback Derived Claim / Tag Slots ({p.derivedSlots.length})
                     </div>
-                    {((permitReqObj.derived_slots ?? permitReqObj.derivedSlots) as any[]).map((s, idx) => (
+                    {(p.derivedSlots as any[]).map((s, idx) => (
                       <div key={idx} className="hp-mono" style={{ wordBreak: "break-all" }}>
                         offset {String(s.byte_offset)}:{" "}
                         {s.claim
@@ -876,8 +860,7 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                     ))}
                   </div>
                 )}
-              {Array.isArray(permitReqObj.payout_slots ?? permitReqObj.payoutSlots) &&
-                ((permitReqObj.payout_slots ?? permitReqObj.payoutSlots) as any[]).length > 0 && (
+                {p.payoutSlots && p.payoutSlots.length > 0 && (
                   <div
                     style={{
                       marginBottom: 8,
@@ -889,22 +872,23 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                     }}
                   >
                     <div style={{ fontWeight: 700, marginBottom: 3 }}>
-                      Callback Native FORT Payout Slots ({((permitReqObj.payout_slots ?? permitReqObj.payoutSlots) as any[]).length})
+                      Callback Native FORT Payout Slots ({p.payoutSlots.length})
                     </div>
-                    {((permitReqObj.payout_slots ?? permitReqObj.payoutSlots) as any[]).map((s, idx) => (
+                    {(p.payoutSlots as any[]).map((s, idx) => (
                       <div key={idx} className="hp-mono" style={{ wordBreak: "break-all" }}>
                         offset {String(s.byte_offset)}: {String(s.amount_base_units ?? "0")} raw &rarr; sealed to your wallet (FIP-115)
                       </div>
                     ))}
                   </div>
                 )}
-              <div className="hp-alert" style={{ marginBottom: 0, fontSize: "0.73rem" }}>
-                <strong>Public FRC-20 Notice:</strong> FRC-20 balances and swap amounts are public.
-                This single-use STARK permit binds token, spender, amount cap, operation, and expiry
-                while keeping your wallet&apos;s spend key in local RAM.
+                <div className="hp-alert" style={{ marginBottom: 0, fontSize: "0.73rem" }}>
+                  <strong>Public FRC-20 Notice:</strong> FRC-20 balances and swap amounts are public.
+                  This single-use STARK permit binds token, spender, amount cap, operation, and expiry
+                  while keeping your wallet&apos;s spend key in local RAM.
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {isFortClaimCommitment && claimCommReqObj && (
             <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
@@ -1001,215 +985,257 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
             </div>
           )}
 
-          {isFortProveL2 && proveL2ReqObj && (
-            <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
-              <div className="hp-label">Verified Shielded L2 Proving Request</div>
-              {typeof proveL2ReqObj.description === "string" && proveL2ReqObj.description && (
-                <div className="hp-muted" style={{ marginBottom: 6 }}>
-                  {proveL2ReqObj.description}
+          {isFortProveL2 && parsedL2Action && !parsedL2Action.ok && (
+            <div className="hp-alert error" style={{ fontSize: "0.76rem" }}>
+              <AlertTriangle size={13} style={{ display: "inline", marginRight: 5 }} />
+              <strong>Rejected Shielded L2 Request:</strong> {parsedL2Action.error}
+            </div>
+          )}
+
+          {isFortProveL2 && parsedL2Action && parsedL2Action.ok && (() => {
+            const act = parsedL2Action.value;
+            const pubEntries: Array<[string, string]> =
+              act.actionType === "verified_l2_call"
+                ? [
+                    ...Object.entries(act.args ?? {}).map(([k, v]): [string, string] => [
+                      `arg.${k}`,
+                      String(v),
+                    ]),
+                    ...Object.entries(act.publicU128s ?? {}).map(([k, v]): [string, string] => [
+                      k,
+                      String(v),
+                    ]),
+                    ...Object.entries(act.publicU64s ?? {}).map(([k, v]): [string, string] => [
+                      k,
+                      String(v),
+                    ]),
+                    ...Object.entries(act.publicBytes32 ?? {}).map(([k, v]): [string, string] => [
+                      k,
+                      String(v),
+                    ]),
+                  ]
+                : [];
+            return (
+              <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
+                <div className="hp-label">Verified Shielded L2 Proving Request</div>
+                {act.description && (
+                  <div className="hp-muted" style={{ marginBottom: 6 }}>
+                    {act.description}
+                  </div>
+                )}
+                <div className="hp-row" style={{ marginBottom: 4 }}>
+                  <span className="hp-muted">Action Type</span>
+                  <span className="hp-badge purple">{act.actionType}</span>
                 </div>
-              )}
-              <div className="hp-row" style={{ marginBottom: 4 }}>
-                <span className="hp-muted">Action Type</span>
-                <span className="hp-badge purple">
-                  {String(proveL2ReqObj.action_type ?? proveL2ReqObj.actionType ?? "unknown")}
-                </span>
-              </div>
-              <div style={{ marginBottom: 4 }}>
-                <div className="hp-muted">Contract</div>
-                <div className="hp-mono" style={{ wordBreak: "break-all", marginTop: 1 }}>
-                  {String(proveL2ReqObj.contract_address ?? proveL2ReqObj.contractAddress ?? "missing")}
+                <div style={{ marginBottom: 4 }}>
+                  <div className="hp-muted">Contract</div>
+                  <div className="hp-mono" style={{ wordBreak: "break-all", marginTop: 1 }}>
+                    {act.contractAddress}
+                  </div>
                 </div>
-              </div>
-              {(() => {
-                const actionType = String(proveL2ReqObj.action_type ?? proveL2ReqObj.actionType ?? "");
-                const sp = (proveL2ReqObj.params ?? {}) as Record<string, any>;
-                const fnName = sp.function_name ?? sp.functionName;
-                const pubs = (sp.public_bytes32 ?? sp.publicBytes32 ?? {}) as Record<string, string>;
-                const pubU128 = (sp.public_u128s ?? sp.publicU128s ?? {}) as Record<string, string>;
-                const pubU64 = (sp.public_u64s ?? sp.publicU64s ?? {}) as Record<string, string | number>;
-                const abiArgs = (sp.args ?? {}) as Record<string, unknown>;
-                const authCheck = inspectL2RequestForSpendAuthority(sp);
-                const pubEntries: Array<[string, string]> = [
-                  ...Object.entries(abiArgs).map(([k, v]): [string, string] => [`arg.${k}`, String(v)]),
-                  ...Object.entries(pubU128).map(([k, v]): [string, string] => [k, String(v)]),
-                  ...Object.entries(pubU64).map(([k, v]): [string, string] => [k, String(v)]),
-                  ...Object.entries(pubs).map(([k, v]): [string, string] => [k, String(v)]),
-                ];
-                return (
-                  <>
-                    {actionType === "frc34_mint" && (
-                      <div style={{ marginBottom: 6 }}>
-                        {sp.amount_base_units && (
-                          <div className="hp-row" style={{ marginBottom: 3 }}>
-                            <span className="hp-muted">Mint Amount (raw)</span>
-                            <span className="hp-mono" style={{ fontWeight: 700 }}>{String(sp.amount_base_units)}</span>
-                          </div>
-                        )}
-                        <div className="hp-row" style={{ marginBottom: 3 }}>
-                          <span className="hp-muted">Recipient</span>
-                          <span className="hp-mono">{sp.recipient ? String(sp.recipient) : "Self (this wallet)"}</span>
-                        </div>
-                        {sp.testnet_minter_seed_hex && (
-                          <div className="hp-alert" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.71rem" }}>
-                            Testnet-only public minter seed supplied (enforced chain 4314 only).
-                          </div>
-                        )}
-                      </div>
-                    )}
-                    {(actionType === "fortswap_claim_to_vault_note" ||
-                      actionType === "fortswap_redeem_claim") && (
-                      <div style={{ marginBottom: 6 }}>
-                        <div className="hp-row" style={{ marginBottom: 3 }}>
-                          <span className="hp-muted">Claim Label</span>
-                          <span className="hp-mono" style={{ fontWeight: 700 }}>{String(sp.claim_label ?? sp.claimLabel ?? "")}</span>
-                        </div>
-                        {actionType === "fortswap_redeem_claim" && (
-                          <div className="hp-muted" style={{ fontSize: "0.71rem" }}>
-                            Single-approval resumable exit: Vault Claim &rarr; Vault Note &rarr; Withdraw (and FRC-34 Escrow Claim if needed), using ephemeral callers.
-                          </div>
-                        )}
-                      </div>
-                    )}
-                    {actionType === "frc34_transfer" && (
-                      <div style={{ marginBottom: 6 }}>
-                        <div className="hp-row" style={{ marginBottom: 3 }}>
-                          <span className="hp-muted">Transfer Amount (raw)</span>
-                          <span className="hp-mono" style={{ fontWeight: 700 }}>
-                            {String(sp.amount_base_units ?? sp.amountBaseUnits ?? "0")}
-                          </span>
-                        </div>
-                        <div style={{ marginBottom: 3 }}>
-                          <div className="hp-muted">Recipient</div>
-                          <div className="hp-mono" style={{ wordBreak: "break-all" }}>
-                            {String(sp.recipient ?? sp.recipient_shielded_address ?? "missing")}
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                    {actionType === "frc34_deposit_to_escrow" && (
-                      <div style={{ marginBottom: 6 }}>
-                        <div className="hp-row" style={{ marginBottom: 3 }}>
-                          <span className="hp-muted">Deposit Amount (raw)</span>
-                          <span className="hp-mono" style={{ fontWeight: 700 }}>
-                            {String(sp.amount_base_units ?? sp.amountBaseUnits ?? "0")}
-                          </span>
-                        </div>
-                        <div style={{ marginBottom: 3 }}>
-                          <div className="hp-muted">Target Escrow Contract</div>
-                          <div className="hp-mono" style={{ wordBreak: "break-all" }}>
-                            {String(sp.target_contract ?? sp.targetContract ?? "missing")}
-                          </div>
-                        </div>
-                        {(sp.deposit_commitment_hex ?? sp.depositCommitmentHex) && (
-                          <div style={{ marginBottom: 3 }}>
-                            <div className="hp-muted">Deposit Commitment</div>
-                            <div className="hp-mono" style={{ wordBreak: "break-all" }}>
-                              {String(sp.deposit_commitment_hex ?? sp.depositCommitmentHex)}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                    {actionType === "frc34_claim_from_escrow" && (
-                      <div style={{ marginBottom: 6 }}>
-                        <div className="hp-row" style={{ marginBottom: 3 }}>
-                          <span className="hp-muted">Claim Amount (raw)</span>
-                          <span className="hp-mono" style={{ fontWeight: 700 }}>
-                            {String(sp.amount_base_units ?? sp.amountBaseUnits ?? "0")}
-                          </span>
-                        </div>
-                        <div className="hp-row" style={{ marginBottom: 3 }}>
-                          <span className="hp-muted">Claim Label</span>
-                          <span className="hp-mono" style={{ fontWeight: 700 }}>
-                            {String(sp.claim_label ?? sp.claimLabel ?? "missing")}
-                          </span>
-                        </div>
-                        {(sp.claim_nonce_hex ?? sp.claimNonceHex) && (
-                          <div style={{ marginBottom: 3 }}>
-                            <div className="hp-muted">Claim Nonce</div>
-                            <div className="hp-mono" style={{ wordBreak: "break-all" }}>
-                              {String(sp.claim_nonce_hex ?? sp.claimNonceHex)}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                    {actionType === "fortswap_vault_withdraw" && (
-                      <div style={{ marginBottom: 6 }}>
-                        <div className="hp-mono" style={{ fontSize: "0.71rem", wordBreak: "break-all" }}>
-                          Asset: {String(sp.asset ?? "")}
-                        </div>
-                        <div className="hp-row" style={{ marginTop: 3 }}>
-                          <span className="hp-muted">Amount (raw)</span>
-                          <span className="hp-mono" style={{ fontWeight: 700 }}>{String(sp.amount_base_units ?? "")}</span>
-                        </div>
-                        <div className="hp-row" style={{ marginTop: 3 }}>
-                          <span className="hp-muted">Auto-Settle FRC-34</span>
-                          <span className="hp-mono">{sp.settle_to_wallet ? "Yes (2nd tx)" : "No"}</span>
-                        </div>
-                        {(sp.recipient_or_claim_hex ?? sp.recipientOrClaimHex) && (
-                          <div className="hp-alert error" style={{ marginTop: 6, marginBottom: 0, fontSize: "0.72rem" }}>
-                            <AlertTriangle size={12} style={{ display: "inline", marginRight: 5 }} />
-                            <strong>EXTERNAL RECIPIENT OVERRIDE:</strong> This withdrawal directs funds to{" "}
-                            <span className="hp-mono" style={{ wordBreak: "break-all" }}>
-                              {String(sp.recipient_or_claim_hex ?? sp.recipientOrClaimHex)}
-                            </span>{" "}
-                            instead of your own wallet tag/claim!
-                          </div>
-                        )}
-                      </div>
-                    )}
-                    {(() => {
-                      const rawAttached = sp.attached_value_base_units ?? sp.attachedValueBaseUnits;
-                      if (!rawAttached || String(rawAttached) === "0") return null;
-                      let fmt = String(rawAttached);
-                      try {
-                        fmt = `${formatTokenBalance(BigInt(fmt), 18, 6)} FORT (${fmt} raw)`;
-                      } catch {}
-                      return (
-                        <div className="hp-alert error" style={{ marginBottom: 6, fontSize: "0.72rem" }}>
-                          <strong>Attached Native FORT Value:</strong> <span className="hp-mono">{fmt}</span>
-                        </div>
-                      );
-                    })()}
-                    {typeof (sp.calldata_prefix_hex ?? sp.calldataPrefixHex) === "string" &&
-                      String(sp.calldata_prefix_hex ?? sp.calldataPrefixHex).trim().length > 0 && (
-                        <div style={{ marginBottom: 6, fontSize: "0.71rem" }}>
-                          <div className="hp-muted">Raw Calldata Prefix Hex</div>
-                          <div
-                            className="hp-mono"
-                            style={{
-                              marginTop: 3,
-                              padding: "6px 8px",
-                              borderRadius: 6,
-                              background: "rgba(147, 64, 255, 0.06)",
-                              wordBreak: "break-all",
-                              maxHeight: 110,
-                              overflowY: "auto",
-                            }}
-                          >
-                            {String(sp.calldata_prefix_hex ?? sp.calldataPrefixHex)}
-                          </div>
-                        </div>
-                      )}
-                    {fnName && (
-                      <div className="hp-row" style={{ marginBottom: 4 }}>
-                        <span className="hp-muted">Circuit Function</span>
-                        <span className="hp-mono" style={{ fontWeight: 700 }}>{String(fnName)}</span>
-                      </div>
-                    )}
-                    {actionType === "verified_l2_call" && (
-                      <div className="hp-row" style={{ marginBottom: 4 }}>
-                        <span className="hp-muted">Caller Identity</span>
-                        <span className="hp-mono">
-                          {sp.scoped === false ? "Ephemeral (unscoped)" : "Scoped contract tag"}
+
+                {act.actionType === "frc34_mint" && (
+                  <div style={{ marginBottom: 6 }}>
+                    {act.amount !== null && (
+                      <div className="hp-row" style={{ marginBottom: 3 }}>
+                        <span className="hp-muted">Mint Amount (raw)</span>
+                        <span className="hp-mono" style={{ fontWeight: 700 }}>
+                          {act.amount.toString()}
                         </span>
                       </div>
                     )}
+                    <div className="hp-row" style={{ marginBottom: 3 }}>
+                      <span className="hp-muted">Recipient</span>
+                      <span className="hp-mono" style={{ wordBreak: "break-all" }}>
+                        {act.recipient ?? "Self (this wallet)"}
+                      </span>
+                    </div>
+                    {act.testnetMinterSeedHex && (
+                      <div className="hp-alert" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.71rem" }}>
+                        Testnet-only public minter seed supplied (enforced chain 4314 only).
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {(act.actionType === "fortswap_claim_to_vault_note" ||
+                  act.actionType === "fortswap_redeem_claim") && (
+                  <div style={{ marginBottom: 6 }}>
+                    <div style={{ marginBottom: 3 }}>
+                      <div className="hp-muted">From Pool</div>
+                      <div className="hp-mono" style={{ wordBreak: "break-all" }}>
+                        {act.fromPool}
+                      </div>
+                    </div>
+                    {act.claimLabel && (
+                      <div className="hp-row" style={{ marginBottom: 3 }}>
+                        <span className="hp-muted">Claim Label</span>
+                        <span className="hp-mono" style={{ fontWeight: 700 }}>
+                          {act.claimLabel}
+                        </span>
+                      </div>
+                    )}
+                    {act.actionType === "fortswap_redeem_claim" && (
+                      <div className="hp-muted" style={{ fontSize: "0.71rem" }}>
+                        Single-approval resumable exit: Vault Claim &rarr; Vault Note &rarr; Withdraw (and FRC-34 Escrow Claim if needed), using ephemeral callers.
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {act.actionType === "frc34_transfer" && (
+                  <div style={{ marginBottom: 6 }}>
+                    <div className="hp-row" style={{ marginBottom: 3 }}>
+                      <span className="hp-muted">Transfer Amount (raw)</span>
+                      <span className="hp-mono" style={{ fontWeight: 700 }}>
+                        {act.amount.toString()}
+                      </span>
+                    </div>
+                    <div style={{ marginBottom: 3 }}>
+                      <div className="hp-muted">Recipient</div>
+                      <div className="hp-mono" style={{ wordBreak: "break-all" }}>
+                        {act.recipient}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {act.actionType === "frc34_deposit_to_escrow" && (
+                  <div style={{ marginBottom: 6 }}>
+                    <div className="hp-row" style={{ marginBottom: 3 }}>
+                      <span className="hp-muted">Deposit Amount (raw)</span>
+                      <span className="hp-mono" style={{ fontWeight: 700 }}>
+                        {act.amount.toString()}
+                      </span>
+                    </div>
+                    <div style={{ marginBottom: 3 }}>
+                      <div className="hp-muted">Target Escrow Contract</div>
+                      <div className="hp-mono" style={{ wordBreak: "break-all" }}>
+                        {act.targetContract}
+                      </div>
+                    </div>
+                    <div style={{ marginBottom: 3 }}>
+                      <div className="hp-muted">Deposit Commitment</div>
+                      <div className="hp-mono" style={{ wordBreak: "break-all" }}>
+                        0x{act.depositCommitmentHex}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {act.actionType === "frc34_claim_from_escrow" && (
+                  <div style={{ marginBottom: 6 }}>
+                    <div style={{ marginBottom: 3 }}>
+                      <div className="hp-muted">From Contract</div>
+                      <div className="hp-mono" style={{ wordBreak: "break-all" }}>
+                        {act.fromContract}
+                      </div>
+                    </div>
+                    {act.amount !== null && (
+                      <div className="hp-row" style={{ marginBottom: 3 }}>
+                        <span className="hp-muted">Claim Amount (raw)</span>
+                        <span className="hp-mono" style={{ fontWeight: 700 }}>
+                          {act.amount.toString()}
+                        </span>
+                      </div>
+                    )}
+                    {act.claimLabel && (
+                      <div className="hp-row" style={{ marginBottom: 3 }}>
+                        <span className="hp-muted">Claim Label</span>
+                        <span className="hp-mono" style={{ fontWeight: 700 }}>
+                          {act.claimLabel}
+                        </span>
+                      </div>
+                    )}
+                    {act.claimNonceHex && (
+                      <div style={{ marginBottom: 3 }}>
+                        <div className="hp-muted">Claim Nonce</div>
+                        <div className="hp-mono" style={{ wordBreak: "break-all" }}>
+                          0x{act.claimNonceHex}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {act.actionType === "fortswap_vault_withdraw" && (
+                  <div style={{ marginBottom: 6 }}>
+                    <div className="hp-mono" style={{ fontSize: "0.71rem", wordBreak: "break-all" }}>
+                      Asset: {act.asset}
+                    </div>
+                    <div className="hp-row" style={{ marginTop: 3 }}>
+                      <span className="hp-muted">Amount (raw)</span>
+                      <span className="hp-mono" style={{ fontWeight: 700 }}>
+                        {act.amount.toString()}
+                      </span>
+                    </div>
+                    <div className="hp-row" style={{ marginTop: 3 }}>
+                      <span className="hp-muted">Auto-Settle FRC-34</span>
+                      <span className="hp-mono">
+                        {act.settleToWallet ? "Yes (2nd tx)" : "No"}
+                      </span>
+                    </div>
+                    {act.recipientOrClaimHex && (
+                      <div className="hp-alert error" style={{ marginTop: 6, marginBottom: 0, fontSize: "0.72rem" }}>
+                        <AlertTriangle size={12} style={{ display: "inline", marginRight: 5 }} />
+                        <strong>EXTERNAL RECIPIENT OVERRIDE:</strong> This withdrawal directs funds to{" "}
+                        <span className="hp-mono" style={{ wordBreak: "break-all" }}>
+                          0x{act.recipientOrClaimHex}
+                        </span>{" "}
+                        instead of your own wallet tag/claim!
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {act.attachedValue > 0n && (
+                  <div className="hp-alert error" style={{ marginBottom: 6, fontSize: "0.72rem" }}>
+                    <strong>Attached Native FORT Value:</strong>{" "}
+                    <span className="hp-mono">
+                      {formatTokenBalance(act.attachedValue, 18, 6)} FORT ({act.attachedValue.toString()} raw)
+                    </span>
+                  </div>
+                )}
+
+                {act.calldata && (
+                  <div style={{ marginBottom: 6, fontSize: "0.71rem" }}>
+                    <div className="hp-muted">Raw Calldata Prefix Hex</div>
+                    <div
+                      className="hp-mono"
+                      style={{
+                        marginTop: 3,
+                        padding: "6px 8px",
+                        borderRadius: 6,
+                        background: "rgba(147, 64, 255, 0.06)",
+                        wordBreak: "break-all",
+                        maxHeight: 110,
+                        overflowY: "auto",
+                      }}
+                    >
+                      {act.calldata}
+                    </div>
+                  </div>
+                )}
+
+                {act.actionType === "verified_l2_call" && (
+                  <>
+                    <div className="hp-row" style={{ marginBottom: 4 }}>
+                      <span className="hp-muted">Circuit Function</span>
+                      <span className="hp-mono" style={{ fontWeight: 700 }}>
+                        {act.functionName}
+                      </span>
+                    </div>
+                    <div className="hp-row" style={{ marginBottom: 4 }}>
+                      <span className="hp-muted">Caller Identity</span>
+                      <span className="hp-mono">
+                        {act.scoped ? "Scoped contract tag" : "Ephemeral (unscoped)"}
+                      </span>
+                    </div>
                     {pubEntries.length > 0 && (
                       <div style={{ marginBottom: 6, fontSize: "0.71rem" }}>
-                        <div className="hp-muted">Full Call &amp; Public Circuit Inputs ({pubEntries.length})</div>
+                        <div className="hp-muted">
+                          Full Call &amp; Public Circuit Inputs ({pubEntries.length})
+                        </div>
                         <div
                           style={{
                             marginTop: 4,
@@ -1231,90 +1257,29 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                         </div>
                       </div>
                     )}
-                    {authCheck.touchesSpendAuthority && (
-                      <div className="hp-alert error" style={{ marginBottom: 6, fontSize: "0.72rem" }}>
+                    {act.spendAuthorityReasons.length > 0 && (
+                      <div className="hp-alert warn" style={{ marginBottom: 6, fontSize: "0.72rem" }}>
                         <AlertTriangle size={12} style={{ display: "inline", marginRight: 5 }} />
-                        <strong>Spend-Key / Secret Authority Warning:</strong> This circuit derives
-                        values from your wallet secrets ({authCheck.reasons.join("; ")}). Derived
-                        public values become visible on-chain. Only approve contracts you trust.
-                        {requiresGlobalSpendSkConsent && (
-                          <label
-                            style={{
-                              display: "flex",
-                              alignItems: "flex-start",
-                              gap: 8,
-                              marginTop: 8,
-                              cursor: "pointer",
-                            }}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={globalSpendSkConfirmed}
-                              onChange={(e) => setGlobalSpendSkConfirmed(e.target.checked)}
-                              style={{ marginTop: 2 }}
-                            />
-                            <span>
-                              I explicitly authorize this contract to prove with my global wallet{" "}
-                              <code>$wallet.spendSk</code> (prefer <code>$wallet.contractSpendSk</code>{" "}
-                              for third-party apps).
-                            </span>
-                          </label>
-                        )}
-                      </div>
-                    )}
-                    {proveL2CrossTagTargets.length > 0 && (
-                      <div className="hp-alert error" style={{ marginBottom: 6, fontSize: "0.72rem" }}>
-                        <div style={{ fontWeight: 700, marginBottom: 4 }}>
-                          Cross-Contract Tag Linking Consent Required
-                        </div>
-                        <div style={{ marginBottom: 6 }}>
-                          This call requests your scoped wallet tag for another contract(s), which
-                          can correlate your activity across contracts. Check each contract to allow:
-                        </div>
-                        {proveL2CrossTagTargets.map((target) => (
-                          <label
-                            key={target}
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              gap: 8,
-                              marginBottom: 4,
-                              cursor: "pointer",
-                            }}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={Boolean(consentedCrossTags[target])}
-                              onChange={(e) =>
-                                setConsentedCrossTags((prev) => ({
-                                  ...prev,
-                                  [target]: e.target.checked,
-                                }))
-                              }
-                            />
-                            <span className="hp-mono" style={{ wordBreak: "break-all" }}>
-                              {target}
-                            </span>
-                          </label>
-                        ))}
+                        <strong>Contract-Scoped Secret Derivation Notice:</strong> This circuit uses
+                        isolated per-contract wallet derivations ({act.spendAuthorityReasons.join("; ")}).
+                        Your global shielded spend key is NEVER exposed to generic L2 circuits.
                       </div>
                     )}
                   </>
-                );
-              })()}
-              <div className="hp-row" style={{ marginBottom: 6 }}>
-                <span className="hp-muted">Gas Limit</span>
-                <span className="hp-mono">
-                  {String(proveL2ReqObj.gas_limit ?? proveL2ReqObj.gasLimit ?? 6000000)}
-                </span>
+                )}
+
+                <div className="hp-row" style={{ marginBottom: 6 }}>
+                  <span className="hp-muted">Gas Limit</span>
+                  <span className="hp-mono">{act.gasLimit}</span>
+                </div>
+                <div className="hp-alert" style={{ marginBottom: 0, fontSize: "0.73rem" }}>
+                  <ShieldCheck size={12} style={{ display: "inline", marginRight: 5 }} />
+                  Honeypot verifies the Fortscan circuit against live on-chain <code>code_hash</code>{" "}
+                  and contract-bound <code>FTL2ST02</code>, proving locally in browser RAM.
+                </div>
               </div>
-              <div className="hp-alert" style={{ marginBottom: 0, fontSize: "0.73rem" }}>
-                <ShieldCheck size={12} style={{ display: "inline", marginRight: 5 }} />
-                Honeypot verifies the Fortscan circuit against live on-chain <code>code_hash</code>{" "}
-                and generates the Plonky3 STARK proof strictly inside local browser RAM.
-              </div>
-            </div>
-          )}
+            );
+          })()}
 
           {isFortSignTx && (
             <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
@@ -1507,8 +1472,10 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
             </div>
           )}
 
-          <div className="hp-card-box">
-            <div className="hp-label">Decrypted Request Payload</div>
+          <details className="hp-card-box" open>
+            <summary className="hp-label" style={{ cursor: "pointer", marginBottom: 6 }}>
+              Raw JSON Request Payload ({request.method})
+            </summary>
             <pre
               className="hp-mono"
               style={{
@@ -1521,9 +1488,17 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                 color: "var(--text)",
               }}
             >
-              {JSON.stringify(request.params, null, 2)}
+              {JSON.stringify(
+                {
+                  method: request.method,
+                  chainId: request.chainId,
+                  params: request.params,
+                },
+                null,
+                2
+              )}
             </pre>
-          </div>
+          </details>
 
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
             <button
@@ -1539,11 +1514,7 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
             </button>
             <button
               className="hp-btn-primary"
-              disabled={
-                busy ||
-                (requiresGlobalSpendSkConsent && !globalSpendSkConfirmed) ||
-                missingCrossTagConsent
-              }
+              disabled={busy || invalidCanonicalRequest}
               onClick={async () => {
                 setBusy(true);
                 setErr(null);
@@ -1553,14 +1524,24 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                       .filter(([, checked]) => checked)
                       .map(([k]) => k);
                     await onConfirm({ consentedBalanceKeys: consented });
-                  } else if (isFortProveL2 && proveL2ActionType === "verified_l2_call") {
-                    const allowedTags = proveL2CrossTagTargets.filter(
-                      (t) => Boolean(consentedCrossTags[t])
-                    );
-                    await onConfirm({
-                      allowGlobalSpendSk: globalSpendSkConfirmed,
-                      allowedScopedTagContracts: allowedTags,
-                    });
+                  } else if (isFortProveL2) {
+                    if (!parsedL2Action || !parsedL2Action.ok) {
+                      throw new Error(
+                        parsedL2Action && !parsedL2Action.ok
+                          ? parsedL2Action.error
+                          : "Invalid shielded L2 request."
+                      );
+                    }
+                    await onConfirm({ normalizedAction: parsedL2Action.value });
+                  } else if (isFortScopedPermit) {
+                    if (!parsedPermit || !parsedPermit.ok) {
+                      throw new Error(
+                        parsedPermit && !parsedPermit.ok
+                          ? parsedPermit.error
+                          : "Invalid scoped permit request."
+                      );
+                    }
+                    await onConfirm({ normalizedPermit: parsedPermit.value });
                   } else {
                     await onConfirm();
                   }

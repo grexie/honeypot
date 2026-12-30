@@ -521,6 +521,8 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
         if (!ok) {
           throw new Error("Enter your vault passphrase to confirm replacing the primary seed.");
         }
+      } else {
+        await onAuthorizeAction("Replace primary seed phrase");
       }
 
       const norm12 = normalizeMnemonic(import12);

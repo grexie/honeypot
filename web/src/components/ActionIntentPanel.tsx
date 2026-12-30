@@ -36,10 +36,12 @@ import {
   buildVerifiedGenericL2CallEnvelope,
   computeWalletClaimCommitment,
   decodePermitCallbackPreview,
-  extractCrossContractTagTargets,
-  inspectL2RequestForSpendAuthority,
   type SignedFrc2634ScopedPermit,
 } from "../services/l2Prover";
+import {
+  tryParseScopedPermitRequest,
+  tryParseShieldedL2ActionRequest,
+} from "../services/actionIntentParser";
 import {
   evaluateShieldedBalances,
   executeResumableVaultRedeemClaim,
@@ -163,8 +165,6 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
   const [txHashesResult, setTxHashesResult] = useState<string[] | null>(null);
   const [consentedTagContracts, setConsentedTagContracts] = useState<Record<string, boolean>>({});
   const [consentedBalanceKeys, setConsentedBalanceKeys] = useState<Record<string, boolean>>({});
-  const [globalSpendSkConfirmed, setGlobalSpendSkConfirmed] = useState(false);
-  const [consentedCrossTags, setConsentedCrossTags] = useState<Record<string, boolean>>({});
   const [copiedPermit, setCopiedPermit] = useState(false);
 
   const authHeaders = useMemo((): Record<string, string> => {
@@ -196,16 +196,6 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
         if (!res.ok) throw new Error(data.error || `Failed to load action (HTTP ${res.status})`);
         if (!active) return;
         setAction(data);
-        setGlobalSpendSkConfirmed(false);
-        if (data.kind === "shielded_action" && data.payload?.action_type === "verified_l2_call") {
-          const cross = extractCrossContractTagTargets(
-            data.payload?.params || {},
-            String(data.payload?.contract_address || data.target || "")
-          );
-          const initCross: Record<string, boolean> = {};
-          for (const c of cross) initCross[c] = false;
-          setConsentedCrossTags(initCross);
-        }
         if (data.kind === "scoped_tags" && Array.isArray(data.payload?.contract_addresses)) {
           const init: Record<string, boolean> = {};
           for (const addr of data.payload.contract_addresses) {
@@ -260,6 +250,23 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
     );
   }, [allNetworks, action]);
 
+  const parsedScopedPermit = useMemo(() => {
+    if (!action || action.kind !== "scoped_permit") return null;
+    return tryParseScopedPermitRequest(action.payload, {
+      fallbackTokenAddress: action.target,
+      fallbackGasLimit: action.gas_limit,
+      defaultSubmit: true,
+    });
+  }, [action]);
+
+  const parsedShieldedAction = useMemo(() => {
+    if (!action || action.kind !== "shielded_action") return null;
+    return tryParseShieldedL2ActionRequest(action.payload, {
+      fallbackContractAddress: action.target,
+      fallbackGasLimit: action.gas_limit,
+    });
+  }, [action]);
+
   const handleExecute = async () => {
     if (!action || !activeAccount || !targetNetwork) return;
     setBusy(true);
@@ -282,6 +289,8 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
         const p = action.payload || {};
         const contractAddress = String(p.contract_address || action.target).trim();
         const claimLabel = String(p.claim_label || "").trim();
+        const rawFromContract = String(p.from_contract || p.fromContract || "").trim();
+        const fromContract = /^fort1[a-z0-9]{58}$/.test(rawFromContract) ? rawFromContract : undefined;
         setBusyLabel("Deriving Wallet Claim Commitment in RAM...");
         const computed = await computeWalletClaimCommitment({
           network: targetNetwork,
@@ -297,6 +306,7 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
             chainId: targetNetwork.chainId,
             accountId: activeAccount.id,
             contractAddress,
+            ...(fromContract ? { fromContract } : {}),
             kind: "vault",
             origin: mcpOrigin,
             claimLabel: computed.claimLabel,
@@ -438,20 +448,26 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
           const res = await submitFortitudeTx(targetNetwork, tx);
           hash = res.tx_hash;
         } else if (action.kind === "scoped_permit") {
-          const p = action.payload || {};
-          const tokenAddress = String(p.token_address || action.target);
-          const spenderAddress = String(p.spender_address || "");
-          const maxAmount = BigInt(String(p.max_amount_base_units || "0"));
-          const exactAmount = BigInt(String(p.amount_base_units || p.max_amount_base_units || "0"));
-          const expiryMs = Number(p.expiry_ms || Date.now() + 1_800_000);
-          const autoSubmit = p.auto_submit !== false;
+          if (!parsedScopedPermit || !parsedScopedPermit.ok) {
+            throw new Error(
+              parsedScopedPermit && !parsedScopedPermit.ok
+                ? parsedScopedPermit.error
+                : "Invalid scoped permit request."
+            );
+          }
+          const p = parsedScopedPermit.value;
+          const tokenAddress = p.tokenAddress;
+          const spenderAddress = p.spenderAddress;
+          const maxAmount = p.maxAmount;
+          const exactAmount = p.amount;
+          const expiryMs = p.expiryMs ?? Date.now() + 1_800_000;
+          const autoSubmit = p.submit;
 
           // R4-6: Patch derived_slots / payout_slots / scoped_tag_slots into callback_data_hex BEFORE proving!
-          let effectiveCallbackHex = p.callback_data_hex ? String(p.callback_data_hex) : undefined;
-          const hasPermitSlots =
-            (Array.isArray(p.derived_slots) && p.derived_slots.length > 0) ||
-            (Array.isArray(p.payout_slots) && p.payout_slots.length > 0) ||
-            (Array.isArray(p.scoped_tag_slots) && p.scoped_tag_slots.length > 0);
+          let effectiveCallbackHex = p.callbackDataHex ?? undefined;
+          const hasPermitSlots = Boolean(
+            p.derivedSlots?.length || p.payoutSlots?.length || p.scopedTagSlots?.length
+          );
           if (hasPermitSlots) {
             if (!effectiveCallbackHex) {
               throw new Error("Permit slots require callback_data_hex.");
@@ -459,9 +475,9 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
             const rawCbBytes = hexToBytes(effectiveCallbackHex);
             const checkedSlots = validateSlotSpecsForBytes(
               rawCbBytes,
-              p.derived_slots,
-              p.payout_slots,
-              p.scoped_tag_slots,
+              p.derivedSlots,
+              p.payoutSlots,
+              p.scopedTagSlots,
               0
             );
             if (!checkedSlots.ok) throw new Error(checkedSlots.error);
@@ -472,6 +488,7 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
               accountId: activeAccount.id,
               rawPayload: rawCbBytes,
               origin: mcpOrigin,
+              defaultFromContract: spenderAddress,
               scopedTagSlots: checkedSlots.scopedTagSlots,
               derivedSlots: checkedSlots.derivedSlots,
               payoutSlots: checkedSlots.payoutSlots,
@@ -496,18 +513,14 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
             amount: exactAmount,
             expiryMs,
             callbackDataHex: effectiveCallbackHex,
-            operationHashHex: hasPermitSlots
-              ? undefined
-              : p.operation_hash_hex
-                ? String(p.operation_hash_hex)
-                : undefined,
+            operationHashHex: hasPermitSlots ? undefined : p.operationHashHex ?? undefined,
           });
           permitResult = permit;
           verifierIdHex = permit.verifier_id_hex;
 
           if (autoSubmit) {
             setBusyLabel("Submitting Atomic Scoped Permit On-Chain...");
-            const gasLimit = action.gas_limit || 6_000_000;
+            const gasLimit = p.gasLimit;
             const fee = fortShieldedCallFee(gasLimit);
             const selected = selectFortNotesForSpend(notes, fee);
             const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
@@ -534,28 +547,30 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
             hash = res.tx_hash;
           }
         } else if (action.kind === "shielded_action") {
-          const p = action.payload || {};
-          const actionType = String(p.action_type || "");
-          const contractAddress = String(p.contract_address || action.target);
-          const sp = (p.params || {}) as Record<string, any>;
-          const gasLimit = action.gas_limit || 6_000_000;
-          const attached = sp.attached_value_base_units
-            ? BigInt(String(sp.attached_value_base_units))
-            : 0n;
+          if (!parsedShieldedAction || !parsedShieldedAction.ok) {
+            throw new Error(
+              parsedShieldedAction && !parsedShieldedAction.ok
+                ? parsedShieldedAction.error
+                : "Invalid shielded L2 action request."
+            );
+          }
+          const act = parsedShieldedAction.value;
+          const gasLimit = act.gasLimit;
+          const attached = act.attachedValue;
 
-          if (actionType === "fortswap_redeem_claim") {
+          if (act.actionType === "fortswap_redeem_claim") {
             const res = await executeResumableVaultRedeemClaim({
               network: targetNetwork,
               account: activeAccount.fortitude,
               accountId: activeAccount.id,
               chainId: identity.chainId,
               genesisHash: identity.genesisHash,
-              vaultAddress: contractAddress,
-              fromPool: String(sp.from_pool ?? sp.fromPool ?? ""),
-              claimLabel: String(sp.claim_label ?? sp.claimLabel ?? ""),
+              vaultAddress: act.contractAddress,
+              fromPool: act.fromPool,
+              claimLabel: act.claimLabel ?? "",
               origin: mcpOrigin,
-              claimNonceHex: sp.claim_nonce_hex ?? sp.claimNonceHex,
-              claimSecretHex: sp.claim_secret_hex ?? sp.claimSecretHex,
+              claimNonceHex: act.claimNonceHex ?? undefined,
+              claimSecretHex: act.claimSecretHex ?? undefined,
               gasLimit,
               onStatus: (m) => setBusyLabel(m),
               onPersistExit: async (entry) => {
@@ -585,26 +600,26 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
 
             setBusyLabel("Verifying Circuit & Proving Shielded L2 STARK...");
             let env;
-            if (actionType === "frc34_transfer") {
+            if (act.actionType === "frc34_transfer") {
               env = await buildFrc34ShieldedTransferEnvelope({
                 network: targetNetwork,
                 account: activeAccount.fortitude,
-                contractAddress,
-                recipientShieldedAddress: String(sp.recipient),
-                amount: BigInt(String(sp.amount_base_units)),
+                contractAddress: act.contractAddress,
+                recipientShieldedAddress: act.recipient,
+                amount: act.amount,
                 l1Spends: spends,
                 l1AnchorRoot: anchorRoot,
                 chainId: identity.chainId,
                 genesisHash: identity.genesisHash,
               });
-            } else if (actionType === "frc34_mint") {
+            } else if (act.actionType === "frc34_mint") {
               const built = await buildFrc34MintEnvelope({
                 network: targetNetwork,
                 account: activeAccount.fortitude,
-                contractAddress,
-                amount: sp.amount_base_units ? BigInt(String(sp.amount_base_units)) : undefined,
-                testnetMinterSeedHex: sp.testnet_minter_seed_hex ?? sp.testnetMinterSeedHex,
-                recipientShieldedAddress: sp.recipient ? String(sp.recipient) : undefined,
+                contractAddress: act.contractAddress,
+                amount: act.amount ?? undefined,
+                testnetMinterSeedHex: act.testnetMinterSeedHex ?? undefined,
+                recipientShieldedAddress: act.recipient ?? undefined,
                 l1Spends: spends,
                 l1AnchorRoot: anchorRoot,
                 chainId: identity.chainId,
@@ -614,15 +629,15 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
               env = built.envelope;
               verifierIdHex = built.verifierIdHex;
               extraCompleteFields = { amount_base_units: built.amount.toString() };
-              void onAutoAddToken?.(targetNetwork, contractAddress);
-            } else if (actionType === "frc34_deposit_to_escrow") {
+              void onAutoAddToken?.(targetNetwork, act.contractAddress);
+            } else if (act.actionType === "frc34_deposit_to_escrow") {
               const built = await buildFrc34DepositToEscrowEnvelope({
                 network: targetNetwork,
                 account: activeAccount.fortitude,
-                tokenAddress: contractAddress,
-                targetContract: String(sp.target_contract),
-                depositCommitmentHex: String(sp.deposit_commitment_hex),
-                amount: BigInt(String(sp.amount_base_units)),
+                tokenAddress: act.contractAddress,
+                targetContract: act.targetContract,
+                depositCommitmentHex: act.depositCommitmentHex,
+                amount: act.amount,
                 l1Spends: spends,
                 l1AnchorRoot: anchorRoot,
                 chainId: identity.chainId,
@@ -631,17 +646,17 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
               });
               env = built.envelope;
               verifierIdHex = built.verifierIdHex;
-            } else if (actionType === "frc34_claim_from_escrow") {
+            } else if (act.actionType === "frc34_claim_from_escrow") {
               const built = await buildFrc34ClaimFromEscrowEnvelope({
                 network: targetNetwork,
                 account: activeAccount.fortitude,
-                tokenAddress: contractAddress,
-                fromContract: String(sp.from_contract ?? sp.fromContract ?? ""),
-                claimLabel: sp.claim_label ?? sp.claimLabel,
+                tokenAddress: act.contractAddress,
+                fromContract: act.fromContract,
+                claimLabel: act.claimLabel ?? undefined,
                 origin: mcpOrigin,
-                claimSecretHex: sp.claim_secret_hex ?? sp.claimSecretHex,
-                claimNonceHex: sp.claim_nonce_hex ?? sp.claimNonceHex,
-                amount: sp.amount_base_units ? BigInt(String(sp.amount_base_units)) : undefined,
+                claimSecretHex: act.claimSecretHex ?? undefined,
+                claimNonceHex: act.claimNonceHex ?? undefined,
+                amount: act.amount ?? undefined,
                 l1Spends: spends,
                 l1AnchorRoot: anchorRoot,
                 chainId: identity.chainId,
@@ -651,17 +666,17 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
               env = built.envelope;
               verifierIdHex = built.verifierIdHex;
               extraCompleteFields = { amount_base_units: built.amount.toString() };
-              void onAutoAddToken?.(targetNetwork, contractAddress);
-            } else if (actionType === "fortswap_claim_to_vault_note") {
+              void onAutoAddToken?.(targetNetwork, act.contractAddress);
+            } else if (act.actionType === "fortswap_claim_to_vault_note") {
               const built = await buildVaultClaimToNoteEnvelope({
                 network: targetNetwork,
                 account: activeAccount.fortitude,
-                vaultAddress: contractAddress,
-                fromPool: String(sp.from_pool ?? sp.fromPool ?? ""),
-                claimLabel: sp.claim_label ?? sp.claimLabel,
+                vaultAddress: act.contractAddress,
+                fromPool: act.fromPool,
+                claimLabel: act.claimLabel ?? undefined,
                 origin: mcpOrigin,
-                claimSecretHex: sp.claim_secret_hex ?? sp.claimSecretHex,
-                claimNonceHex: sp.claim_nonce_hex ?? sp.claimNonceHex,
+                claimSecretHex: act.claimSecretHex ?? undefined,
+                claimNonceHex: act.claimNonceHex ?? undefined,
                 l1Spends: spends,
                 l1AnchorRoot: anchorRoot,
                 chainId: identity.chainId,
@@ -674,14 +689,14 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                 asset: built.assetAddress,
                 amount_base_units: built.amount.toString(),
               };
-            } else if (actionType === "fortswap_vault_withdraw") {
+            } else if (act.actionType === "fortswap_vault_withdraw") {
               const built = await buildVaultWithdrawEnvelope({
                 network: targetNetwork,
                 account: activeAccount.fortitude,
-                vaultAddress: contractAddress,
-                assetAddress: String(sp.asset),
-                amount: BigInt(String(sp.amount_base_units)),
-                recipientOrClaimHex: sp.recipient_or_claim_hex ?? sp.recipientOrClaimHex,
+                vaultAddress: act.contractAddress,
+                assetAddress: act.asset,
+                amount: act.amount,
+                recipientOrClaimHex: act.recipientOrClaimHex ?? undefined,
                 l1Spends: spends,
                 l1AnchorRoot: anchorRoot,
                 chainId: identity.chainId,
@@ -695,8 +710,8 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                     id: `claim_${targetNetwork.chainId}_${built.tokenClaim.claimCommitmentHex.slice(0, 16)}`,
                     chainId: targetNetwork.chainId,
                     accountId: activeAccount.id,
-                    contractAddress: String(sp.asset),
-                    fromContract: contractAddress,
+                    contractAddress: act.asset,
+                    fromContract: act.contractAddress,
                     kind: "frc34",
                     claimLabel: built.tokenClaim.claimLabel,
                     scopedLabel: built.tokenClaim.claimLabel,
@@ -713,10 +728,10 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
               verifierIdHex = built.verifierIdHex;
               extraCompleteFields = {
                 amount_base_units: built.amount.toString(),
-                asset: String(sp.asset),
+                asset: act.asset,
               };
               if (
-                sp.settle_to_wallet === true &&
+                act.settleToWallet &&
                 built.assetKind === VAULT_KIND_FRC34_ESCROW &&
                 built.tokenClaim
               ) {
@@ -738,9 +753,9 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                 const settleBuilt = await buildVaultSettleFrc34Envelope({
                   network: targetNetwork,
                   account: activeAccount.fortitude,
-                  tokenAddress: String(sp.asset),
-                  vaultAddress: contractAddress,
-                  fromContract: String(sp.from_contract ?? sp.fromContract ?? contractAddress),
+                  tokenAddress: act.asset,
+                  vaultAddress: act.contractAddress,
+                  fromContract: act.fromContract ?? act.contractAddress,
                   claimLabel: built.tokenClaim.claimLabel,
                   claimNonceHex: built.tokenClaim.claimNonceHex,
                   amount: built.amount,
@@ -752,45 +767,37 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                 });
                 const sub2 = await submitFortitudeTx(targetNetwork, settleBuilt.envelope);
                 extraCompleteFields.settle_tx_hash = sub2.tx_hash;
-                void onAutoAddToken?.(targetNetwork, String(sp.asset));
+                void onAutoAddToken?.(targetNetwork, act.asset);
               }
               env = null;
-            } else if (actionType === "verified_l2_call") {
-              const authCheck = inspectL2RequestForSpendAuthority(sp);
-              if (authCheck.usesGlobalSpendSk && !globalSpendSkConfirmed) {
-                throw new Error(
-                  "Check the explicit Spend-Key consent box before approving generic L2 proving with raw $wallet.spendSk."
-                );
-              }
-              const crossTargets = extractCrossContractTagTargets(sp, contractAddress);
-              const allowedCross = crossTargets.filter((addr) => Boolean(consentedCrossTags[addr]));
-              if (crossTargets.length > 0 && allowedCross.length !== crossTargets.length) {
-                throw new Error(
-                  "Explicitly approve all cross-contract $wallet.scopedTag targets before proving."
-                );
-              }
+            } else {
               const built = await buildVerifiedGenericL2CallEnvelope({
                 network: targetNetwork,
                 account: activeAccount.fortitude,
                 params: {
-                  contractAddress,
-                  functionName: String(sp.function_name),
-                  args: sp.args,
-                  calldataPrefixHex: sp.calldata_prefix_hex ? String(sp.calldata_prefix_hex) : undefined,
-                  calldataSlots: sp.calldata_slots,
-                  privateDigests: sp.private_digests,
-                  privateU128s: sp.private_u128s,
-                  privateBools: sp.private_bools,
-                  privateMerklePaths: sp.private_merkle_paths,
-                  publicBytes32: sp.public_bytes32,
-                  publicU128s: sp.public_u128s,
-                  publicU64s: sp.public_u64s,
+                  contractAddress: act.contractAddress,
+                  functionName: act.functionName,
+                  args: act.args ? { ...act.args } : undefined,
+                  calldataPrefixHex: act.calldataPrefixHex,
+                  calldataSlots: act.calldataSlots ? [...act.calldataSlots] : undefined,
+                  privateDigests: act.privateDigests ? { ...act.privateDigests } : undefined,
+                  privateU128s: act.privateU128s ? { ...act.privateU128s } : undefined,
+                  privateBools: act.privateBools ? { ...act.privateBools } : undefined,
+                  privateMerklePaths: act.privateMerklePaths
+                    ? Object.fromEntries(
+                        Object.entries(act.privateMerklePaths).map(([k, steps]) => [
+                          k,
+                          steps.map(([dir, sib]): [boolean, string] => [dir, sib]),
+                        ])
+                      )
+                    : undefined,
+                  publicBytes32: act.publicBytes32 ? { ...act.publicBytes32 } : undefined,
+                  publicU128s: act.publicU128s ? { ...act.publicU128s } : undefined,
+                  publicU64s: act.publicU64s ? { ...act.publicU64s } : undefined,
                   gasLimit,
-                  scoped: sp.scoped !== false,
+                  scoped: act.scoped,
                   attachedValue: attached,
                   origin: mcpOrigin,
-                  allowGlobalSpendSk: globalSpendSkConfirmed,
-                  allowedScopedTagContracts: allowedCross,
                 },
                 l1Spends: spends,
                 l1AnchorRoot: anchorRoot,
@@ -803,22 +810,19 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                 code_hash: built.codeHash,
                 public_inputs: built.publicInputs,
               };
-            } else {
-              throw new Error(`Unsupported shielded action_type: ${actionType}`);
             }
             if (env) {
               setBusyLabel("Broadcasting Shielded L2 Transaction...");
               const res = await submitFortitudeTx(targetNetwork, env);
               hash = res.tx_hash;
-              if (actionType === "frc34_claim_from_escrow" && sp.claim_label) {
-                // Best-effort mark saved claim redeemed
+              if (act.actionType === "frc34_claim_from_escrow" && act.claimLabel) {
                 const c = await computeWalletClaimCommitment({
                   network: targetNetwork,
                   account: activeAccount.fortitude,
-                  contractAddress,
-                  claimLabel: String(sp.claim_label),
+                  contractAddress: act.contractAddress,
+                  claimLabel: act.claimLabel,
                   origin: mcpOrigin,
-                  claimNonceHex: sp.claim_nonce_hex ? String(sp.claim_nonce_hex) : undefined,
+                  claimNonceHex: act.claimNonceHex ?? undefined,
                 }).catch(() => null);
                 if (c) await onMarkClaimRedeemed?.(c.claimCommitmentHex, hash);
               }
@@ -860,6 +864,7 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
             accountId: activeAccount.id,
             rawPayload: rawCallBytes,
             origin: mcpOrigin,
+            defaultFromContract: action.target,
             scopedTagSlots: checkedCallSlots.scopedTagSlots,
             derivedSlots: checkedCallSlots.derivedSlots,
             payoutSlots: checkedCallSlots.payoutSlots,
@@ -988,8 +993,16 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
       balanceResult ||
       (txHashesResult && txHashesResult.length > 0)
   );
-  const permitPayload = action?.kind === "scoped_permit" ? action.payload || {} : null;
-  const shieldedPayload = action?.kind === "shielded_action" ? action.payload || {} : null;
+  const permitNormalized =
+    action?.kind === "scoped_permit" && parsedScopedPermit?.ok ? parsedScopedPermit.value : null;
+  const shieldedNormalized =
+    action?.kind === "shielded_action" && parsedShieldedAction?.ok
+      ? parsedShieldedAction.value
+      : null;
+  const invalidCanonicalIntent = Boolean(
+    (action?.kind === "scoped_permit" && parsedScopedPermit && !parsedScopedPermit.ok) ||
+      (action?.kind === "shielded_action" && parsedShieldedAction && !parsedShieldedAction.ok)
+  );
   const scopedTagsList: string[] =
     action?.kind === "scoped_tags" && Array.isArray(action.payload?.contract_addresses)
       ? action.payload.contract_addresses
@@ -1014,8 +1027,8 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
       return null;
     }
   }, [action]);
-  const permitCbPreview = permitPayload?.callback_data_hex
-    ? decodePermitCallbackPreview(String(permitPayload.callback_data_hex))
+  const permitCbPreview = permitNormalized?.callbackDataHex
+    ? decodePermitCallbackPreview(permitNormalized.callbackDataHex)
     : null;
 
   const formatBaseUnitsPreview = (raw?: string, sym?: string): string => {
@@ -1220,7 +1233,7 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                       : action.kind === "scoped_permit"
                         ? "FRC-2634 Scoped Permit"
                         : action.kind === "shielded_action"
-                          ? `Shielded L2 · ${String(shieldedPayload?.action_type || "")}`
+                          ? `Shielded L2 · ${shieldedNormalized?.actionType ?? "invalid"}`
                           : action.kind === "scoped_tags"
                             ? `Scoped Tags (${scopedTagsList.length})`
                             : action.kind === "claim_commitment"
@@ -1231,47 +1244,51 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                   </span>
                 </div>
 
-                {action.kind === "scoped_permit" && permitPayload && (
+                {action.kind === "scoped_permit" && parsedScopedPermit && !parsedScopedPermit.ok && (
+                  <div className="hp-alert error" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.75rem" }}>
+                    <AlertTriangle size={13} style={{ display: "inline", marginRight: 5 }} />
+                    <strong>Rejected Scoped Permit:</strong> {parsedScopedPermit.error}
+                  </div>
+                )}
+
+                {action.kind === "scoped_permit" && permitNormalized && (
                   <>
                     <div className="hp-row">
                       <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Max Authorized</span>
                       <span className="hp-mono" style={{ fontWeight: 700, fontSize: "0.78rem" }}>
-                        {formatBaseUnitsPreview(permitPayload.max_amount_base_units, action.symbol)}
+                        {formatBaseUnitsPreview(permitNormalized.maxAmount.toString(), action.symbol)}
                       </span>
                     </div>
                     <div className="hp-row">
                       <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Transfer Amount</span>
                       <span className="hp-mono" style={{ fontSize: "0.78rem" }}>
-                        {formatBaseUnitsPreview(
-                          permitPayload.amount_base_units || permitPayload.max_amount_base_units,
-                          action.symbol
-                        )}
+                        {formatBaseUnitsPreview(permitNormalized.amount.toString(), action.symbol)}
                       </span>
                     </div>
                     <div className="hp-row">
                       <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Expires</span>
                       <span className="hp-mono" style={{ fontSize: "0.76rem" }}>
-                        {new Date(Number(permitPayload.expiry_ms || 0)).toLocaleString()}
+                        {permitNormalized.expiryMs
+                          ? new Date(permitNormalized.expiryMs).toLocaleString()
+                          : "default (+30 min)"}
                       </span>
                     </div>
                     <div className="hp-row">
                       <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Execution Mode</span>
                       <span className="hp-badge green">
-                        {permitPayload.auto_submit !== false
-                          ? "Prove & Submit On-Chain"
-                          : "Sign Permit Only"}
+                        {permitNormalized.submit ? "Prove & Submit On-Chain" : "Sign Permit Only"}
                       </span>
                     </div>
                     <div>
                       <div className="hp-muted" style={{ fontSize: "0.74rem" }}>Token Contract</div>
                       <div className="hp-mono" style={{ fontSize: "0.73rem", wordBreak: "break-all", marginTop: 2 }}>
-                        {permitPayload.token_address || action.target}
+                        {permitNormalized.tokenAddress}
                       </div>
                     </div>
                     <div>
                       <div className="hp-muted" style={{ fontSize: "0.74rem" }}>Bound Spender Contract</div>
                       <div className="hp-mono" style={{ fontSize: "0.73rem", wordBreak: "break-all", marginTop: 2 }}>
-                        {permitPayload.spender_address}
+                        {permitNormalized.spenderAddress}
                       </div>
                     </div>
                     {permitCbPreview && (
@@ -1332,7 +1349,7 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                         </div>
                       </div>
                     )}
-                    {Array.isArray(permitPayload.derived_slots) && permitPayload.derived_slots.length > 0 && (
+                    {permitNormalized.derivedSlots && permitNormalized.derivedSlots.length > 0 && (
                       <div
                         style={{
                           padding: "6px 8px",
@@ -1342,9 +1359,9 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                         }}
                       >
                         <div style={{ fontWeight: 600, marginBottom: 3 }}>
-                          Permit Callback Claim / Derived Slots ({permitPayload.derived_slots.length})
+                          Permit Callback Claim / Derived Slots ({permitNormalized.derivedSlots.length})
                         </div>
-                        {permitPayload.derived_slots.map((s: any, idx: number) => (
+                        {(permitNormalized.derivedSlots as any[]).map((s, idx) => (
                           <div key={idx} className="hp-mono" style={{ fontSize: "0.69rem", wordBreak: "break-all" }}>
                             offset {s.byte_offset}:{" "}
                             {s.claim
@@ -1354,7 +1371,7 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                         ))}
                       </div>
                     )}
-                    {Array.isArray(permitPayload.payout_slots) && permitPayload.payout_slots.length > 0 && (
+                    {permitNormalized.payoutSlots && permitNormalized.payoutSlots.length > 0 && (
                       <div
                         style={{
                           padding: "6px 8px",
@@ -1365,20 +1382,20 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                         }}
                       >
                         <div style={{ fontWeight: 600, marginBottom: 3 }}>
-                          Permit Callback Sealed FORT Payout Slots ({permitPayload.payout_slots.length})
+                          Permit Callback Sealed FORT Payout Slots ({permitNormalized.payoutSlots.length})
                         </div>
-                        {permitPayload.payout_slots.map((s: any, idx: number) => (
+                        {(permitNormalized.payoutSlots as any[]).map((s, idx) => (
                           <div key={idx} className="hp-mono" style={{ fontSize: "0.69rem", wordBreak: "break-all" }}>
                             offset {s.byte_offset}: {formatBaseUnitsPreview(String(s.amount_base_units), "FORT")} → sealed to your wallet
                           </div>
                         ))}
                       </div>
                     )}
-                    {permitPayload.operation_hash_hex && (
+                    {permitNormalized.operationHashHex && (
                       <div>
                         <div className="hp-muted" style={{ fontSize: "0.74rem" }}>Bound Operation Hash</div>
                         <div className="hp-mono" style={{ fontSize: "0.71rem", wordBreak: "break-all", marginTop: 2 }}>
-                          0x{permitPayload.operation_hash_hex}
+                          0x{permitNormalized.operationHashHex}
                         </div>
                       </div>
                     )}
@@ -1391,242 +1408,192 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                   </>
                 )}
 
-                {action.kind === "shielded_action" && shieldedPayload && (
-                  <>
-                    <div>
-                      <div className="hp-muted" style={{ fontSize: "0.74rem" }}>Target Verified Contract</div>
-                      <div className="hp-mono" style={{ fontSize: "0.73rem", wordBreak: "break-all", marginTop: 2 }}>
-                        {shieldedPayload.contract_address || action.target}
-                      </div>
-                    </div>
-                    {shieldedPayload.params?.amount_base_units && (
-                      <div className="hp-row">
-                        <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Amount</span>
-                        <span className="hp-mono" style={{ fontWeight: 700, fontSize: "0.78rem" }}>
-                          {formatBaseUnitsPreview(
-                            String(shieldedPayload.params.amount_base_units),
-                            action.symbol
-                          )}
-                        </span>
-                      </div>
-                    )}
-                    {shieldedPayload.params?.recipient && (
+                {action.kind === "shielded_action" && parsedShieldedAction && !parsedShieldedAction.ok && (
+                  <div className="hp-alert error" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.75rem" }}>
+                    <AlertTriangle size={13} style={{ display: "inline", marginRight: 5 }} />
+                    <strong>Rejected Shielded Action:</strong> {parsedShieldedAction.error}
+                  </div>
+                )}
+
+                {action.kind === "shielded_action" && shieldedNormalized && (() => {
+                  const act = shieldedNormalized;
+                  const fullEntries: Array<[string, string]> =
+                    act.actionType === "verified_l2_call"
+                      ? [
+                          ...Object.entries(act.args ?? {}).map(([k, v]): [string, string] => [
+                            `arg.${k}`,
+                            String(v),
+                          ]),
+                          ...Object.entries(act.publicU128s ?? {}).map(([k, v]): [string, string] => [
+                            k,
+                            String(v),
+                          ]),
+                          ...Object.entries(act.publicU64s ?? {}).map(([k, v]): [string, string] => [
+                            k,
+                            String(v),
+                          ]),
+                          ...Object.entries(act.publicBytes32 ?? {}).map(([k, v]): [string, string] => [
+                            k,
+                            String(v),
+                          ]),
+                        ]
+                      : [];
+                  return (
+                    <>
                       <div>
-                        <div className="hp-muted" style={{ fontSize: "0.74rem" }}>Shielded Recipient</div>
-                        <div className="hp-mono" style={{ fontSize: "0.71rem", wordBreak: "break-all", marginTop: 2 }}>
-                          {String(shieldedPayload.params.recipient)}
-                        </div>
-                      </div>
-                    )}
-                    {shieldedPayload.params?.asset && (
-                      <div>
-                        <div className="hp-muted" style={{ fontSize: "0.74rem" }}>Asset Contract</div>
+                        <div className="hp-muted" style={{ fontSize: "0.74rem" }}>Target Verified Contract</div>
                         <div className="hp-mono" style={{ fontSize: "0.73rem", wordBreak: "break-all", marginTop: 2 }}>
-                          {String(shieldedPayload.params.asset)}
+                          {act.contractAddress}
                         </div>
                       </div>
-                    )}
-                    {shieldedPayload.params?.deposit_commitment_hex && (
-                      <div>
-                        <div className="hp-muted" style={{ fontSize: "0.74rem" }}>Deposit Commitment</div>
-                        <div className="hp-mono" style={{ fontSize: "0.71rem", wordBreak: "break-all", marginTop: 2 }}>
-                          0x{String(shieldedPayload.params.deposit_commitment_hex).replace(/^0x/i, "")}
-                        </div>
-                      </div>
-                    )}
-                    {(shieldedPayload.params?.claim_label || shieldedPayload.params?.claimLabel) && (
-                      <div className="hp-row">
-                        <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Claim Label</span>
-                        <span className="hp-mono" style={{ fontSize: "0.76rem" }}>
-                          {String(shieldedPayload.params.claim_label ?? shieldedPayload.params.claimLabel)}
-                        </span>
-                      </div>
-                    )}
-                    {shieldedPayload.params?.attached_value_base_units &&
-                      BigInt(String(shieldedPayload.params.attached_value_base_units)) > 0n && (
+                      {act.amount !== null && (
                         <div className="hp-row">
-                          <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Attached FORT Value</span>
+                          <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Amount</span>
                           <span className="hp-mono" style={{ fontWeight: 700, fontSize: "0.78rem" }}>
-                            {formatBaseUnitsPreview(
-                              String(shieldedPayload.params.attached_value_base_units),
-                              "FORT"
-                            )}
+                            {formatBaseUnitsPreview(act.amount.toString(), action.symbol)}
                           </span>
                         </div>
                       )}
-                    {(shieldedPayload.params?.recipient_or_claim_hex ||
-                      shieldedPayload.params?.recipientOrClaimHex) && (
-                      <div className="hp-alert error" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.74rem" }}>
-                        <AlertTriangle size={13} style={{ display: "inline", marginRight: 5 }} />
-                        <strong>External Recipient Override (`recipient_or_claim_hex`):</strong>{" "}
-                        Withdrawn funds will NOT go to your default wallet tag/claim! They will be
-                        sent to:
-                        <div className="hp-mono" style={{ marginTop: 4, fontSize: "0.7rem", wordBreak: "break-all" }}>
-                          0x{String(
-                            shieldedPayload.params.recipient_or_claim_hex ??
-                              shieldedPayload.params.recipientOrClaimHex
-                          ).replace(/^0x/i, "")}
+                      {(act.actionType === "frc34_transfer" ||
+                        (act.actionType === "frc34_mint" && act.recipient)) && (
+                        <div>
+                          <div className="hp-muted" style={{ fontSize: "0.74rem" }}>Shielded Recipient</div>
+                          <div className="hp-mono" style={{ fontSize: "0.71rem", wordBreak: "break-all", marginTop: 2 }}>
+                            {act.recipient}
+                          </div>
                         </div>
-                      </div>
-                    )}
-                    {shieldedPayload.params?.calldata_prefix_hex && (
-                      <div>
-                        <div className="hp-muted" style={{ fontSize: "0.74rem" }}>Calldata Prefix (Full)</div>
-                        <div
-                          className="hp-mono"
-                          style={{
-                            fontSize: "0.68rem",
-                            wordBreak: "break-all",
-                            maxHeight: 96,
-                            overflowY: "auto",
-                            padding: "4px 6px",
-                            borderRadius: 5,
-                            background: "rgba(0,0,0,0.18)",
-                            marginTop: 2,
-                          }}
-                        >
-                          0x{String(shieldedPayload.params.calldata_prefix_hex).replace(/^0x/i, "")}
+                      )}
+                      {act.actionType === "fortswap_vault_withdraw" && (
+                        <div>
+                          <div className="hp-muted" style={{ fontSize: "0.74rem" }}>Asset Contract</div>
+                          <div className="hp-mono" style={{ fontSize: "0.73rem", wordBreak: "break-all", marginTop: 2 }}>
+                            {act.asset}
+                          </div>
                         </div>
-                      </div>
-                    )}
-                    {shieldedPayload.params?.target_contract && (
-                      <div>
-                        <div className="hp-muted" style={{ fontSize: "0.74rem" }}>Escrow Target Contract</div>
-                        <div className="hp-mono" style={{ fontSize: "0.73rem", wordBreak: "break-all", marginTop: 2 }}>
-                          {String(shieldedPayload.params.target_contract)}
-                        </div>
-                      </div>
-                    )}
-                    {shieldedPayload.params?.function_name && (
-                      <>
+                      )}
+                      {act.actionType === "frc34_deposit_to_escrow" && (
+                        <>
+                          <div>
+                            <div className="hp-muted" style={{ fontSize: "0.74rem" }}>Escrow Target Contract</div>
+                            <div className="hp-mono" style={{ fontSize: "0.73rem", wordBreak: "break-all", marginTop: 2 }}>
+                              {act.targetContract}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="hp-muted" style={{ fontSize: "0.74rem" }}>Deposit Commitment</div>
+                            <div className="hp-mono" style={{ fontSize: "0.71rem", wordBreak: "break-all", marginTop: 2 }}>
+                              0x{act.depositCommitmentHex}
+                            </div>
+                          </div>
+                        </>
+                      )}
+                      {(act.actionType === "frc34_claim_from_escrow" ||
+                        act.actionType === "fortswap_claim_to_vault_note" ||
+                        act.actionType === "fortswap_redeem_claim") &&
+                        act.claimLabel && (
+                          <div className="hp-row">
+                            <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Claim Label</span>
+                            <span className="hp-mono" style={{ fontSize: "0.76rem" }}>
+                              {act.claimLabel}
+                            </span>
+                          </div>
+                        )}
+                      {act.attachedValue > 0n && (
                         <div className="hp-row">
-                          <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Circuit Function</span>
+                          <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Attached FORT Value</span>
                           <span className="hp-mono" style={{ fontWeight: 700, fontSize: "0.78rem" }}>
-                            {String(shieldedPayload.params.function_name)}
+                            {formatBaseUnitsPreview(act.attachedValue.toString(), "FORT")}
                           </span>
                         </div>
-                        <div className="hp-row">
-                          <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Caller Identity</span>
-                          <span className="hp-mono" style={{ fontSize: "0.76rem" }}>
-                            {shieldedPayload.params.scoped === false
-                              ? "Ephemeral (unscoped)"
-                              : "Scoped contract tag"}
-                          </span>
+                      )}
+                      {act.actionType === "fortswap_vault_withdraw" && act.recipientOrClaimHex && (
+                        <div className="hp-alert error" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.74rem" }}>
+                          <AlertTriangle size={13} style={{ display: "inline", marginRight: 5 }} />
+                          <strong>External Recipient Override (`recipient_or_claim_hex`):</strong>{" "}
+                          Withdrawn funds will NOT go to your default wallet tag/claim! They will be
+                          sent to:
+                          <div className="hp-mono" style={{ marginTop: 4, fontSize: "0.7rem", wordBreak: "break-all" }}>
+                            0x{act.recipientOrClaimHex}
+                          </div>
                         </div>
-                        {(() => {
-                          const sp = (shieldedPayload.params || {}) as Record<string, any>;
-                          const authCheck = inspectL2RequestForSpendAuthority(sp);
-                          const crossTargets = extractCrossContractTagTargets(
-                            sp,
-                            String(shieldedPayload.contract_address || action.target || "")
-                          );
-                          const fullEntries: Array<[string, string]> = [
-                            ...Object.entries((sp.args ?? {}) as Record<string, unknown>).map(
-                              ([k, v]): [string, string] => [`arg.${k}`, String(v)]
-                            ),
-                            ...Object.entries((sp.public_u128s ?? {}) as Record<string, unknown>).map(
-                              ([k, v]): [string, string] => [k, String(v)]
-                            ),
-                            ...Object.entries((sp.public_u64s ?? {}) as Record<string, unknown>).map(
-                              ([k, v]): [string, string] => [k, String(v)]
-                            ),
-                            ...Object.entries((sp.public_bytes32 ?? {}) as Record<string, unknown>).map(
-                              ([k, v]): [string, string] => [k, String(v)]
-                            ),
-                          ];
-                          return (
-                            <>
-                              {fullEntries.length > 0 && (
-                                <div
-                                  style={{
-                                    padding: "6px 8px",
-                                    borderRadius: 6,
-                                    background: "rgba(147, 64, 255, 0.06)",
-                                    fontSize: "0.71rem",
-                                    maxHeight: 170,
-                                    overflowY: "auto",
-                                    display: "flex",
-                                    flexDirection: "column",
-                                    gap: 4,
-                                  }}
-                                >
-                                  <div style={{ fontWeight: 700 }}>
-                                    Full Call &amp; Public Circuit Inputs ({fullEntries.length})
-                                  </div>
-                                  {fullEntries.map(([k, v]) => (
-                                    <div key={k} className="hp-mono" style={{ wordBreak: "break-all" }}>
-                                      <strong>{k}</strong>: {v}
-                                    </div>
-                                  ))}
+                      )}
+                      {act.calldata && (
+                        <div>
+                          <div className="hp-muted" style={{ fontSize: "0.74rem" }}>Calldata Prefix (Full)</div>
+                          <div
+                            className="hp-mono"
+                            style={{
+                              fontSize: "0.68rem",
+                              wordBreak: "break-all",
+                              maxHeight: 96,
+                              overflowY: "auto",
+                              padding: "4px 6px",
+                              borderRadius: 5,
+                              background: "rgba(0,0,0,0.18)",
+                              marginTop: 2,
+                            }}
+                          >
+                            {act.calldata}
+                          </div>
+                        </div>
+                      )}
+                      {act.actionType === "verified_l2_call" && (
+                        <>
+                          <div className="hp-row">
+                            <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Circuit Function</span>
+                            <span className="hp-mono" style={{ fontWeight: 700, fontSize: "0.78rem" }}>
+                              {act.functionName}
+                            </span>
+                          </div>
+                          <div className="hp-row">
+                            <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Caller Identity</span>
+                            <span className="hp-mono" style={{ fontSize: "0.76rem" }}>
+                              {act.scoped ? "Scoped contract tag" : "Ephemeral (unscoped)"}
+                            </span>
+                          </div>
+                          {fullEntries.length > 0 && (
+                            <div
+                              style={{
+                                padding: "6px 8px",
+                                borderRadius: 6,
+                                background: "rgba(147, 64, 255, 0.06)",
+                                fontSize: "0.71rem",
+                                maxHeight: 170,
+                                overflowY: "auto",
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 4,
+                              }}
+                            >
+                              <div style={{ fontWeight: 700 }}>
+                                Full Call &amp; Public Circuit Inputs ({fullEntries.length})
+                              </div>
+                              {fullEntries.map(([k, v]) => (
+                                <div key={k} className="hp-mono" style={{ wordBreak: "break-all" }}>
+                                  <strong>{k}</strong>: {v}
                                 </div>
-                              )}
-                              {crossTargets.length > 0 && (
-                                <div className="hp-alert warn" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.73rem" }}>
-                                  <div style={{ fontWeight: 700, marginBottom: 4 }}>
-                                    Cross-Contract Scoped Tag Disclosure ({crossTargets.length})
-                                  </div>
-                                  {crossTargets.map((addr) => (
-                                    <label
-                                      key={addr}
-                                      style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4, cursor: "pointer" }}
-                                    >
-                                      <input
-                                        type="checkbox"
-                                        checked={Boolean(consentedCrossTags[addr])}
-                                        onChange={(e) =>
-                                          setConsentedCrossTags((prev) => ({
-                                            ...prev,
-                                            [addr]: e.target.checked,
-                                          }))
-                                        }
-                                      />
-                                      <span className="hp-mono" style={{ fontSize: "0.69rem", wordBreak: "break-all" }}>
-                                        Allow disclosing $wallet.scopedTag for {addr}
-                                      </span>
-                                    </label>
-                                  ))}
-                                </div>
-                              )}
-                              {authCheck.touchesSpendAuthority && (
-                                <div className="hp-alert error" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.74rem" }}>
-                                  <AlertTriangle size={13} style={{ display: "inline", marginRight: 5 }} />
-                                  <strong>Spend-Key / Secret Authority Warning:</strong> This circuit
-                                  derives values from wallet secrets ({authCheck.reasons.join("; ")}).
-                                  Derived public values become visible on-chain. Only approve contracts you trust.
-                                  {authCheck.usesGlobalSpendSk && (
-                                    <label
-                                      style={{
-                                        display: "flex",
-                                        alignItems: "center",
-                                        gap: 6,
-                                        marginTop: 6,
-                                        cursor: "pointer",
-                                        fontWeight: 700,
-                                      }}
-                                    >
-                                      <input
-                                        type="checkbox"
-                                        checked={globalSpendSkConfirmed}
-                                        onChange={(e) => setGlobalSpendSkConfirmed(e.target.checked)}
-                                      />
-                                      I explicitly consent to using my global $wallet.spendSk in this verified L2 circuit
-                                    </label>
-                                  )}
-                                </div>
-                              )}
-                            </>
-                          );
-                        })()}
-                      </>
-                    )}
-                    <div className="hp-alert" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.75rem" }}>
-                      <ShieldCheck size={13} style={{ display: "inline", marginRight: 5 }} />
-                      Honeypot fetches the verified L2 circuit from Fortscan, independently checks
-                      the live on-chain <code>code_hash</code>, and proves locally in WASM RAM. Your{" "}
-                      <code>spend_sk</code> and note secrets never leave Honeypot.
-                    </div>
-                  </>
-                )}
+                              ))}
+                            </div>
+                          )}
+                          {act.spendAuthorityReasons.length > 0 && (
+                            <div className="hp-alert warn" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.74rem" }}>
+                              <AlertTriangle size={13} style={{ display: "inline", marginRight: 5 }} />
+                              <strong>Contract-Scoped Secret Derivation Notice:</strong> This circuit
+                              uses isolated per-contract derivations ({act.spendAuthorityReasons.join("; ")}).
+                              Your global shielded spend key is NEVER exposed to generic L2 circuits.
+                            </div>
+                          )}
+                        </>
+                      )}
+                      <div className="hp-alert" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.75rem" }}>
+                        <ShieldCheck size={13} style={{ display: "inline", marginRight: 5 }} />
+                        Honeypot fetches the verified L2 circuit from Fortscan, independently checks
+                        the live on-chain <code>code_hash</code> &amp; contract-bound <code>FTL2ST02</code>,
+                        and proves locally in WASM RAM. Your <code>spend_sk</code> and note secrets never leave Honeypot.
+                      </div>
+                    </>
+                  );
+                })()}
 
                 {action.kind === "claim_commitment" && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -1861,6 +1828,25 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                 )}
               </div>
 
+              <details className="hp-card-box">
+                <summary className="hp-label" style={{ cursor: "pointer", marginBottom: 6 }}>
+                  Raw JSON Action Payload ({action.kind})
+                </summary>
+                <pre
+                  className="hp-mono"
+                  style={{
+                    margin: 0,
+                    fontSize: "0.71rem",
+                    whiteSpace: "pre-wrap",
+                    wordBreak: "break-all",
+                    maxHeight: 200,
+                    overflowY: "auto",
+                  }}
+                >
+                  {JSON.stringify(action, null, 2)}
+                </pre>
+              </details>
+
               <div>
                 <label className="hp-label">Signing Honeypot Account</label>
                 <select
@@ -1883,7 +1869,12 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
 
               <button
                 className="hp-btn-primary"
-                disabled={busy || !targetNetwork || Boolean(action.kind === "contract_call" && action.sponsored)}
+                disabled={
+                  busy ||
+                  !targetNetwork ||
+                  invalidCanonicalIntent ||
+                  Boolean(action.kind === "contract_call" && action.sponsored)
+                }
                 onClick={() => void handleExecute()}
               >
                 <Fingerprint size={16} />
@@ -1896,7 +1887,7 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                       : action.kind === "shielded_balance"
                         ? "Confirm with Passkey & Share Selected Balances"
                         : action.kind === "scoped_permit"
-                      ? permitPayload?.auto_submit !== false
+                      ? permitNormalized?.submit !== false
                         ? "Confirm with Passkey, Prove & Submit"
                         : "Confirm with Passkey & Sign Permit"
                       : action.kind === "shielded_action"

@@ -920,19 +920,143 @@ export async function unwrapSessionSecrets(
   }
 }
 
+export interface UpgradedPassphraseUnlockResult {
+  payload: VaultPayload;
+  upgradedFromLegacyKdf: boolean;
+  requiresPassphraseStrengthUpgrade: boolean;
+  scheme: "passphrase-argon2id-hkdf-aes256gcm";
+  kdfParams: { t: number; m: number; p: number };
+  saltB64: string;
+  authToken: string;
+  authHash: string;
+  previousAuthToken?: string;
+  upgradedEnvelope: EncryptedVaultEnvelope;
+}
+
+/**
+ * Unlocks a passphrase-encrypted vault and UNCONDITIONALLY upgrades ANY legacy PBKDF2 vault
+ * (regardless of passphrase length — including 8..=11 char legacy passphrases!) to Argon2id
+ * (`t=2`, `19 MiB`) before any cloud sync (`Grok WALLET-005`).
+ * Sets `requiresPassphraseStrengthUpgrade = true` whenever `passphrase.length < 12` so the UI
+ * presents a non-dismissible passphrase upgrade modal while already protecting the ciphertext with Argon2id.
+ */
+export async function unlockAndUpgradePassphraseVault(
+  envelope: EncryptedVaultEnvelope,
+  passphrase: string
+): Promise<UpgradedPassphraseUnlockResult> {
+  const payload = await decryptVaultWithPassphrase(envelope, passphrase);
+  const isLegacyKdf = envelope.scheme !== "passphrase-argon2id-hkdf-aes256gcm";
+  const targetScheme: "passphrase-argon2id-hkdf-aes256gcm" = "passphrase-argon2id-hkdf-aes256gcm";
+  const targetKdfParams = isLegacyKdf
+    ? { ...DEFAULT_ARGON2_PARAMS }
+    : { ...(envelope.kdfParams ?? DEFAULT_ARGON2_PARAMS) };
+
+  const legacyAuth = await derivePassphraseCloudAuth(
+    passphrase,
+    envelope.saltB64,
+    envelope.scheme,
+    envelope.kdfParams
+  );
+
+  if (isLegacyKdf) {
+    const nextAuth = await derivePassphraseCloudAuth(
+      passphrase,
+      envelope.saltB64,
+      targetScheme,
+      targetKdfParams
+    );
+    const upgradedEnvelope = await encryptVaultWithPassphrase(
+      payload,
+      passphrase,
+      envelope.saltB64,
+      {
+        scheme: targetScheme,
+        kdfParams: targetKdfParams,
+        enforceMinLength: false,
+      }
+    );
+    return {
+      payload,
+      upgradedFromLegacyKdf: true,
+      requiresPassphraseStrengthUpgrade: passphrase.length < MIN_NEW_PASSPHRASE_LEN,
+      scheme: targetScheme,
+      kdfParams: targetKdfParams,
+      saltB64: envelope.saltB64,
+      authToken: nextAuth.authToken,
+      authHash: nextAuth.authHash,
+      previousAuthToken: legacyAuth.authToken,
+      upgradedEnvelope,
+    };
+  }
+
+  return {
+    payload,
+    upgradedFromLegacyKdf: false,
+    requiresPassphraseStrengthUpgrade: passphrase.length < MIN_NEW_PASSPHRASE_LEN,
+    scheme: targetScheme,
+    kdfParams: targetKdfParams,
+    saltB64: envelope.saltB64,
+    authToken: legacyAuth.authToken,
+    authHash: legacyAuth.authHash,
+    upgradedEnvelope: envelope,
+  };
+}
+
+/**
+ * Rotates a passphrase-protected vault to a strong new passphrase (`>= 12` chars) with a fresh
+ * 16-byte salt and Argon2id (`t=2`, `19 MiB`) KDF (`Grok WALLET-005`).
+ */
+export async function rotateVaultPassphrase(
+  payload: VaultPayload,
+  newPassphrase: string
+): Promise<{
+  scheme: "passphrase-argon2id-hkdf-aes256gcm";
+  kdfParams: { t: number; m: number; p: number };
+  saltB64: string;
+  authToken: string;
+  authHash: string;
+  envelope: EncryptedVaultEnvelope;
+}> {
+  if (newPassphrase.length < MIN_NEW_PASSPHRASE_LEN) {
+    throw new Error(`New passphrase must be at least ${MIN_NEW_PASSPHRASE_LEN} characters long.`);
+  }
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const saltB64 = toBase64Url(salt);
+  const scheme: "passphrase-argon2id-hkdf-aes256gcm" = "passphrase-argon2id-hkdf-aes256gcm";
+  const kdfParams = { ...DEFAULT_ARGON2_PARAMS };
+  const { authToken, authHash } = await derivePassphraseCloudAuth(
+    newPassphrase,
+    saltB64,
+    scheme,
+    kdfParams
+  );
+  const envelope = await encryptVaultWithPassphrase(payload, newPassphrase, saltB64, {
+    scheme,
+    kdfParams,
+    enforceMinLength: true,
+  });
+  return { scheme, kdfParams, saltB64, authToken, authHash, envelope };
+}
+
 /**
  * Requires live hardware Passkey verification (matching the bound credentialId and PRF output;
- * fails CLOSED if expectedPrfSecret is set and authenticator omits PRF — `WALLET-011`)
- * before any destructive, signing, payment, or secret-reveal action.
+ * fails CLOSED when credentialId is missing/empty OR when expectedPrfSecret is set and authenticator
+ * omits PRF — `WALLET-011`, `Grok WALLET-006`) before any destructive, signing, payment, or reveal action.
  */
 export async function confirmPasskeyAction(
   credentialId?: string,
   expectedPrfSecret?: Uint8Array
 ): Promise<void> {
-  if (!credentialId) return;
-  const auth = await authenticateWithPasskey(credentialId);
+  if (!credentialId || !credentialId.trim()) {
+    throw new Error(
+      "Security block: passkey confirmation requires a bound credentialId; passphrase vaults must re-verify passphrase."
+    );
+  }
+  const boundId = credentialId.trim();
+  const auth = await authenticateWithPasskey(boundId);
   try {
-    if (auth.credentialId !== credentialId) {
+    if (auth.credentialId !== boundId) {
       throw new Error("Passkey credential did not match the unlocked Honeypot vault.");
     }
     if (expectedPrfSecret) {
@@ -955,4 +1079,41 @@ export async function confirmPasskeyAction(
   } finally {
     auth.prfSecret?.fill(0);
   }
+}
+
+/**
+ * Unified fail-closed destructive-action authorizer (`Grok WALLET-006`, `WALLET-011`).
+ * - Locked session -> throws.
+ * - Passkey vault (`credentialId` present) -> enforces `confirmPasskeyAction`.
+ * - Non-passkey vault (`credentialId` absent) -> NEVER returns early; enforces passphrase re-verification
+ *   via `requestPassphraseReauth` and throws if no passphrase verifier is present.
+ */
+export async function authorizeDestructiveActionWithSession(params: {
+  actionLabel: string;
+  session: {
+    credentialId?: string;
+    prfSecret?: Uint8Array;
+    passphrase?: string;
+    payload?: { revealPassphrase?: VaultPayload["revealPassphrase"] };
+  } | null;
+  confirmPasskey?: (credentialId: string, expectedPrfSecret?: Uint8Array) => Promise<void>;
+  requestPassphraseReauth: (actionLabel: string) => Promise<void>;
+}): Promise<void> {
+  const cur = params.session;
+  if (!cur) {
+    throw new Error("Honeypot is locked. Unlock with your Passkey first.");
+  }
+  if (cur.credentialId && cur.credentialId.trim()) {
+    await (params.confirmPasskey ?? confirmPasskeyAction)(
+      cur.credentialId.trim(),
+      cur.prfSecret
+    );
+    return;
+  }
+  if (!cur.passphrase && !cur.payload?.revealPassphrase) {
+    throw new Error(
+      "Security block: cannot authorize destructive action without a bound passkey or vault passphrase."
+    );
+  }
+  await params.requestPassphraseReauth(params.actionLabel);
 }

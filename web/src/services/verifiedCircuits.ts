@@ -31,12 +31,45 @@ export interface VerifiedContractCircuits {
 export interface ResolvedCircuit {
   circuit: CompiledForlicaCircuitJson;
   source: "fortscan-verified" | "bundled";
-  /** Protocol V15 `FTL2ST02` (`2`) vs legacy `FTL2ST01` (`1`) detected from live on-chain bytecode (`ZK-010`). */
-  statementVersion: 1 | 2;
+  /** Protocol V15 `FTL2ST02` (`2`) — contract-bound statements are unconditionally required (`WALLET-001`, `ZK-010`). */
+  statementVersion: 2;
   codeHash?: string;
   contractName?: string | null;
   abi?: Fip4ContractAbi | null;
 }
+
+/**
+ * Strictly pinned canonical verifier IDs (`forc 0.8.7`+ / Protocol V15 `FTL2ST02`) for typed wallet
+ * actions that touch the wallet's global `spendSk` or wallet-derived claim secrets (`Grok WALLET-001`).
+ * Typed actions MUST NEVER run against arbitrary untrusted remote circuit verifier IDs.
+ */
+export const PINNED_TYPED_ACTION_VERIFIER_IDS: Readonly<Record<string, ReadonlySet<string>>> =
+  Object.freeze({
+    consumeScopedPermitAndCall: new Set([
+      "8cf64c3b1ad09df90ac7e55e9cb7eca5d10cf1e3f406c3c333348000d7e1c46e",
+    ]),
+    shieldedTransfer: new Set([
+      "87ed3c145e8e458452229549b846f34f585fdec211dddc4d011df247b5cd3bcb",
+    ]),
+    shieldedMint: new Set([
+      "a11d0570203455369ca94e288b3672a473ef3e6f9023eaac2b90022a07327455",
+    ]),
+    shieldedFaucet: new Set([
+      "5b9d453d9467f88d6c50a1ded0aaf0db75b35f59bd569791ccfc0ffb0e8d7fe3",
+    ]),
+    shieldedDepositToEscrow: new Set([
+      "e30a07f3326124dc3f3fb3ba23b523270378d2e6d236691ee9998abdda32a652",
+    ]),
+    shieldedClaimFromEscrow: new Set([
+      "177473f99e7ed831cf4ea4d5c3d39f1b6b056ed79f5b0cffe2e25f03582ecdb3",
+    ]),
+    shieldedClaimToNote: new Set([
+      "8284a617be9a36f29e1f9791c61e663a2a7aa57ac336af71b691f4f74fe55acf",
+    ]),
+    shieldedWithdraw: new Set([
+      "f05077ef6c3b340f1406e35ee7ec2c4c6ba53cf48830886e783f90dab930a0f3",
+    ]),
+  });
 
 const ASCII_FTL2ST02 = new TextEncoder().encode("FTL2ST02");
 const ASCII_FTL2ST01 = new TextEncoder().encode("FTL2ST01");
@@ -55,14 +88,21 @@ function bytecodeContainsBytes(haystack: Uint8Array, needle: Uint8Array): boolea
 }
 
 /**
- * Detects whether a contract's live bytecode verifies `FTL2ST02` (`2`, Protocol V15 / `forc 0.8.7`)
- * or legacy `FTL2ST01` (`1`). Defaults to `2` when bytecode is absent (offline bundled fallback).
+ * Enforces Protocol V15 contract-bound `FTL2ST02` (`2`) unconditionally (`Grok WALLET-001`, `ZK-010`).
+ * Rejects any live contract bytecode that uses legacy unbound `FTL2ST01` or omits `FTL2ST02`.
+ * When `bytecode` is absent (offline bundled pinned circuit fallback), returns `2`.
  */
-export function detectL2StatementVersion(bytecode?: Uint8Array | null): 1 | 2 {
-  if (!bytecode || bytecode.length < 8) return 2;
+export function detectL2StatementVersion(bytecode?: Uint8Array | null): 2 {
+  if (!bytecode || bytecode.length === 0) return 2;
   if (bytecodeContainsBytes(bytecode, ASCII_FTL2ST02)) return 2;
-  if (bytecodeContainsBytes(bytecode, ASCII_FTL2ST01)) return 1;
-  return 2;
+  if (bytecodeContainsBytes(bytecode, ASCII_FTL2ST01)) {
+    throw new Error(
+      "Security block: legacy unbound FTL2ST01 L2 contracts are rejected; contract-bound FTL2ST02 (Protocol V15) is unconditionally required."
+    );
+  }
+  throw new Error(
+    "Security block: contract bytecode does not enforce contract-bound FTL2ST02 (Protocol V15) L2 statements."
+  );
 }
 
 const verifiedCache = new Map<string, VerifiedContractCircuits>();
@@ -277,26 +317,50 @@ export async function fetchVerifiedContractCircuits(
 
 /**
  * Resolves a compiled FIP-114 Level 2 circuit descriptor for `(contractAddr, functionName)`.
- * Security order (`Grok WALLET-003`, `WALLET-006`):
+ * Security order (`Grok WALLET-001`, `Grok WALLET-003`, `WALLET-006`):
+ * 0. Live bytecode MUST enforce contract-bound `FTL2ST02` (never legacy unbound `FTL2ST01`).
  * 1. If `bundledFallback` has a pinned circuit whose `verifier_id_hex` is committed in the live
  *    on-chain bytecode, ALWAYS prefer the bundled pinned circuit over any remote Fortscan payload!
- * 2. Otherwise, use Fortscan's on-chain bytecode-committed `l2_circuits` (for custom contracts
- *    such as `ShieldedFRC34Token`, `ShieldedAssetVault`, or custom `ScopedPermitFRC20` forks).
- * 3. Only if `!requireVerified` and Fortscan has no verified entry, allow `bundledFallback`.
+ * 2. Otherwise, use Fortscan's on-chain bytecode-committed `l2_circuits` — and when
+ *    `opts.allowedVerifierIds` is set (required for all typed actions touching `spendSk` or
+ *    wallet-derived claim secrets), strictly REJECT any circuit whose `verifier_id_hex` is not
+ *    in the pinned allowlist!
+ * 3. Only if `!requireVerified` and Fortscan has no verified entry, allow `bundledFallback`
+ *    (still gated on `opts.allowedVerifierIds`).
  */
 export async function resolveVerifiedCircuit(
   network: NetworkConfig,
   contractAddr: string,
   functionName: string,
   bundledFallback?: readonly CompiledForlicaCircuitJson[],
-  requireVerified = false
+  requireVerified = false,
+  opts?: { allowedVerifierIds?: ReadonlySet<string> | readonly string[] }
 ): Promise<ResolvedCircuit> {
   const verified = await fetchVerifiedContractCircuits(network, contractAddr);
   const bundledMatch = bundledFallback?.find(
     (c) => c.function_name === functionName || c.selector === functionName
   );
 
+  // Unconditionally reject legacy FTL2ST01-only contracts before accepting any circuit (`Grok WALLET-001`)
   const statementVersion = detectL2StatementVersion(verified?.bytecode);
+
+  const allowedSet: Set<string> | null = opts?.allowedVerifierIds
+    ? new Set(
+        Array.from(opts.allowedVerifierIds)
+          .map((id) => normalizeHex64(id))
+          .filter((id): id is string => Boolean(id))
+      )
+    : null;
+
+  const assertVerifierAllowed = (verifierIdHex: string, sourceLabel: string) => {
+    if (!allowedSet) return;
+    const norm = normalizeHex64(verifierIdHex);
+    if (!norm || !allowedSet.has(norm)) {
+      throw new Error(
+        `Security block: ${sourceLabel} circuit verifier_id (${verifierIdHex}) for ${contractAddr}::${functionName} is not in Honeypot's pinned allowlist for this typed action.`
+      );
+    }
+  };
 
   // 1. Prefer bundled pinned circuit whenever its verifier_id is directly committed in live bytecode!
   if (
@@ -304,6 +368,7 @@ export async function resolveVerifiedCircuit(
     verified?.bytecode &&
     isVerifierIdCommittedInBytecode(verified.bytecode, bundledMatch.verifier_id_hex)
   ) {
+    assertVerifierAllowed(bundledMatch.verifier_id_hex, "bundled");
     return {
       circuit: bundledMatch,
       source: "bundled",
@@ -320,6 +385,7 @@ export async function resolveVerifiedCircuit(
       (c) => c.function_name === functionName || c.selector === functionName
     );
     if (match) {
+      assertVerifierAllowed(match.verifier_id_hex, "remote");
       return {
         circuit: match,
         source: "fortscan-verified",
@@ -333,6 +399,7 @@ export async function resolveVerifiedCircuit(
 
   // 3. Offline / unverified standard bundled fallback (only when `!requireVerified`)
   if (!requireVerified && bundledMatch) {
+    assertVerifierAllowed(bundledMatch.verifier_id_hex, "bundled");
     return {
       circuit: bundledMatch,
       source: "bundled",

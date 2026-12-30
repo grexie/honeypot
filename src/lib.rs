@@ -2,7 +2,7 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 //! Honeypot — "A pot to store your honey"
-//! Ultra-compact `#![no_std]` closed-source Solid Hosted WASI Preview 2 server (zero `core::fmt`).
+//! Ultra-compact `#![no_std]` Solid WASI Preview 2 server (zero `core::fmt`).
 
 extern crate alloc;
 
@@ -504,7 +504,7 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 200,
                 "application/json; charset=utf-8",
                 "no-store",
-                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"0.8.7","fortitude_protocol":"v0.8.7-koalabear-v14","closed_source":true,"runtime":"solid-hosted-wasip2"}"#,
+                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"0.8.9","fortitude_protocol":"v0.8.9-koalabear-v16","license":"MIT OR Apache-2.0","runtime":"solid-wasip2"}"#,
                 false,
             );
             return;
@@ -4191,10 +4191,11 @@ mod tests {
         set_mock_now_ms(1_780_000_000_000);
         let contract = test_fort1_addr();
 
-        // R4-3: `$wallet.spendSk` inside `params.private_digests` MUST BE ACCEPTED!
+        // WALLET-001 + R4-3: `$wallet.contractSpendSk` inside `params.private_digests` MUST BE ACCEPTED,
+        // while global `$wallet.spendSk` MUST BE UNCONDITIONALLY REJECTED in generic `verified_l2_call`!
         let ok_args = format!(
-            r#"{{"chain_id":4314,"action_type":"verified_l2_call","contract_address":"{}","params":{{"function_name":"depositFRC20WithTagProof","args":{{"asset":"{}"}},"private_digests":{{"spendSk":"$wallet.spendSk"}},"public_bytes32":{{"depositNf":"$wallet.poseidon2(0x46545201, $wallet.spendSk, 0x1111111111111111111111111111111111111111111111111111111111111111)"}}}}}}"#,
-            contract, contract
+            r#"{{"chain_id":4314,"action_type":"verified_l2_call","contract_address":"{}","params":{{"function_name":"contractScopedAction","args":{{"asset":"{}"}},"private_digests":{{"contractSpendSk":"$wallet.contractSpendSk"}},"public_bytes32":{{"actionNf":"$wallet.poseidon2(0x46545201, $wallet.domainSeparator:{}, $wallet.contractSpendSk, 0x1111111111111111111111111111111111111111111111111111111111111111)"}}}}}}"#,
+            contract, contract, contract
         );
         let ok_res = mcp::execute_honeypot_tool(
             "honeypot_create_shielded_action_link",
@@ -4202,7 +4203,24 @@ mod tests {
             "hp_vault_r4",
             "https://honeypot.grexie.com",
         );
-        assert!(ok_res.contains(r#""isError":false"#), "R4-3 valid placeholder rejected: {}", ok_res);
+        assert!(ok_res.contains(r#""isError":false"#), "R4-3 valid contractSpendSk placeholder rejected: {}", ok_res);
+
+        // Global `$wallet.spendSk` in generic `verified_l2_call` MUST BE REJECTED (`Grok WALLET-001`)!
+        let global_sk_args = format!(
+            r#"{{"chain_id":4314,"action_type":"verified_l2_call","contract_address":"{}","params":{{"function_name":"depositFRC20WithTagProof","args":{{"asset":"{}"}},"private_digests":{{"spendSk":"$wallet.spendSk"}},"public_bytes32":{{"depositNf":"$wallet.poseidon2(0x46545201, $wallet.spendSk, 0x1111111111111111111111111111111111111111111111111111111111111111)"}}}}}}"#,
+            contract, contract
+        );
+        let global_sk_res = mcp::execute_honeypot_tool(
+            "honeypot_create_shielded_action_link",
+            &global_sk_args,
+            "hp_vault_r4",
+            "https://honeypot.grexie.com",
+        );
+        assert!(
+            global_sk_res.contains(r#""isError":true"#),
+            "WALLET-001 global $wallet.spendSk MUST be rejected in verified_l2_call: {}",
+            global_sk_res
+        );
 
         // Literal hex secret inside `params.private_digests.spendSk` MUST BE REJECTED!
         let lit_args = format!(
@@ -4467,5 +4485,161 @@ mod tests {
         }
         assert_eq!(mcp::oauth_register_inner(dcr_body, Some("203.0.113.1")).0, 429);
         assert_eq!(mcp::oauth_register_inner(dcr_body, Some("203.0.113.2")).0, 201);
+    }
+
+    #[test]
+    fn test_r5_6_shielded_action_claim_requires_from_contract_or_from_pool() {
+        db::mock_clear();
+        set_mock_now_ms(1_780_000_000_000);
+        let contract = test_fort1_addr();
+
+        // 1. frc34_claim_from_escrow missing `from_contract` -> MUST REJECT naming `from_contract`
+        let missing_fc = format!(
+            r#"{{"chain_id":4314,"action_type":"frc34_claim_from_escrow","contract_address":"{}","params":{{"claim_label":"swap-1"}}}}"#,
+            contract
+        );
+        let res_missing_fc = mcp::execute_honeypot_tool(
+            "honeypot_create_shielded_action_link",
+            &missing_fc,
+            "hp_vault_r56",
+            "https://honeypot.grexie.com",
+        );
+        assert!(res_missing_fc.contains(r#""isError":true"#), "expected rejection: {}", res_missing_fc);
+        assert!(res_missing_fc.contains("from_contract"), "error must name from_contract: {}", res_missing_fc);
+
+        // 2. frc34_claim_from_escrow invalid `from_contract` -> MUST REJECT naming `from_contract`
+        let bad_fc = format!(
+            r#"{{"chain_id":4314,"action_type":"frc34_claim_from_escrow","contract_address":"{}","params":{{"from_contract":"not-a-fort-addr","claim_label":"swap-1"}}}}"#,
+            contract
+        );
+        let res_bad_fc = mcp::execute_honeypot_tool(
+            "honeypot_create_shielded_action_link",
+            &bad_fc,
+            "hp_vault_r56",
+            "https://honeypot.grexie.com",
+        );
+        assert!(res_bad_fc.contains(r#""isError":true"#));
+        assert!(res_bad_fc.contains("from_contract"));
+
+        // 3. frc34_claim_from_escrow valid Bech32m `from_contract` -> ACCEPTED
+        let ok_fc = format!(
+            r#"{{"chain_id":4314,"action_type":"frc34_claim_from_escrow","contract_address":"{}","params":{{"from_contract":"{}","claim_label":"swap-1"}}}}"#,
+            contract, contract
+        );
+        let res_ok_fc = mcp::execute_honeypot_tool(
+            "honeypot_create_shielded_action_link",
+            &ok_fc,
+            "hp_vault_r56",
+            "https://honeypot.grexie.com",
+        );
+        assert!(res_ok_fc.contains(r#""isError":false"#), "valid frc34_claim_from_escrow failed: {}", res_ok_fc);
+
+        // 4. fortswap_redeem_claim missing `from_pool` / `from_contract` -> MUST REJECT naming `from_pool` & `from_contract`
+        let missing_fp = format!(
+            r#"{{"chain_id":4314,"action_type":"fortswap_redeem_claim","contract_address":"{}","params":{{"claim_label":"swap-2"}}}}"#,
+            contract
+        );
+        let res_missing_fp = mcp::execute_honeypot_tool(
+            "honeypot_create_shielded_action_link",
+            &missing_fp,
+            "hp_vault_r56",
+            "https://honeypot.grexie.com",
+        );
+        assert!(res_missing_fp.contains(r#""isError":true"#), "expected rejection: {}", res_missing_fp);
+        assert!(res_missing_fp.contains("from_pool") && res_missing_fp.contains("from_contract"));
+
+        // 5. fortswap_redeem_claim invalid `from_pool` -> MUST REJECT naming `from_pool`
+        let bad_fp = format!(
+            r#"{{"chain_id":4314,"action_type":"fortswap_redeem_claim","contract_address":"{}","params":{{"from_pool":"0x1234","claim_label":"swap-2"}}}}"#,
+            contract
+        );
+        let res_bad_fp = mcp::execute_honeypot_tool(
+            "honeypot_create_shielded_action_link",
+            &bad_fp,
+            "hp_vault_r56",
+            "https://honeypot.grexie.com",
+        );
+        assert!(res_bad_fp.contains(r#""isError":true"#));
+        assert!(res_bad_fp.contains("from_pool"));
+
+        // 6. fortswap_redeem_claim valid Bech32m `from_pool` AND `from_contract` alias -> ACCEPTED
+        let ok_fp = format!(
+            r#"{{"chain_id":4314,"action_type":"fortswap_redeem_claim","contract_address":"{}","params":{{"from_pool":"{}","claim_label":"swap-2"}}}}"#,
+            contract, contract
+        );
+        let res_ok_fp = mcp::execute_honeypot_tool(
+            "honeypot_create_shielded_action_link",
+            &ok_fp,
+            "hp_vault_r56",
+            "https://honeypot.grexie.com",
+        );
+        assert!(res_ok_fp.contains(r#""isError":false"#), "valid fortswap_redeem_claim failed: {}", res_ok_fp);
+
+        let ok_fp_alias = format!(
+            r#"{{"chain_id":4314,"action_type":"fortswap_redeem_claim","contract_address":"{}","params":{{"from_contract":"{}","claim_label":"swap-2b"}}}}"#,
+            contract, contract
+        );
+        let res_ok_fp_alias = mcp::execute_honeypot_tool(
+            "honeypot_create_shielded_action_link",
+            &ok_fp_alias,
+            "hp_vault_r56",
+            "https://honeypot.grexie.com",
+        );
+        assert!(res_ok_fp_alias.contains(r#""isError":false"#), "valid fortswap_redeem_claim from_contract alias failed: {}", res_ok_fp_alias);
+
+        // 7. fortswap_claim_to_vault_note missing `from_pool` -> MUST REJECT, valid -> ACCEPTED
+        let missing_ctn = format!(
+            r#"{{"chain_id":4314,"action_type":"fortswap_claim_to_vault_note","contract_address":"{}","params":{{"claim_label":"swap-3"}}}}"#,
+            contract
+        );
+        let res_missing_ctn = mcp::execute_honeypot_tool(
+            "honeypot_create_shielded_action_link",
+            &missing_ctn,
+            "hp_vault_r56",
+            "https://honeypot.grexie.com",
+        );
+        assert!(res_missing_ctn.contains(r#""isError":true"#));
+        assert!(res_missing_ctn.contains("from_pool"));
+
+        let ok_ctn = format!(
+            r#"{{"chain_id":4314,"action_type":"fortswap_claim_to_vault_note","contract_address":"{}","params":{{"from_pool":"{}","claim_label":"swap-3"}}}}"#,
+            contract, contract
+        );
+        let res_ok_ctn = mcp::execute_honeypot_tool(
+            "honeypot_create_shielded_action_link",
+            &ok_ctn,
+            "hp_vault_r56",
+            "https://honeypot.grexie.com",
+        );
+        assert!(res_ok_ctn.contains(r#""isError":false"#));
+    }
+
+    #[test]
+    fn test_r4_6_and_r5_6_mcp_tool_schemas() {
+        assert!(is_valid_json_object(mcp::MCP_TOOLS_JSON), "MCP_TOOLS_JSON must be valid JSON");
+
+        // Locate honeypot_create_permit_link block (`R4-6` residual)
+        let permit_idx = mcp::MCP_TOOLS_JSON
+            .find(r#""name":"honeypot_create_permit_link""#)
+            .expect("honeypot_create_permit_link missing from MCP_TOOLS_JSON");
+        let shielded_idx = mcp::MCP_TOOLS_JSON
+            .find(r#""name":"honeypot_create_shielded_action_link""#)
+            .expect("honeypot_create_shielded_action_link missing from MCP_TOOLS_JSON");
+        let deploy_idx = mcp::MCP_TOOLS_JSON
+            .find(r#""name":"honeypot_create_deploy_link""#)
+            .expect("honeypot_create_deploy_link missing from MCP_TOOLS_JSON");
+
+        let permit_schema = &mcp::MCP_TOOLS_JSON[permit_idx..shielded_idx];
+        assert!(permit_schema.contains(r#""derived_slots""#), "permit schema missing derived_slots");
+        assert!(permit_schema.contains(r#""payout_slots""#), "permit schema missing payout_slots");
+        assert!(permit_schema.contains(r#""scoped_tag_slots""#), "permit schema missing scoped_tag_slots");
+        assert!(permit_schema.contains(r#""from_contract""#), "permit derived_slots.claim missing from_contract");
+
+        // Locate honeypot_create_shielded_action_link block (`R5-6`)
+        let shielded_schema = &mcp::MCP_TOOLS_JSON[shielded_idx..deploy_idx];
+        assert!(shielded_schema.contains(r#""from_contract""#), "shielded action schema missing from_contract property");
+        assert!(shielded_schema.contains(r#""from_pool""#), "shielded action schema missing from_pool property");
+        assert!(shielded_schema.contains("frc34_claim_from_escrow"), "shielded action schema missing frc34_claim_from_escrow");
+        assert!(shielded_schema.contains("fortswap_redeem_claim"), "shielded action schema missing fortswap_redeem_claim");
     }
 }

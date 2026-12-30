@@ -42,6 +42,8 @@ import {
   simulateFortitudeWriteCall,
   validateContractActivityScope,
   verifyAndBuildAuditReceipt,
+  type DecryptedContractActivityView,
+  type DecryptedNoteView,
   type EncryptedNoteWire,
   type ValidatedWriteCall,
   type ViewSessionGrant,
@@ -106,7 +108,7 @@ export interface OracleBridgePanelProps {
   onSelectAccount?: (accountId: string) => void;
   allNetworks: NetworkConfig[];
   onLock?: () => void;
-  onAuthorizeAction?: (actionLabel: string) => Promise<void>;
+  onAuthorizeAction: (actionLabel: string) => Promise<void>;
   onRecordActivity?: (entry: {
     chainKey: string;
     chainName: string;
@@ -144,6 +146,27 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
   const [busy, setBusy] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [lastLog, setLastLog] = useState<string | null>(null);
+  // EXPLORER-006: Plaintext decrypted note & shielded-contract views stay strictly inside Honeypot's wallet origin!
+  const [localNotesView, setLocalNotesView] = useState<{
+    txHash: string;
+    blockHeight: number;
+    notes: DecryptedNoteView[];
+  } | null>(null);
+  const [localActivityView, setLocalActivityView] =
+    useState<DecryptedContractActivityView | null>(null);
+
+  useEffect(() => {
+    // Zeroize wallet-origin decrypted views immediately on lock, account switch, or view-session expiry/revoke.
+    if (!unlocked || !viewSession) {
+      setLocalNotesView(null);
+      setLocalActivityView(null);
+    }
+  }, [unlocked, activeAccount?.id, viewSession]);
+
+  useEffect(() => {
+    setLocalNotesView(null);
+    setLocalActivityView(null);
+  }, [activeAccount?.id]);
 
   const portRef = useRef<MessagePort | null>(null);
   const preUnlockQueueRef = useRef<WalletBridgeRequest[]>([]);
@@ -238,6 +261,8 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
 
         case "fort_revokeViewSession": {
           setViewSession(null);
+          setLocalNotesView(null);
+          setLocalActivityView(null);
           setLastLog("Read-only view session revoked by Fortscan.");
           replyOk(req.id, { revoked: true });
           return;
@@ -277,13 +302,26 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
             decryptShieldedNoteViewingOnly(acct.fortitude!.viewingDk, n)
           );
           const matched = results.filter((r) => r.matched).length;
+          // EXPLORER-006: Render plaintext values, memos, and directions strictly inside the
+          // Honeypot wallet origin; return only redacted match flags across MessageChannel.
+          setLocalNotesView({
+            txHash: String(params.txHash || ""),
+            blockHeight: h,
+            notes: results,
+          });
+          const redactedResults = results.map((r) => ({
+            outputIndex: r.outputIndex,
+            matched: Boolean(r.matched),
+            renderedInWalletOrigin: true as const,
+            ...(typeof r.leafIndex === "number" ? { leafIndex: r.leafIndex } : {}),
+          }));
           setViewSession((prev) =>
             prev ? { ...prev, decryptedCount: prev.decryptedCount + notes.length } : null
           );
           setLastLog(
             `Scanned ${notes.length} note(s) at block #${h.toLocaleString()} (${matched} matched).`
           );
-          replyOk(req.id, results);
+          replyOk(req.id, redactedResults);
           return;
         }
 
@@ -320,10 +358,30 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
               scope: vs.scope,
               logs: Array.isArray(params.logs) ? params.logs : [],
             });
+            const hasHoldings =
+              (typeof view.totalBalanceBaseUnits === "string" &&
+                /^\d+$/.test(view.totalBalanceBaseUnits) &&
+                BigInt(view.totalBalanceBaseUnits) > 0n) ||
+              (Array.isArray(view.tokenIdsHex) && view.tokenIdsHex.length > 0);
+            const hasMatchedActivity =
+              view.matchedNotesCount > 0 || (Array.isArray(view.items) && view.items.length > 0);
+            // EXPLORER-006: Render plaintext balances, token IDs, and per-tx items strictly
+            // inside Honeypot; return only redacted summary flags over MessageChannel.
+            setLocalActivityView(view);
+            const redactedView = {
+              contractAddress: view.contractAddress,
+              standard: view.standard,
+              renderedInWalletOrigin: true as const,
+              matchedNotesCount: view.matchedNotesCount,
+              summaryFlags: {
+                hasHoldings,
+                hasMatchedActivity,
+              },
+            };
             setLastLog(
               `Decrypted ${params.standard} activity (${view.matchedNotesCount} owned note(s)).`
             );
-            replyOk(req.id, view);
+            replyOk(req.id, redactedView);
           } catch (err: any) {
             replyErr(req.id, "DECRYPT_FAILED", err?.message || "Failed to decrypt contract activity");
           }
@@ -338,7 +396,17 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
           }
           if (Date.now() >= vs.grant.expiresAtMs) {
             setViewSession(null);
+            setLocalNotesView(null);
+            setLocalActivityView(null);
             replyErr(req.id, "SESSION_EXPIRED", "Read-only view session expired.");
+            return;
+          }
+          const h = Number(params.blockHeight ?? 0);
+          if (
+            (vs.scope?.minBlockHeight !== undefined && h < vs.scope.minBlockHeight) ||
+            (vs.scope?.maxBlockHeight !== undefined && h > vs.scope.maxBlockHeight)
+          ) {
+            replyErr(req.id, "OUT_OF_SCOPE", "Block height outside approved view session scope.");
             return;
           }
           setConsentQueue((q) => [
@@ -347,7 +415,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
               kind: "audit_receipt",
               req,
               txHash: String(params.txHash || ""),
-              blockHeight: Number(params.blockHeight ?? 0),
+              blockHeight: h,
               outputIndex: Number(params.outputIndex ?? 0),
               note: params.note,
               merklePath: params.merklePath,
@@ -596,10 +664,8 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
 
     try {
       if (currentConsent.kind === "view_session") {
-        // Require Passkey/passphrase verification before granting viewing oracle (`WALLET-011`)
-        if (onAuthorizeAction) {
-          await onAuthorizeAction(`Approve Fortscan read-only view session (Chain ${currentConsent.chainId})`);
-        }
+        // Require Passkey/passphrase verification before granting viewing oracle (`WALLET-011`, `Grok WALLET-006`)
+        await onAuthorizeAction(`Approve Fortscan read-only view session (Chain ${currentConsent.chainId})`);
         const grant: ViewSessionGrant = {
           sessionId: randomSessionId("view"),
           chainId: currentConsent.chainId,
@@ -618,26 +684,13 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
       }
 
       if (currentConsent.kind === "write_session") {
-        if (onAuthorizeAction) {
-          await onAuthorizeAction(`Approve Fortscan contract write bridge (Chain ${currentConsent.chainId})`);
-        }
-        // Only disclose a single explicitly-scoped contract tag when allowlist has 1 target (`WALLET-003`)
-        let callerTagByContract: Record<string, string> | undefined;
-        if (currentConsent.contractAllowlist?.length === 1) {
-          await ensureFortZkReady();
-          const addr = currentConsent.contractAllowlist[0];
-          try {
-            const tag = await getFortShieldedContractTag(activeAccount.fortitude, addr);
-            callerTagByContract = { [addr]: bytesToHex(tag) };
-          } catch {
-            // skip
-          }
-        }
+        await onAuthorizeAction(`Approve Fortscan contract write bridge (Chain ${currentConsent.chainId})`);
+        // EXPLORER-006: Strictly omit `callerTagByContract` from cross-origin WriteSessionGrant
+        // so explorer JS never learns wallet-derived contract tags (matches WriteSessionGrantSchema.strict()).
         const grant: WriteSessionGrant = {
           writeSessionId: randomSessionId("write"),
           chainId: currentConsent.chainId,
           walletLabel: `Honeypot, ${activeAccount.label}`,
-          ...(callerTagByContract ? { callerTagByContract } : {}),
         };
         setWriteSession({
           grant,
@@ -651,9 +704,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
       }
 
       if (currentConsent.kind === "audit_receipt") {
-        if (onAuthorizeAction) {
-          await onAuthorizeAction("Export shielded audit receipt");
-        }
+        await onAuthorizeAction("Export shielded audit receipt");
         const net = findFortNetwork(viewSession?.grant.chainId ?? 4314);
         if (!net) {
           throw new Error("Active Fortitude network not configured for audit receipt verification.");
@@ -700,8 +751,31 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
           commitments: targetCommitments,
           verifiedNoteRoot,
         });
-        setLastLog(`Verified & exported single-note audit receipt for leaf #${leafIdx}.`);
-        replyOk(currentConsent.req.id, bundle);
+        // EXPLORER-006: Download the sensitive single-note audit receipt JSON strictly inside
+        // Honeypot's wallet origin so `blindingHex`, `valueBaseUnits`, and `memoUtf8` never
+        // cross MessageChannel into explorer JS!
+        try {
+          const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+            type: "application/json",
+          });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `fortitude-audit-receipt-${currentConsent.txHash.slice(0, 10)}-out${currentConsent.outputIndex}.json`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 10_000);
+        } catch {
+          // non-DOM test environments
+        }
+        setLastLog(`Verified & downloaded single-note audit receipt for leaf #${leafIdx} in Honeypot.`);
+        replyOk(currentConsent.req.id, {
+          exportedInWalletOrigin: true as const,
+          txHash: currentConsent.txHash,
+          outputIndex: currentConsent.outputIndex,
+          commitmentHex: bundle.commitmentHex,
+        });
         popConsent();
         return;
       }
@@ -710,9 +784,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
         if (currentConsent.simResult && !currentConsent.simResult.ok && !simFailAck) {
           throw new Error("Check the acknowledgement box to proceed despite dry-run simulation failure.");
         }
-        if (onAuthorizeAction) {
-          await onAuthorizeAction("Sign Fortitude contract call");
-        }
+        await onAuthorizeAction("Sign Fortitude contract call");
         const net = findFortNetwork(currentConsent.chainId);
         if (!net || net.isComingSoon) {
           throw new Error(`Fortitude chain ${currentConsent.chainId} is not live in Honeypot.`);
@@ -897,6 +969,8 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
                 onClick={() => {
                   setViewSession(null);
                   setWriteSession(null);
+                  setLocalNotesView(null);
+                  setLocalActivityView(null);
                   onLock();
                 }}
               >
@@ -940,6 +1014,8 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
                 onClick={() => {
                   setViewSession(null);
                   setWriteSession(null);
+                  setLocalNotesView(null);
+                  setLocalActivityView(null);
                   setLastLog("All Fortscan sessions revoked locally.");
                 }}
               >
@@ -1255,6 +1331,128 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
                   }}
                 >
                   {lastLog}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* EXPLORER-006: Wallet-Origin-Only Decrypted Shielded Note View */}
+          {localNotesView && (
+            <div className="hp-wallet-card" style={{ padding: 16 }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  marginBottom: 8,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: "13.5px", color: "var(--text)" }}>
+                  <Eye size={15} color="var(--success)" />
+                  Decrypted Notes (Wallet-Origin Only)
+                </div>
+                <button
+                  type="button"
+                  className="hp-btn-secondary"
+                  style={{ padding: "3px 8px", fontSize: "11px" }}
+                  onClick={() => setLocalNotesView(null)}
+                >
+                  Clear
+                </button>
+              </div>
+              <div style={{ fontSize: "11.5px", color: "var(--text-muted)", marginBottom: 8, fontFamily: "var(--font-mono)" }}>
+                Block #{localNotesView.blockHeight.toLocaleString()}
+                {localNotesView.txHash ? ` · Tx ${localNotesView.txHash.slice(0, 14)}…` : ""}
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {localNotesView.notes.map((n) => (
+                  <div
+                    key={n.outputIndex}
+                    className="hp-card-box"
+                    style={{ marginBottom: 0, padding: "8px 10px", fontSize: "12px" }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                      <strong>
+                        Output #{n.outputIndex}
+                        {typeof n.leafIndex === "number" ? ` (Leaf #${n.leafIndex})` : ""}
+                      </strong>
+                      <span style={{ color: n.matched ? "var(--success)" : "var(--text-subtle)", fontWeight: 600 }}>
+                        {n.matched ? (n.direction ?? "in").toUpperCase() : "Unmatched"}
+                      </span>
+                    </div>
+                    {n.matched && (
+                      <div style={{ marginTop: 4, fontFamily: "var(--font-mono)", fontSize: "12px", color: "var(--text)" }}>
+                        {n.valueBaseUnits && /^\d+$/.test(n.valueBaseUnits)
+                          ? `${formatFortUnits(BigInt(n.valueBaseUnits))} FORT`
+                          : "0 FORT"}
+                        {n.memoUtf8 ? ` · "${n.memoUtf8}"` : ""}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* EXPLORER-006: Wallet-Origin-Only Shielded Contract Holdings & Activity View */}
+          {localActivityView && (
+            <div className="hp-wallet-card" style={{ padding: 16 }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  marginBottom: 8,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: "13.5px", color: "var(--text)" }}>
+                  <ShieldCheck size={15} color="var(--success)" />
+                  {localActivityView.standard} Activity (Wallet-Origin Only)
+                </div>
+                <button
+                  type="button"
+                  className="hp-btn-secondary"
+                  style={{ padding: "3px 8px", fontSize: "11px" }}
+                  onClick={() => setLocalActivityView(null)}
+                >
+                  Clear
+                </button>
+              </div>
+              <div style={{ fontSize: "11.5px", color: "var(--text-muted)", marginBottom: 8, fontFamily: "var(--font-mono)", wordBreak: "break-all" }}>
+                {localActivityView.contractAddress}
+              </div>
+              <div className="hp-card-box" style={{ marginBottom: 8, padding: "8px 10px", fontSize: "12px" }}>
+                {localActivityView.totalBalanceBaseUnits && (
+                  <div>
+                    <strong>Owned Balance:</strong>{" "}
+                    <code>{localActivityView.totalBalanceBaseUnits}</code> base units
+                  </div>
+                )}
+                {localActivityView.tokenIdsHex && localActivityView.tokenIdsHex.length > 0 && (
+                  <div>
+                    <strong>Owned Token IDs:</strong> {localActivityView.tokenIdsHex.length}
+                  </div>
+                )}
+                <div>
+                  <strong>Matched Notes:</strong> {localActivityView.matchedNotesCount} ({localActivityView.items.length} event(s))
+                </div>
+              </div>
+              {localActivityView.items.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 5, maxHeight: 180, overflowY: "auto" }}>
+                  {localActivityView.items.map((it, idx) => (
+                    <div
+                      key={`${it.txHash}-${it.logIndex}-${idx}`}
+                      className="hp-card-box"
+                      style={{ marginBottom: 0, padding: "6px 9px", fontSize: "11.5px", fontFamily: "var(--font-mono)" }}
+                    >
+                      <span>#{it.blockHeight}</span> · <strong>{it.direction.toUpperCase()}</strong>
+                      {it.valueBaseUnits ? ` · ${it.valueBaseUnits}` : ""}
+                      {it.tokenIdHex ? ` · token ${it.tokenIdHex.slice(0, 12)}…` : ""}
+                      {it.spent ? " (spent)" : ""}
+                    </div>
+                  ))}
                 </div>
               )}
             </div>

@@ -44,7 +44,7 @@ import {
   type ShieldedTxEnvelope,
 } from "../crypto/fortitude";
 import type { NetworkConfig } from "./networks";
-import { resolveVerifiedCircuit } from "./verifiedCircuits";
+import { PINNED_TYPED_ACTION_VERIFIER_IDS, resolveVerifiedCircuit } from "./verifiedCircuits";
 import {
   deriveDeterministicClaimNonce,
   deriveWalletClaimSecret,
@@ -768,7 +768,8 @@ export async function buildFrc34ShieldedTransferEnvelope(args: {
       args.contractAddress,
       "shieldedTransfer",
       FRC34_CIRCUITS,
-      false
+      false,
+      { allowedVerifierIds: PINNED_TYPED_ACTION_VERIFIER_IDS.shieldedTransfer }
     );
     const transferCirc = resolvedTransfer.circuit;
 
@@ -879,7 +880,8 @@ export async function buildFrc34DepositToEscrowEnvelope(args: {
     args.tokenAddress,
     "shieldedDepositToEscrow",
     undefined,
-    true
+    true,
+    { allowedVerifierIds: PINNED_TYPED_ACTION_VERIFIER_IDS.shieldedDepositToEscrow }
   );
 
   let in0: OwnedFrc34Note | undefined = state.ownedNotes.find((n) => n.value >= args.amount);
@@ -1093,7 +1095,8 @@ export async function buildFrc34ClaimFromEscrowEnvelope(args: {
     args.tokenAddress,
     "shieldedClaimFromEscrow",
     undefined,
-    true
+    true,
+    { allowedVerifierIds: PINNED_TYPED_ACTION_VERIFIER_IDS.shieldedClaimFromEscrow }
   );
 
   const DOM_FS_CLAIM = 0x46545306;
@@ -1438,7 +1441,8 @@ export async function buildFrc34MintEnvelope(args: {
         args.contractAddress,
         "shieldedFaucet",
         undefined,
-        true
+        true,
+        { allowedVerifierIds: PINNED_TYPED_ACTION_VERIFIER_IDS.shieldedFaucet }
       );
       const faucetNonce = randomCanonicalDigest();
       const mintNf = zkPoseidon2Sponge(DOM_FRC34_MINT_NF, [domainSep, faucetNonce]);
@@ -1497,7 +1501,8 @@ export async function buildFrc34MintEnvelope(args: {
         args.contractAddress,
         "shieldedMint",
         FRC34_CIRCUITS,
-        false
+        false,
+        { allowedVerifierIds: PINNED_TYPED_ACTION_VERIFIER_IDS.shieldedMint }
       );
       const mintNonce = randomCanonicalDigest();
       const mintNf = deriveFrc34MintNullifier(domainSep, minterSk!, mintNonce);

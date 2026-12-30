@@ -25,7 +25,6 @@ import {
   authenticateWithPasskey,
   createPasskeyWithPrf,
   DEFAULT_ARGON2_PARAMS,
-  decryptVaultWithPassphrase,
   decryptVaultWithPrf,
   deriveCloudAuth,
   derivePassphraseCloudAuth,
@@ -34,6 +33,7 @@ import {
   isWebAuthnSupported,
   MIN_NEW_PASSPHRASE_LEN,
   toBase64Url,
+  unlockAndUpgradePassphraseVault,
   type EncryptedVaultEnvelope,
   type VaultPayload,
 } from "../crypto/passkey";
@@ -53,6 +53,10 @@ export interface UnlockedSession {
   passphraseSaltB64?: string;
   passphraseScheme?: EncryptedVaultEnvelope["scheme"];
   passphraseKdfParams?: EncryptedVaultEnvelope["kdfParams"];
+  /** Set when a legacy passphrase (<12 chars) unlocked a vault; triggers non-dismissible upgrade modal (`WALLET-005`). */
+  requiresPassphraseStrengthUpgrade?: boolean;
+  /** Retained until cloud accepts the upgraded Argon2id authHash if the initial upgrade push failed offline. */
+  pendingLegacyAuthToken?: string;
   authToken: string;
   authHash: string;
   payload: VaultPayload;
@@ -376,76 +380,57 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
         });
         const { record: chosen, needsCloudPush } = reconcileVaultRecords(cloudRec, localRec);
         const activeRec = chosen ?? localRec;
-        const payload = await decryptVaultWithPassphrase(activeRec.envelope, fallbackPassphrase);
 
-        // Transparent KDF upgrade from legacy PBKDF2 to memory-hard Argon2id when passphrase >= 12 chars (`Grok WALLET-005`)
-        const shouldMigrateToArgon2 =
-          activeRec.envelope.scheme !== "passphrase-argon2id-hkdf-aes256gcm" &&
-          fallbackPassphrase.length >= MIN_NEW_PASSPHRASE_LEN;
-        let finalScheme: EncryptedVaultEnvelope["scheme"] = activeRec.envelope.scheme;
-        let finalKdfParams = activeRec.envelope.kdfParams;
-        let finalAuthToken = legacyAuthToken;
-        let finalAuthHash = legacyAuthHash;
+        // Unconditionally upgrade ANY legacy PBKDF2 vault (including 8..=11 char passphrases!) to
+        // memory-hard Argon2id (t=2, 19 MiB) BEFORE syncing back to cloud (`Grok WALLET-005`).
+        if (activeRec.envelope.scheme !== "passphrase-argon2id-hkdf-aes256gcm") {
+          setStatus("Upgrading vault encryption to Argon2id (memory-hard KDF)...");
+        }
+        const upgraded = await unlockAndUpgradePassphraseVault(
+          activeRec.envelope,
+          fallbackPassphrase
+        );
         let cloudSynced = !needsCloudPush;
 
-        if (shouldMigrateToArgon2) {
-          setStatus("Upgrading vault encryption to Argon2id (memory-hard KDF)...");
-          finalScheme = "passphrase-argon2id-hkdf-aes256gcm";
-          finalKdfParams = { ...DEFAULT_ARGON2_PARAMS };
-          const nextAuth = await derivePassphraseCloudAuth(
-            fallbackPassphrase,
-            activeRec.envelope.saltB64,
-            finalScheme,
-            finalKdfParams
-          );
-          finalAuthToken = nextAuth.authToken;
-          finalAuthHash = nextAuth.authHash;
-          const envelope = await encryptVaultWithPassphrase(
-            payload,
-            fallbackPassphrase,
-            activeRec.envelope.saltB64,
-            { scheme: finalScheme, kdfParams: finalKdfParams, enforceMinLength: false }
-          );
+        if (upgraded.upgradedFromLegacyKdf || needsCloudPush) {
+          const envelopeToPush = upgraded.upgradedFromLegacyKdf
+            ? upgraded.upgradedEnvelope
+            : await encryptVaultWithPassphrase(
+                upgraded.payload,
+                fallbackPassphrase,
+                upgraded.saltB64,
+                {
+                  scheme: "passphrase-argon2id-hkdf-aes256gcm",
+                  kdfParams: upgraded.kdfParams,
+                  enforceMinLength: false,
+                }
+              );
           const pushed = await pushEncryptedVaultToCloud({
             vaultId: activeRec.vaultId,
-            seedFingerprint: computeSeedFingerprint(payload.mnemonic),
-            authHash: finalAuthHash,
-            authToken: finalAuthToken,
-            previousAuthToken: legacyAuthToken,
-            envelope,
-            updatedAt: Math.max(Date.now(), activeRec.updatedAt || payload.updatedAt || 0),
-          });
-          cloudSynced = pushed.synced;
-        } else if (needsCloudPush) {
-          const pushScheme =
-            activeRec.envelope.scheme === "passphrase-argon2id-hkdf-aes256gcm"
-              ? "passphrase-argon2id-hkdf-aes256gcm"
-              : "passphrase-pbkdf2-hkdf-aes256gcm";
-          const envelope = await encryptVaultWithPassphrase(
-            payload,
-            fallbackPassphrase,
-            activeRec.envelope.saltB64,
-            { scheme: pushScheme, kdfParams: finalKdfParams, enforceMinLength: false }
-          );
-          const pushed = await pushEncryptedVaultToCloud({
-            vaultId: activeRec.vaultId,
-            seedFingerprint: computeSeedFingerprint(payload.mnemonic),
-            authHash: finalAuthHash,
-            authToken: finalAuthToken,
-            envelope,
-            updatedAt: Math.max(Date.now(), activeRec.updatedAt || payload.updatedAt || 0),
+            seedFingerprint: computeSeedFingerprint(upgraded.payload.mnemonic),
+            authHash: upgraded.authHash,
+            authToken: upgraded.authToken,
+            ...(upgraded.previousAuthToken
+              ? { previousAuthToken: upgraded.previousAuthToken }
+              : {}),
+            envelope: envelopeToPush,
+            updatedAt: Math.max(Date.now(), activeRec.updatedAt || upgraded.payload.updatedAt || 0),
           });
           cloudSynced = pushed.synced;
         }
         onUnlocked({
           vaultId: activeRec.vaultId,
           passphrase: fallbackPassphrase,
-          passphraseSaltB64: activeRec.envelope.saltB64,
-          passphraseScheme: finalScheme,
-          passphraseKdfParams: finalKdfParams,
-          authToken: finalAuthToken,
-          authHash: finalAuthHash,
-          payload,
+          passphraseSaltB64: upgraded.saltB64,
+          passphraseScheme: upgraded.scheme,
+          passphraseKdfParams: upgraded.kdfParams,
+          requiresPassphraseStrengthUpgrade: upgraded.requiresPassphraseStrengthUpgrade,
+          ...(!cloudSynced && upgraded.previousAuthToken
+            ? { pendingLegacyAuthToken: upgraded.previousAuthToken }
+            : {}),
+          authToken: upgraded.authToken,
+          authHash: upgraded.authHash,
+          payload: upgraded.payload,
           cloudSynced,
         });
         return;

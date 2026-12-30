@@ -227,6 +227,8 @@ export interface FortDerivedSlotSpec {
     contract_address: string;
     claim_label: string;
     claim_nonce_hex?: string;
+    /** Optional pool/router/contract that opens the claim (R5-7; defaults to call target / permit spender). */
+    from_contract?: string;
   };
   scoped_tag_contract?: string;
 }
@@ -647,9 +649,39 @@ export function validateSlotSpecsForBytes(
         if (nonceHex && !/^[0-9a-f]{64}$/.test(nonceHex)) {
           return { ok: false, error: `derived_slots[${i}].claim.claim_nonce_hex must be 64 hex chars.` };
         }
+        const rawFromSnake =
+          typeof c.from_contract === "string" && c.from_contract.trim()
+            ? c.from_contract.trim()
+            : undefined;
+        const rawFromCamel =
+          typeof c.fromContract === "string" && c.fromContract.trim()
+            ? c.fromContract.trim()
+            : undefined;
+        if (rawFromSnake && rawFromCamel && rawFromSnake !== rawFromCamel) {
+          return {
+            ok: false,
+            error: `derived_slots[${i}].claim specifies conflicting from_contract and fromContract values.`,
+          };
+        }
+        const fromContract = rawFromSnake ?? rawFromCamel;
+        if (
+          (c.from_contract !== undefined && c.from_contract !== null && c.from_contract !== "" && !rawFromSnake) ||
+          (c.fromContract !== undefined && c.fromContract !== null && c.fromContract !== "" && !rawFromCamel) ||
+          (fromContract && !/^fort1[a-z0-9]{58}$/.test(fromContract))
+        ) {
+          return {
+            ok: false,
+            error: `derived_slots[${i}].claim.from_contract must be a valid fort1... address.`,
+          };
+        }
         derivedSlots.push({
           byte_offset: off,
-          claim: { contract_address: addr, claim_label: label, ...(nonceHex ? { claim_nonce_hex: nonceHex } : {}) },
+          claim: {
+            contract_address: addr,
+            claim_label: label,
+            ...(nonceHex ? { claim_nonce_hex: nonceHex } : {}),
+            ...(fromContract ? { from_contract: fromContract } : {}),
+          },
         });
       } else if (
         typeof s.scoped_tag_contract === "string" &&

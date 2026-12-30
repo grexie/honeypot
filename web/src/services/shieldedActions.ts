@@ -47,6 +47,7 @@ export interface ScopedTagSlotSpec {
 
 export interface PatchedClaimSummary {
   contract_address: string;
+  from_contract?: string;
   claim_label: string;
   claim_nonce_hex: string;
   claim_commitment_hex: string;
@@ -65,6 +66,8 @@ export async function patchCalldataWithSlots(args: {
   accountId: string;
   rawPayload: Uint8Array;
   origin?: string | null;
+  /** Default source contract/pool (`fromContract`) persisted on `derived_slots` claims when not supplied per-slot (`R5-7`: call target / permit spender). */
+  defaultFromContract?: string | null;
   scopedTagSlots?: ScopedTagSlotSpec[];
   derivedSlots?: FortDerivedSlotSpec[];
   payoutSlots?: FortPayoutSlotSpec[];
@@ -110,9 +113,16 @@ export async function patchCalldataWithSlots(args: {
           origin: args.origin,
           claimNonceHex: slot.claim.claim_nonce_hex,
         });
+        const slotFrom = slot.claim.from_contract?.trim() || "";
+        const fallbackFrom = args.defaultFromContract?.trim() || "";
+        const resolvedFromContract =
+          (/^fort1[a-z0-9]{58}$/.test(slotFrom) ? slotFrom : "") ||
+          (/^fort1[a-z0-9]{58}$/.test(fallbackFrom) ? fallbackFrom : "") ||
+          undefined;
         payload.set(hexToBytes(computed.claimCommitmentHex), off);
         claims.push({
           contract_address: slot.claim.contract_address,
+          ...(resolvedFromContract ? { from_contract: resolvedFromContract } : {}),
           claim_label: computed.claimLabel,
           claim_nonce_hex: computed.claimNonceHex,
           claim_commitment_hex: computed.claimCommitmentHex,
@@ -123,6 +133,7 @@ export async function patchCalldataWithSlots(args: {
           chainId: args.network.chainId,
           accountId: args.accountId,
           contractAddress: slot.claim.contract_address,
+          ...(resolvedFromContract ? { fromContract: resolvedFromContract } : {}),
           kind: "vault",
           ...(args.origin ? { origin: args.origin } : {}),
           claimLabel: computed.claimLabel,

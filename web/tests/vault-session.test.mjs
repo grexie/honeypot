@@ -10,19 +10,23 @@ if (!compiledDir) {
 }
 
 const {
+  authorizeDestructiveActionWithSession,
   confirmPasskeyAction,
   createRevealPassphraseVerifier,
+  DEFAULT_ARGON2_PARAMS,
   decryptVaultWithPassphrase,
   decryptVaultWithPrf,
   encryptVaultWithPassphrase,
   encryptVaultWithPrf,
   MIN_NEW_PASSPHRASE_LEN,
+  rotateVaultPassphrase,
   toBase64Url,
+  unlockAndUpgradePassphraseVault,
   unwrapSessionSecrets,
   verifyRevealPassphrase,
   wrapSessionSecrets,
 } = await import(pathToFileURL(path.join(compiledDir, "crypto/passkey.js")).href);
-const { reconcileVaultRecords } = await import(
+const { pushEncryptedVaultToCloud, reconcileVaultRecords } = await import(
   pathToFileURL(path.join(compiledDir, "services/vaultApi.js")).href
 );
 
@@ -302,4 +306,92 @@ test("reconcileVaultRecords keeps newer local state and never clobbers with stal
   const r4 = reconcileVaultRecords(null, newerLocal, "cred_1");
   assert.equal(r4.record, newerLocal);
   assert.equal(r4.needsCloudPush, true);
+});
+
+test("Grok WALLET-005: 8-char legacy PBKDF2 vault immediately upgrades to Argon2id (t=2, 19 MiB) on unlock and never syncs PBKDF2", async () => {
+  const payload = samplePayload();
+  // Create a legacy 8-char PBKDF2-210k vault
+  const legacyEnv = await encryptVaultWithPassphrase(payload, "legacy88", undefined, {
+    scheme: "passphrase-pbkdf2-hkdf-aes256gcm",
+    enforceMinLength: false,
+  });
+  assert.equal(legacyEnv.scheme, "passphrase-pbkdf2-hkdf-aes256gcm");
+
+  // Unlocking MUST immediately upgrade to Argon2id (t=2, 19 MiB) even for 8-char passphrase!
+  const upgraded = await unlockAndUpgradePassphraseVault(legacyEnv, "legacy88");
+  assert.deepEqual(upgraded.payload, payload);
+  assert.equal(upgraded.upgradedFromLegacyKdf, true);
+  assert.equal(upgraded.requiresPassphraseStrengthUpgrade, true);
+  assert.equal(upgraded.scheme, "passphrase-argon2id-hkdf-aes256gcm");
+  assert.deepEqual(upgraded.kdfParams, DEFAULT_ARGON2_PARAMS);
+  assert.equal(upgraded.upgradedEnvelope.scheme, "passphrase-argon2id-hkdf-aes256gcm");
+  assert.deepEqual(upgraded.upgradedEnvelope.kdfParams, { t: 2, m: 19456, p: 1 });
+  assert.ok(upgraded.previousAuthToken && upgraded.previousAuthToken !== upgraded.authToken);
+
+  // Upgraded Argon2id ciphertext decrypts cleanly with the 8-char passphrase until user rotates passphrase
+  const decAfterUpgrade = await decryptVaultWithPassphrase(upgraded.upgradedEnvelope, "legacy88");
+  assert.deepEqual(decAfterUpgrade, payload);
+
+  // pushEncryptedVaultToCloud MUST refuse to sync ANY PBKDF2-encrypted envelope back to server!
+  await assert.rejects(
+    () =>
+      pushEncryptedVaultToCloud({
+        vaultId: "hp_pp_legacy",
+        authHash: "aa".repeat(32),
+        authToken: "bb".repeat(32),
+        envelope: legacyEnv,
+        updatedAt: Date.now(),
+      }),
+    /refusing to sync a legacy PBKDF2/i
+  );
+
+  // rotateVaultPassphrase enforces >= 12 chars and produces fresh-salt Argon2id envelope
+  await assert.rejects(() => rotateVaultPassphrase(payload, "still-short"), /at least 12/);
+  const rotated = await rotateVaultPassphrase(payload, "brand-new-strong-passphrase-2026");
+  assert.equal(rotated.scheme, "passphrase-argon2id-hkdf-aes256gcm");
+  assert.notEqual(rotated.saltB64, legacyEnv.saltB64);
+  assert.deepEqual(
+    await decryptVaultWithPassphrase(rotated.envelope, "brand-new-strong-passphrase-2026"),
+    payload
+  );
+});
+
+test("Grok WALLET-006: confirmPasskeyAction and authorizeDestructiveActionWithSession NEVER bypass auth when credentialId is missing", async () => {
+  // confirmPasskeyAction MUST fail closed when credentialId is missing or whitespace
+  await assert.rejects(() => confirmPasskeyAction(undefined), /requires a bound credentialId/i);
+  await assert.rejects(() => confirmPasskeyAction(""), /requires a bound credentialId/i);
+  await assert.rejects(() => confirmPasskeyAction("   "), /requires a bound credentialId/i);
+
+  // authorizeDestructiveActionWithSession with missing credentialId MUST invoke passphrase re-auth modal!
+  let promptedLabel = null;
+  await authorizeDestructiveActionWithSession({
+    actionLabel: "Delete account",
+    session: { passphrase: "strong-vault-passphrase" },
+    requestPassphraseReauth: async (label) => {
+      promptedLabel = label;
+    },
+  });
+  assert.equal(promptedLabel, "Delete account");
+
+  // Missing credentialId AND missing passphrase verifier MUST fail closed (never return early!)
+  await assert.rejects(
+    () =>
+      authorizeDestructiveActionWithSession({
+        actionLabel: "Delete account",
+        session: {},
+        requestPassphraseReauth: async () => {},
+      }),
+    /without a bound passkey or vault passphrase/i
+  );
+
+  // Locked session MUST fail closed
+  await assert.rejects(
+    () =>
+      authorizeDestructiveActionWithSession({
+        actionLabel: "Send FORT",
+        session: null,
+        requestPassphraseReauth: async () => {},
+      }),
+    /locked/i
+  );
 });

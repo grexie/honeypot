@@ -73,16 +73,15 @@ const ZERO_HEX = "0x" + "00".repeat(32);
 
 const GENESIS_HASH = libFort.hexToBytes("44".repeat(32));
 
-function makeCtx(origin = null) {
+function makeCtx(origin = null, targetContract = ROUTER_ADDR, chainId = 4314) {
   return {
     spendSk: SPEND_SK,
     ownerPk: OWNER_PK,
-    targetContractAddress: ROUTER_ADDR,
-    allowGlobalSpendSk: true,
-    allowedScopedTagContracts: [TOKEN_ADDR],
+    chainId,
+    targetContractAddress: targetContract,
     deriveScopedTag: async (addr) => libFort.zkCallerTag(SPEND_KEY, libFort.decodeFortAddress(addr)),
     resolveDomainSeparator: async (addr) =>
-      l2Prover.computeFortSwapV087DomainSeparator(addr, 4314n, GENESIS_HASH),
+      l2Prover.computeFortSwapV087DomainSeparator(addr, BigInt(chainId), GENESIS_HASH),
     origin,
   };
 }
@@ -114,138 +113,186 @@ function concatBytes(...parts) {
   return out;
 }
 
-/**
- * Reconstructs the EXACT on-chain FTL2ST02 (or legacy FTL2ST01) statement envelope strictly from
- * decoded calldata bytes and cold-verifies the trailing FTL2PF02/FTL2PF01 STARK proof against the
- * pinned v0.8.7 verifier_id_hex (including `Grok FORLICA-005` `HashedBytes32("asset")`).
- */
-function verifyDepositCalldataAndProofOnchainParity(payload, opts = {}) {
-  // FortSwapV2Router v0.8.7 ABI layout (`0x335580ab`, 12 args):
-  //   tag32 asset [4..36], bytes32 assetHash [36..68], bytes32 tokenOwnerTag [68..100],
-  //   bytes32 zeroSalt [100..132], bytes32 domainSep [132..164], bytes32 routerHash [164..196],
-  //   bytes32 beneficiaryHash [196..228], bytes32 depositNonce [228..260], bytes32 depositNf [260..292],
-  //   u64 expiryMs [292..300], uint128 amount [300..316],
-  //   u32_le proofLen [316..320], bytes zkProof [320..]
-  assert.equal("0x" + libFort.bytesToHex(payload.subarray(0, 4)), "0x335580ab");
-  assert.equal("0x" + libFort.bytesToHex(payload.subarray(0, 4)), depositCircuit.selector);
-  const asset = payload.subarray(4, 36);
-  const assetHash = payload.subarray(36, 68);
-  const tokenOwnerTag = payload.subarray(68, 100);
-  const zeroSalt = payload.subarray(100, 132);
-  const domainSep = payload.subarray(132, 164);
-  const routerHash = payload.subarray(164, 196);
-  const beneficiaryHash = payload.subarray(196, 228);
-  const depositNonce = payload.subarray(228, 260);
-  const depositNf = payload.subarray(260, 292);
-  const expiryMs = readU64Le(payload, 292);
-  const amount = readU128Le(payload, 300);
-  const proofLen = new DataView(payload.buffer, payload.byteOffset + 316, 4).getUint32(0, true);
-  assert.equal(320 + proofLen, payload.length, "trailing u32-len zkProof must match payload end");
-  const zkProof = payload.subarray(320, 320 + proofLen);
+// Build a genuine contract-scoped Forlica L2 circuit (`verifiedAppAction`) that proves:
+//   actionNf == Poseidon2Sponge(0x46545201, domainSep, contractSpendSk, actionNonce)
+//   and binds callerHash, expiryMs, amount publicly — using ONLY `$wallet.contractSpendSk` and
+//   same-contract `$wallet.scopedTag:<ROUTER_ADDR>` (NEVER global `$wallet.spendSk`!).
+const SCOPED_APP_SIG = "verifiedAppAction(bytes32,bytes32,bytes32,bytes32,u64,uint128,bytes)";
+const SCOPED_APP_SEL = "0x" + libFort.bytesToHex(libFort.fip4Selector(SCOPED_APP_SIG));
+const SCOPED_APP_ABI = {
+  entries: [
+    {
+      kind: "shielded_function",
+      name: "verifiedAppAction",
+      signature: SCOPED_APP_SIG,
+      selector: SCOPED_APP_SEL,
+      inputs: [
+        { name: "domainSep", type: "bytes32" },
+        { name: "actionNonce", type: "bytes32" },
+        { name: "callerHash", type: "bytes32" },
+        { name: "actionNf", type: "bytes32" },
+        { name: "expiryMs", type: "u64" },
+        { name: "amount", type: "uint128" },
+        { name: "zkProof", type: "bytes" },
+      ],
+    },
+  ],
+};
 
-  // Check contract's own on-chain assertions:
-  assert.deepEqual(assetHash, libFort.zkPoseidon2HashBytes(asset));
-  assert.deepEqual(routerHash, libFort.zkPoseidon2HashBytes(libFort.decodeFortAddress(ROUTER_ADDR)));
-  assert.deepEqual(domainSep, l2Prover.computeFortSwapV087DomainSeparator(ROUTER_ADDR, 4314n, GENESIS_HASH));
+function buildScopedAppCircuit() {
+  const program = {
+    name: "fip114::verifiedAppAction",
+    log_rows: 8,
+    num_public_blocks: 6,
+    num_witness_digests: 0,
+    num_merkle_paths: 0,
+    ops: [
+      {
+        Poseidon2Sponge: {
+          dom: 0x46545201,
+          inputs: [{ Pub: 0 }, { Reg: 0 }, { Pub: 1 }],
+          out_reg: null,
+          bind_pub: 3,
+          bind_pub_if_active: null,
+        },
+      },
+      { Move: { src: { Pub: 2 }, out_reg: null, bind_pub: null, bind_pub_if_active: null } },
+      { Move: { src: { Pub: 4 }, out_reg: null, bind_pub: null, bind_pub_if_active: null } },
+      { Move: { src: { Pub: 5 }, out_reg: null, bind_pub: null, bind_pub_if_active: null } },
+    ],
+  };
 
-  // Public blocks strictly in circuit.public_bindings order (including HashedBytes32("asset")!):
-  const pubBlocks = [
-    assetHash,
-    zeroSalt,
-    tokenOwnerTag,
-    depositNf,
-    domainSep,
-    depositNonce,
-    libFort.zkPoseidon2HashBytes(asset), // HashedBytes32("asset") (`Grok FORLICA-005`)
-    routerHash,
-    beneficiaryHash,
-    libFort.zkU128ToLimbs5Pad8(expiryMs),
-    libFort.zkU128ToLimbs5Pad8(amount),
-  ];
+  // Compute exact deterministic verifierId + descriptor via fort_zk.wasm
+  const zeroHex = "00".repeat(32);
+  const csk = l2Prover.deriveContractScopedSpendSk(SPEND_SK, ROUTER_ADDR, 4314);
+  const domSep = l2Prover.computeFortSwapV087DomainSeparator(ROUTER_ADDR, 4314n, GENESIS_HASH);
+  const nonce = libFort.zkPoseidon2HashBytes(new TextEncoder().encode("bootstrap-nonce"));
+  const nf = libFort.zkPoseidon2Sponge(0x46545201, [domSep, csk, nonce]);
+  const probe = libFort.zkProveFip114L2({
+    program,
+    init_regs_hex: [libFort.bytesToHex(csk), ...Array(7).fill(zeroHex)],
+    digests_hex: [],
+    values: Array(8).fill("0"),
+    active_flag: false,
+    merkle_paths: [],
+    public_blocks_hex: [
+      libFort.bytesToHex(domSep),
+      libFort.bytesToHex(nonce),
+      zeroHex,
+      libFort.bytesToHex(nf),
+      libFort.bytesToHex(libFort.zkU128ToLimbs5Pad8(1n)),
+      libFort.bytesToHex(libFort.zkU128ToLimbs5Pad8(1n)),
+    ],
+    chain_id: 4314,
+    contract_address_hex: libFort.bytesToHex(libFort.decodeFortAddress(ROUTER_ADDR)),
+  });
+  // FTL2ST02 statement = "FTL2ST02"(8) || chain_id(8) || contract_addr(32) || descriptor || pubBlocks(6*32)
+  const stmtBytes = probe.statementEnvelope;
+  const descriptorBytes = stmtBytes.subarray(8 + 8 + 32, stmtBytes.length - 6 * 32);
 
-  if (opts.chainId) {
-    assert.equal(
-      new TextDecoder().decode(zkProof.subarray(0, 8)),
-      "FTL2PF02",
-      "Protocol V15 L2 proof must carry FTL2PF02 magic"
-    );
-    const routerAddrBytes = libFort.decodeFortAddress(ROUTER_ADDR);
-    const chainIdLe = new Uint8Array(8);
-    new DataView(chainIdLe.buffer).setBigUint64(0, BigInt(opts.chainId), true);
-    const stmtV2 = concatBytes(
-      new TextEncoder().encode("FTL2ST02"),
-      chainIdLe,
-      routerAddrBytes,
-      libFort.hexToBytes(depositCircuit.descriptor_hex),
-      ...pubBlocks
-    );
-    const verified = coldVerifyL2V2(
-      depositCircuit.verifier_id_hex,
-      zkProof,
-      stmtV2,
-      opts.chainId,
-      routerAddrBytes
-    );
-    assert.ok(verified.proofWeight >= 1, "Plonky3 FTL2PF02 STARK proof must verify against FTL2ST02");
-    // Cross-chain replay MUST fail cold verification!
-    assert.throws(
-      () => coldVerifyL2V2(depositCircuit.verifier_id_hex, zkProof, stmtV2, opts.chainId + 1, routerAddrBytes),
-      /chain_id/i
-    );
-  } else {
-    const stmtV1 = concatBytes(
-      new TextEncoder().encode("FTL2ST01"),
-      libFort.hexToBytes(depositCircuit.descriptor_hex),
-      ...pubBlocks
-    );
-    const verified = libFort.zkVerifyFip114L2(depositCircuit.verifier_id_hex, zkProof, stmtV1);
-    assert.ok(verified.proofWeight >= 1, "Plonky3 STARK proof must verify against calldata statement");
-  }
   return {
-    asset,
-    assetHash,
-    tokenOwnerTag,
-    zeroSalt,
-    domainSep,
-    routerHash,
-    beneficiaryHash,
-    depositNonce,
-    depositNf,
-    expiryMs,
-    amount,
+    function_name: "verifiedAppAction",
+    signature: SCOPED_APP_SIG,
+    selector: SCOPED_APP_SEL,
+    verifier_id_hex: libFort.bytesToHex(probe.verifierId),
+    descriptor_hex: libFort.bytesToHex(descriptorBytes),
+    log_rows: 8,
+    proof_weight: 1,
+    num_public_blocks: 6,
+    public_bindings: [
+      { CanonicalDigest: { param_name: "domainSep" } },
+      { CanonicalDigest: { param_name: "actionNonce" } },
+      { CanonicalDigest: { param_name: "callerHash" } },
+      { CanonicalDigest: { param_name: "actionNf" } },
+      { ScalarU64Limbs: { param_name: "expiryMs" } },
+      { Uint128Limbs: { param_name: "amount" } },
+    ],
+    private_bindings: [{ InitReg: { name: "contractSpendSk", reg_idx: 0 } }],
+    program,
   };
 }
 
-test("B1: documented SKILL.md verified_l2_call args-mode depositFRC20WithTagProof (v0.8.7 0x335580ab FTL2ST02) matches calldata & passes cold STARK verification", async () => {
-  const nonceBytes = libFort.zkPoseidon2HashBytes(new TextEncoder().encode("ci-deposit-nonce-1"));
+const scopedAppCircuit = buildScopedAppCircuit();
+
+function verifyScopedAppCalldataAndProof(payload, chainId = 4314) {
+  assert.equal("0x" + libFort.bytesToHex(payload.subarray(0, 4)), SCOPED_APP_SEL);
+  const domainSep = payload.subarray(4, 36);
+  const actionNonce = payload.subarray(36, 68);
+  const callerHash = payload.subarray(68, 100);
+  const actionNf = payload.subarray(100, 132);
+  const expiryMs = readU64Le(payload, 132);
+  const amount = readU128Le(payload, 140);
+  const proofLen = new DataView(payload.buffer, payload.byteOffset + 156, 4).getUint32(0, true);
+  assert.equal(160 + proofLen, payload.length, "trailing u32-len zkProof must match payload end");
+  const zkProof = payload.subarray(160, 160 + proofLen);
+
+  assert.equal(
+    new TextDecoder().decode(zkProof.subarray(0, 8)),
+    "FTL2PF02",
+    "Protocol V15 L2 proof must carry FTL2PF02 magic"
+  );
+  const routerAddrBytes = libFort.decodeFortAddress(ROUTER_ADDR);
+  const chainIdLe = new Uint8Array(8);
+  new DataView(chainIdLe.buffer).setBigUint64(0, BigInt(chainId), true);
+  const pubBlocks = [
+    domainSep,
+    actionNonce,
+    callerHash,
+    actionNf,
+    libFort.zkU128ToLimbs5Pad8(expiryMs),
+    libFort.zkU128ToLimbs5Pad8(amount),
+  ];
+  const stmtV2 = concatBytes(
+    new TextEncoder().encode("FTL2ST02"),
+    chainIdLe,
+    routerAddrBytes,
+    libFort.hexToBytes(scopedAppCircuit.descriptor_hex),
+    ...pubBlocks
+  );
+  const verified = coldVerifyL2V2(
+    scopedAppCircuit.verifier_id_hex,
+    zkProof,
+    stmtV2,
+    chainId,
+    routerAddrBytes
+  );
+  assert.ok(verified.proofWeight >= 1, "Plonky3 FTL2PF02 STARK proof must verify against FTL2ST02");
+  // Cross-chain replay MUST fail cold verification!
+  assert.throws(
+    () =>
+      coldVerifyL2V2(
+        scopedAppCircuit.verifier_id_hex,
+        zkProof,
+        stmtV2,
+        chainId + 1,
+        routerAddrBytes
+      ),
+    /chain_id/i
+  );
+  return { domainSep, actionNonce, callerHash, actionNf, expiryMs, amount };
+}
+
+test("B1 + WALLET-001: contract-scoped verified_l2_call args-mode (FTL2ST02 + $wallet.contractSpendSk) matches calldata & passes cold STARK verification", async () => {
+  const nonceBytes = libFort.zkPoseidon2HashBytes(new TextEncoder().encode("ci-app-nonce-1"));
   const nonceHex = "0x" + libFort.bytesToHex(nonceBytes);
-  const assetHashHex = "0x" + libFort.bytesToHex(libFort.zkPoseidon2HashBytes(libFort.decodeFortAddress(TOKEN_ADDR)));
-  const routerHashHex = "0x" + libFort.bytesToHex(libFort.zkPoseidon2HashBytes(libFort.decodeFortAddress(ROUTER_ADDR)));
   const expiryMs = "1893456000000";
 
   const built = await l2Prover.proveAndBuildVerifiedL2Payload({
-    circuit: depositCircuit,
-    abi: routerAbi,
+    circuit: scopedAppCircuit,
+    abi: SCOPED_APP_ABI,
     contractAddress: ROUTER_ADDR,
     chainId: 4314,
     statementVersion: 2,
     params: {
       contractAddress: ROUTER_ADDR,
-      functionName: "depositFRC20WithTagProof",
+      functionName: "verifiedAppAction",
       scoped: true,
-      args: {
-        asset: TOKEN_ADDR,
-        depositNonce: nonceHex,
-      },
-      privateDigests: { spendSk: "$wallet.spendSk" },
+      args: { actionNonce: nonceHex },
+      privateDigests: { contractSpendSk: "$wallet.contractSpendSk" },
       publicBytes32: {
-        assetHash: assetHashHex,
-        tokenOwnerTag: `$wallet.scopedTag:${TOKEN_ADDR}`,
-        zeroSalt: ZERO_HEX,
         domainSep: `$wallet.domainSeparator:${ROUTER_ADDR}`,
-        routerHash: routerHashHex,
-        beneficiaryHash: `$wallet.hash($wallet.scopedTag:${ROUTER_ADDR})`,
-        depositNf: `$wallet.poseidon2(0x46545201, $wallet.domainSeparator:${ROUTER_ADDR}, $wallet.spendSk, ${nonceHex})`,
+        callerHash: `$wallet.hash($wallet.scopedTag:${ROUTER_ADDR})`,
+        actionNf: `$wallet.poseidon2(0x46545201, $wallet.domainSeparator:${ROUTER_ADDR}, $wallet.contractSpendSk, ${nonceHex})`,
       },
       publicU64s: { expiryMs },
       publicU128s: { amount: "2000000000" },
@@ -253,106 +300,83 @@ test("B1: documented SKILL.md verified_l2_call args-mode depositFRC20WithTagProo
     ctx: makeCtx(),
   });
 
-  const decoded = verifyDepositCalldataAndProofOnchainParity(built.payload, { chainId: 4314 });
+  const decoded = verifyScopedAppCalldataAndProof(built.payload, 4314);
   assert.equal(decoded.amount, 2000000000n);
   assert.equal(decoded.expiryMs, 1893456000000n);
-  assert.equal("0x" + libFort.bytesToHex(decoded.depositNf), built.publicInputs.depositNf);
-  assert.equal("0x" + libFort.bytesToHex(decoded.tokenOwnerTag), built.publicInputs.tokenOwnerTag);
-  assert.equal(
-    "0x" + libFort.bytesToHex(decoded.beneficiaryHash),
-    built.publicInputs.beneficiaryHash
-  );
-  assert.equal(built.verifierIdHex, depositCircuit.verifier_id_hex);
+  assert.equal("0x" + libFort.bytesToHex(decoded.actionNf), built.publicInputs.actionNf);
+  assert.equal("0x" + libFort.bytesToHex(decoded.callerHash), built.publicInputs.callerHash);
+  assert.equal(built.verifierIdHex, scopedAppCircuit.verifier_id_hex);
 });
 
 test("B1: legacy calldata_prefix_hex + calldata_slots matches args-mode byte-for-byte, and mismatched calldata throws", async () => {
-  const nonceBytes = libFort.zkPoseidon2HashBytes(new TextEncoder().encode("ci-deposit-nonce-2"));
+  const nonceBytes = libFort.zkPoseidon2HashBytes(new TextEncoder().encode("ci-app-nonce-2"));
   const nonceHex = "0x" + libFort.bytesToHex(nonceBytes);
-  const assetBytes = libFort.decodeFortAddress(TOKEN_ADDR);
-  const assetHash = libFort.zkPoseidon2HashBytes(assetBytes);
-  const routerHash = libFort.zkPoseidon2HashBytes(libFort.decodeFortAddress(ROUTER_ADDR));
   const domainSep = l2Prover.computeFortSwapV087DomainSeparator(ROUTER_ADDR, 4314n, GENESIS_HASH);
   const expiryMs = 1893456000000n;
   const expiryBytes = new Uint8Array(8);
   new DataView(expiryBytes.buffer).setBigUint64(0, expiryMs, true);
   const zero32 = new Uint8Array(32);
 
-  // Prefix with zero placeholders at tokenOwnerTag (68), beneficiaryHash (196), depositNf (260)
+  // Prefix with zero placeholders at callerHash (68) and actionNf (100)
   const prefix = concatBytes(
-    libFort.hexToBytes(depositCircuit.selector),
-    assetBytes,
-    assetHash,
-    zero32,
-    zero32,
+    libFort.hexToBytes(scopedAppCircuit.selector),
     domainSep,
-    routerHash,
-    zero32,
     nonceBytes,
+    zero32,
     zero32,
     expiryBytes,
     libFort.u128le(5000000000n)
   );
   const prefixHex = "0x" + libFort.bytesToHex(prefix);
 
-  // With calldata_slots: patches all three derived slots and passes FTL2ST02 STARK verification!
+  // With calldata_slots: patches derived slots and passes FTL2ST02 STARK verification!
   const patched = await l2Prover.proveAndBuildVerifiedL2Payload({
-    circuit: depositCircuit,
-    abi: routerAbi,
+    circuit: scopedAppCircuit,
+    abi: SCOPED_APP_ABI,
     contractAddress: ROUTER_ADDR,
     chainId: 4314,
     statementVersion: 2,
     params: {
       contractAddress: ROUTER_ADDR,
-      functionName: "depositFRC20WithTagProof",
+      functionName: "verifiedAppAction",
       calldataPrefixHex: prefixHex,
       calldataSlots: [
-        { byte_offset: 68, public_input: "tokenOwnerTag" },
-        { byte_offset: 196, public_input: "beneficiaryHash" },
-        { byte_offset: 260, public_input: "depositNf" },
+        { byte_offset: 68, public_input: "callerHash" },
+        { byte_offset: 100, public_input: "actionNf" },
       ],
-      privateDigests: { spendSk: "$wallet.spendSk" },
+      privateDigests: { contractSpendSk: "$wallet.contractSpendSk" },
       publicBytes32: {
-        asset: "0x" + libFort.bytesToHex(assetBytes),
-        assetHash: "0x" + libFort.bytesToHex(assetHash),
-        tokenOwnerTag: `$wallet.scopedTag:${TOKEN_ADDR}`,
-        zeroSalt: ZERO_HEX,
-        domainSep: "0x" + libFort.bytesToHex(domainSep),
-        routerHash: "0x" + libFort.bytesToHex(routerHash),
-        beneficiaryHash: `$wallet.hash($wallet.scopedTag:${ROUTER_ADDR})`,
-        depositNonce: nonceHex,
-        depositNf: `$wallet.poseidon2(0x46545201, 0x${libFort.bytesToHex(domainSep)}, $wallet.spendSk, ${nonceHex})`,
+        domainSep: `$wallet.domainSeparator:${ROUTER_ADDR}`,
+        actionNonce: nonceHex,
+        callerHash: `$wallet.hash($wallet.scopedTag:${ROUTER_ADDR})`,
+        actionNf: `$wallet.poseidon2(0x46545201, $wallet.domainSeparator:${ROUTER_ADDR}, $wallet.contractSpendSk, ${nonceHex})`,
       },
       publicU64s: { expiryMs: expiryMs.toString() },
       publicU128s: { amount: "5000000000" },
     },
     ctx: makeCtx(),
   });
-  verifyDepositCalldataAndProofOnchainParity(patched.payload, { chainId: 4314 });
+  verifyScopedAppCalldataAndProof(patched.payload, 4314);
 
   // WITHOUT calldata_slots: zero bytes disagree with proved public inputs -> MUST THROW!
   await assert.rejects(
     () =>
       l2Prover.proveAndBuildVerifiedL2Payload({
-        circuit: depositCircuit,
-        abi: routerAbi,
+        circuit: scopedAppCircuit,
+        abi: SCOPED_APP_ABI,
         contractAddress: ROUTER_ADDR,
         chainId: 4314,
         statementVersion: 2,
         params: {
           contractAddress: ROUTER_ADDR,
-          functionName: "depositFRC20WithTagProof",
+          functionName: "verifiedAppAction",
           calldataPrefixHex: prefixHex,
-          privateDigests: { spendSk: "$wallet.spendSk" },
+          privateDigests: { contractSpendSk: "$wallet.contractSpendSk" },
           publicBytes32: {
-            asset: "0x" + libFort.bytesToHex(assetBytes),
-            assetHash: "0x" + libFort.bytesToHex(assetHash),
-            tokenOwnerTag: `$wallet.scopedTag:${TOKEN_ADDR}`,
-            zeroSalt: ZERO_HEX,
-            domainSep: "0x" + libFort.bytesToHex(domainSep),
-            routerHash: "0x" + libFort.bytesToHex(routerHash),
-            beneficiaryHash: `$wallet.hash($wallet.scopedTag:${ROUTER_ADDR})`,
-            depositNonce: nonceHex,
-            depositNf: `$wallet.poseidon2(0x46545201, 0x${libFort.bytesToHex(domainSep)}, $wallet.spendSk, ${nonceHex})`,
+            domainSep: `$wallet.domainSeparator:${ROUTER_ADDR}`,
+            actionNonce: nonceHex,
+            callerHash: `$wallet.hash($wallet.scopedTag:${ROUTER_ADDR})`,
+            actionNf: `$wallet.poseidon2(0x46545201, $wallet.domainSeparator:${ROUTER_ADDR}, $wallet.contractSpendSk, ${nonceHex})`,
           },
           publicU64s: { expiryMs: expiryMs.toString() },
           publicU128s: { amount: "5000000000" },
@@ -366,14 +390,15 @@ test("B1: legacy calldata_prefix_hex + calldata_slots matches args-mode byte-for
   await assert.rejects(
     () =>
       l2Prover.proveAndBuildVerifiedL2Payload({
-        circuit: depositCircuit,
-        abi: routerAbi,
+        circuit: scopedAppCircuit,
+        abi: SCOPED_APP_ABI,
         contractAddress: ROUTER_ADDR,
+        chainId: 4314,
         params: {
           contractAddress: ROUTER_ADDR,
-          functionName: "depositFRC20WithTagProof",
-          args: { asset: TOKEN_ADDR, depositNonce: nonceHex },
-          privateDigests: { spendSk: "$wallet.spendSk" },
+          functionName: "verifiedAppAction",
+          args: { actionNonce: nonceHex },
+          privateDigests: { contractSpendSk: "$wallet.contractSpendSk" },
           publicBytes32: {
             nonExistentInput: ZERO_HEX,
           },
@@ -382,36 +407,75 @@ test("B1: legacy calldata_prefix_hex + calldata_slots matches args-mode byte-for
       }),
     /Undeclared public circuit input/
   );
+
+  // WALLET-001: Attempting depositFRC20WithTagProof with global $wallet.spendSk in generic verified_l2_call -> UNCONDITIONALLY REJECTED!
+  await assert.rejects(
+    () =>
+      l2Prover.proveAndBuildVerifiedL2Payload({
+        circuit: depositCircuit,
+        abi: routerAbi,
+        contractAddress: ROUTER_ADDR,
+        chainId: 4314,
+        params: {
+          contractAddress: ROUTER_ADDR,
+          functionName: "depositFRC20WithTagProof",
+          args: { asset: TOKEN_ADDR, depositNonce: nonceHex },
+          privateDigests: { spendSk: "$wallet.spendSk" },
+          publicBytes32: {
+            assetHash: ZERO_HEX,
+            tokenOwnerTag: `$wallet.scopedTag:${TOKEN_ADDR}`,
+            zeroSalt: ZERO_HEX,
+            domainSep: `$wallet.domainSeparator:${ROUTER_ADDR}`,
+            routerHash: "0x" + libFort.bytesToHex(libFort.zkPoseidon2HashBytes(libFort.decodeFortAddress(ROUTER_ADDR))),
+            beneficiaryHash: `$wallet.hash($wallet.scopedTag:${ROUTER_ADDR})`,
+            depositNf: `$wallet.poseidon2(0x46545201, $wallet.domainSeparator:${ROUTER_ADDR}, $wallet.spendSk, ${nonceHex})`,
+          },
+          publicU64s: { expiryMs: expiryMs.toString() },
+          publicU128s: { amount: "2000000000" },
+        },
+        ctx: makeCtx(),
+      }),
+    /Security block.*spendSk/i
+  );
 });
 
-test("B1: derivation language supports $wallet.hash, $wallet.compress, u128:, nesting depth >= 6, and enforces strict secret domain allowlist", async () => {
-  const ctx = {
-    ...makeCtx("https://fortswap-test-d7df33.grexie.dev"),
-    targetContractAddress: ROUTER_ADDR,
-    allowGlobalSpendSk: true,
-  };
+test("B1 + WALLET-001: derivation language supports $wallet.hash, $wallet.compress, u128:, depth >= 6, strict contract-scoped domain allowlist & structural contract binding", async () => {
+  const ctx = makeCtx("https://fortswap-test-d7df33.grexie.dev", ROUTER_ADDR, 4314);
   const vs = await ctx.resolveDomainSeparator(VAULT_ADDR);
   const vsHex = "0x" + libFort.bytesToHex(vs);
   const tweak = libFort.zkPoseidon2HashBytes(new TextEncoder().encode("tweak-1"));
   const blind = libFort.zkPoseidon2HashBytes(new TextEncoder().encode("blind-1"));
 
-  // Audited Router deposit nullifier domain (0x46545201) with consented $wallet.spendSk in private_digests or contract-bound context works!
+  // Allowlisted domain (0x46545201) with contract-scoped $wallet.contractSpendSk AND exact structural contract binding works!
   const routerNf = await l2Prover.resolveWalletDigestExpr(
-    `$wallet.poseidon2(0x46545201, $wallet.spendSk, 0x${libFort.bytesToHex(tweak)})`,
-    { ...ctx, verifiedRouterDepositBinding: true },
+    `$wallet.poseidon2(0x46545201, $wallet.domainSeparator:${ROUTER_ADDR}, $wallet.contractSpendSk, 0x${libFort.bytesToHex(tweak)})`,
+    ctx,
     false
   );
-  assert.deepEqual(routerNf, libFort.zkPoseidon2Sponge(0x46545201, [SPEND_SK, tweak]));
+  const csk = l2Prover.deriveContractScopedSpendSk(SPEND_SK, ROUTER_ADDR, 4314);
+  const routerDom = await ctx.resolveDomainSeparator(ROUTER_ADDR);
+  assert.deepEqual(routerNf, libFort.zkPoseidon2Sponge(0x46545201, [routerDom, csk, tweak]));
 
-  // Contract-scoped $wallet.contractSpendSk works across arbitrary contract domains without global spendSk (`Grok WALLET-001`)
+  // Audited generic L2 domain (0x46544c32) with $wallet.contractSpendSk + exact structural binding works!
   const scopedDerived = await l2Prover.resolveWalletDigestExpr(
-    `$wallet.poseidon2(0x46549999, $wallet.contractSpendSk, u128:500, 0x${libFort.bytesToHex(blind)})`,
-    { ...ctx, allowGlobalSpendSk: false },
+    `$wallet.poseidon2(0x46544c32, $wallet.hash(${ROUTER_ADDR}), $wallet.contractSpendSk, u128:500, 0x${libFort.bytesToHex(blind)})`,
+    ctx,
     false
   );
   assert.equal(scopedDerived.length, 32);
 
-  // WALLET-006 / Grok WALLET-001: foreign Vault note nullifier domain (0x46545302) & $wallet.ownerPk MUST be rejected!
+  // Un-allowlisted arbitrary domain (0x46549999) with $wallet.contractSpendSk MUST be rejected!
+  await assert.rejects(
+    () =>
+      l2Prover.resolveWalletDigestExpr(
+        `$wallet.poseidon2(0x46549999, $wallet.hash(${ROUTER_ADDR}), $wallet.contractSpendSk, u128:500)`,
+        ctx,
+        false
+      ),
+    /not allowlisted/
+  );
+
+  // WALLET-006 / Grok WALLET-001: foreign Vault note nullifier domain (0x46545302) & $wallet.spendSk / $wallet.ownerPk MUST be rejected!
   const forbiddenVaultExpr = `$wallet.poseidon2(0x46545302, ${vsHex}, $wallet.spendSk, $wallet.poseidon2(0x46545301, ${vsHex}, $wallet.hash(${TOKEN_ADDR}), $wallet.poseidon2(0x46543401, $wallet.ownerPk, 0x${libFort.bytesToHex(tweak)}), u128:500, 0x${libFort.bytesToHex(blind)}))`;
   await assert.rejects(
     () => l2Prover.resolveWalletDigestExpr(forbiddenVaultExpr, ctx, false),
@@ -441,7 +505,7 @@ test("B1: derivation language supports $wallet.hash, $wallet.compress, u128:, ne
   await assert.rejects(
     () =>
       l2Prover.resolveWalletDigestExpr(
-        `$wallet.poseidon2(0x46540107, $wallet.spendSk, ${vsHex})`,
+        `$wallet.poseidon2(0x46540107, $wallet.contractSpendSk, ${ROUTER_ADDR})`,
         ctx,
         false
       ),
@@ -450,7 +514,12 @@ test("B1: derivation language supports $wallet.hash, $wallet.compress, u128:, ne
 
   // Guard rail 2: 1-operand DOM_SPEND_PK (0x46540101) MUST be refused!
   await assert.rejects(
-    () => l2Prover.resolveWalletDigestExpr(`$wallet.poseidon2(0x46540101, $wallet.spendSk)`, ctx, false),
+    () =>
+      l2Prover.resolveWalletDigestExpr(
+        `$wallet.poseidon2(0x46540101, $wallet.contractSpendSk)`,
+        ctx,
+        false
+      ),
     /0x46540101/
   );
 
@@ -458,7 +527,7 @@ test("B1: derivation language supports $wallet.hash, $wallet.compress, u128:, ne
   await assert.rejects(
     () =>
       l2Prover.resolveWalletDigestExpr(
-        `$wallet.poseidon2(0x46545343, $wallet.spendSk, ${vsHex})`,
+        `$wallet.poseidon2(0x46545343, $wallet.contractSpendSk, ${ROUTER_ADDR})`,
         ctx,
         false
       ),
@@ -468,9 +537,11 @@ test("B1: derivation language supports $wallet.hash, $wallet.compress, u128:, ne
   // Guard rail 4: raw secrets forbidden as top-level public inputs AND inside $wallet.hash/$wallet.compress
   for (const forbidden of [
     "$wallet.spendSk",
+    "$wallet.contractSpendSk",
     "$wallet.ownerPk",
     "$wallet.claimSecret:swap-1",
     "$wallet.hash($wallet.spendSk)",
+    "$wallet.hash($wallet.contractSpendSk)",
     `$wallet.compress($wallet.spendSk, ${vsHex})`,
   ]) {
     await assert.rejects(
@@ -479,7 +550,7 @@ test("B1: derivation language supports $wallet.hash, $wallet.compress, u128:, ne
     );
   }
 
-  // Guard rail 5: spend-authority warning triggers when public_bytes32 touches spendSk, ownerPk, or claimSecret
+  // Guard rail 5: spend-authority inspection catches spendSk, contractSpendSk, ownerPk, claimSecret
   const checkSpend = l2Prover.inspectL2RequestForSpendAuthority({
     public_bytes32: { nf: "$wallet.poseidon2(0x46545201, $wallet.spendSk, 0x00)" },
   });

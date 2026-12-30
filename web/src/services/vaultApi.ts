@@ -136,6 +136,15 @@ export async function pushEncryptedVaultToCloud(params: {
   envelope: EncryptedVaultEnvelope;
   updatedAt: number;
 }): Promise<{ ok: boolean; synced: boolean; conflict?: boolean; error?: string }> {
+  // Never sync a legacy PBKDF2-encrypted vault back to the server (`Grok WALLET-005`)!
+  if (
+    params.envelope.scheme === "passphrase-pbkdf2-aes256gcm" ||
+    params.envelope.scheme === "passphrase-pbkdf2-hkdf-aes256gcm"
+  ) {
+    throw new Error(
+      "Security block: refusing to sync a legacy PBKDF2-encrypted vault; upgrade encryption to Argon2id first."
+    );
+  }
   saveLocalVaultRecord({
     vaultId: params.vaultId,
     credentialId: params.credentialId,

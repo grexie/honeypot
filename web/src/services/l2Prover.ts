@@ -15,7 +15,6 @@ import {
   encodeCall,
   encodeL2Proof,
   fip4Selector,
-  proveForlicaCircuit,
   u128le,
   u64le,
   zkPoseidon2Compress,
@@ -40,7 +39,7 @@ import {
   type ShieldedTxEnvelope,
 } from "../crypto/fortitude";
 import type { NetworkConfig } from "./networks";
-import { resolveVerifiedCircuit } from "./verifiedCircuits";
+import { PINNED_TYPED_ACTION_VERIFIER_IDS, resolveVerifiedCircuit } from "./verifiedCircuits";
 import scopedPermitCircuitsRaw from "./scopedPermitCircuit.json";
 
 const SCOPED_PERMIT_CIRCUITS = scopedPermitCircuitsRaw as unknown as readonly CompiledForlicaCircuitJson[];
@@ -50,10 +49,14 @@ const DOM_FRC2634_SCOPED_NF = 0x46542607;
 const DOM_FRC2634_SCOPED_DIGEST = 0x46542608;
 export const DOM_WALLET_CLAIM_SECRET = 0x46545343; // "FTSC" — deterministic wallet-held claim secret
 export const DOM_WALLET_CLAIM_NONCE = 0x46545344; // "FTSD" — deterministic seed-recoverable claim nonce
-export const DOM_CONTRACT_SPEND_SK = 0x4654534b; // "FTSK" — per-contract isolated spend key (`Grok WALLET-001`)
-/** Explicitly audited Poseidon2 domains permitted when combined with `$wallet.spendSk` in generic L2 derivations (`WALLET-006`). */
-const AUDITED_SPEND_SK_POSEIDON2_DOMAINS = new Set<number>([
-  0x46545201, // FortSwap Router tag-proof deposit nullifier: P(0x46545201, spendSk, depositNonce)
+export const DOM_CONTRACT_SPEND_SK = 0x4654534b; // "FTSK" — per-(chainId, contractAddress) isolated spend key (`Grok WALLET-001`)
+/**
+ * Explicitly audited Poseidon2 domains permitted ONLY with contract-scoped `$wallet.contractSpendSk`
+ * in generic L2 derivations (`Grok WALLET-001`, `WALLET-006`). Global `$wallet.spendSk` is NEVER allowed.
+ */
+export const AUDITED_CONTRACT_SPEND_SK_POSEIDON2_DOMAINS = new Set<number>([
+  0x46545201, // Audited contract-scoped tag/deposit nullifier domain
+  0x46544c32, // "FTL2" — audited contract-scoped generic L2 app nullifier/commitment domain
 ]);
 const DOM_FS_CLAIM = 0x46545306;
 const ZERO_32 = new Uint8Array(32);
@@ -95,19 +98,25 @@ function asU64(v: bigint | number | string, label: string): bigint {
 }
 
 /**
- * Protocol V15 (`FTL2ST02`/`FTL2PF02`, `ZK-010`) + legacy (`FTL2ST01`/`FTL2PF01`) Forlica circuit prover.
- * When `opts.statementVersion !== 1` and a positive `opts.chainId` is provided, binds the proof
- * cryptographically to `(chainId, contractAddress)` (`FTL2PF02`), matching all `forc 0.8.7` contracts.
+ * Protocol V15 (`FTL2ST02`/`FTL2PF02`, `ZK-010`, `Grok WALLET-001`) Forlica circuit prover.
+ * Unconditionally binds EVERY L2 proof cryptographically to `(chainId, contractAddress)` (`FTL2PF02`).
+ * Legacy unbound `FTL2ST01`/`FTL2PF01` proving is permanently disabled.
  */
 export function proveHoneypotForlicaCircuit(
   circuit: CompiledForlicaCircuitJson,
   contractAddress: string,
   witness: HoneypotForlicaWitness,
-  opts?: { chainId?: number; statementVersion?: 1 | 2 }
-): ReturnType<typeof proveForlicaCircuit> {
-  const useV2 = opts?.statementVersion !== 1 && Number.isSafeInteger(opts?.chainId) && (opts?.chainId ?? 0) > 0;
-  if (!useV2) {
-    return proveForlicaCircuit(circuit, contractAddress, witness);
+  opts: { chainId: number; statementVersion?: 2 }
+): ReturnType<typeof zkProveFip114L2> {
+  if ((opts as { statementVersion?: number } | undefined)?.statementVersion === 1) {
+    throw new Error(
+      "Security block: legacy unbound FTL2ST01 L2 proving is disabled; contract-bound FTL2ST02 (Protocol V15) is unconditionally required."
+    );
+  }
+  if (!opts || !Number.isSafeInteger(opts.chainId) || opts.chainId <= 0) {
+    throw new Error(
+      "Security block: proveHoneypotForlicaCircuit requires a positive chainId to enforce contract-bound FTL2ST02/FTL2PF02 proofs."
+    );
   }
 
   const zeroHex = "00".repeat(32);
@@ -215,9 +224,16 @@ export function proveHoneypotForlicaCircuit(
     contract_address_hex: bytesToHex(contractAddrBytes),
   };
   const res = zkProveFip114L2(req);
-  if (bytesToHex(res.verifierId) !== circuit.verifier_id_hex) {
+  const magic = new TextDecoder().decode(res.proof.subarray(0, 8));
+  if (magic !== "FTL2PF02") {
     throw new Error(
-      `compiled verifierId mismatch for ${circuit.function_name}: expected ${circuit.verifier_id_hex}, got ${bytesToHex(res.verifierId)}`
+      `Security block: prover did not emit contract-bound FTL2PF02 proof (got "${magic}").`
+    );
+  }
+  const expectedVid = circuit.verifier_id_hex.trim().replace(/^0x/i, "").toLowerCase();
+  if (bytesToHex(res.verifierId).toLowerCase() !== expectedVid) {
+    throw new Error(
+      `compiled verifierId mismatch for ${circuit.function_name}: expected ${expectedVid}, got ${bytesToHex(res.verifierId)}`
     );
   }
   return res;
@@ -405,16 +421,22 @@ export function namespaceClaimLabel(
 }
 
 /**
- * Derives a contract-isolated spend key `P(0x4654534B, spendSk, H(contractAddress))`
- * so generic third-party L2 circuits can authenticate wallet ownership for a specific contract
+ * Derives a chain- and contract-isolated spend key `P(0x4654534B, spendSk, H(u64_le(chainId)), H(contractAddress))`
+ * so generic third-party L2 circuits can authenticate wallet ownership for a specific `(chainId, contractAddress)`
  * without ever receiving the user's global L1/Vault/FRC-34 `spendSk` (`Grok WALLET-001`).
  */
 export function deriveContractScopedSpendSk(
   spendSk: Uint8Array,
-  contractAddress: string
+  contractAddress: string,
+  chainId: number | bigint
 ): Uint8Array {
+  const cid = typeof chainId === "bigint" ? chainId : BigInt(chainId);
+  if (cid <= 0n || cid > (1n << 64n) - 1n) {
+    throw new Error(`deriveContractScopedSpendSk requires a valid positive u64 chainId (got ${cid.toString()}).`);
+  }
   const addrHash = zkPoseidon2HashBytes(decodeFortAddress(contractAddress));
-  return zkPoseidon2Sponge(DOM_CONTRACT_SPEND_SK, [spendSk, addrHash]);
+  const chainHash = zkPoseidon2HashBytes(u64le(cid));
+  return zkPoseidon2Sponge(DOM_CONTRACT_SPEND_SK, [spendSk, chainHash, addrHash]);
 }
 
 /**
@@ -692,7 +714,8 @@ export async function buildFrc2634ScopedPermit(args: {
       args.tokenAddress,
       "consumeScopedPermitAndCall",
       SCOPED_PERMIT_CIRCUITS,
-      false
+      false,
+      { allowedVerifierIds: PINNED_TYPED_ACTION_VERIFIER_IDS.consumeScopedPermitAndCall }
     );
 
     const proved = proveHoneypotForlicaCircuit(
@@ -807,10 +830,6 @@ export interface GenericVerifiedL2CallParams {
   attachedValue?: bigint;
   /** Optional dApp origin for claim_label namespacing. */
   origin?: string | null;
-  /** Explicit user opt-in allowing global `$wallet.spendSk` in generic L2 proving (`Grok WALLET-001`). */
-  allowGlobalSpendSk?: boolean;
-  /** Explicitly consented cross-contract `$wallet.scopedTag:<other>` targets (`WALLET-006`). */
-  allowedScopedTagContracts?: string[];
 }
 
 export function inspectL2RequestForSpendAuthority(sp: Record<string, any>): {
@@ -915,27 +934,118 @@ export interface WalletDerivationContext {
   ownerPk: Uint8Array;
   contractSpendSk?: Uint8Array;
   targetContractAddress?: string;
-  allowGlobalSpendSk?: boolean;
-  allowedScopedTagContracts?: readonly string[];
-  /** Internal marker set ONLY by `proveAndBuildVerifiedL2Payload` when the verified circuit binds `routerHash == H(targetContractAddress)`. */
-  verifiedRouterDepositBinding?: boolean;
+  chainId?: number;
   deriveScopedTag: (contractAddress: string) => Promise<Uint8Array>;
   resolveDomainSeparator?: (contractAddress: string) => Promise<Uint8Array>;
   origin?: string | null;
 }
 
+const EXACT_FORT1_RE = /^fort1[a-z0-9]{58}$/i;
+const EXACT_HEX32_RE = /^(?:0x)?[0-9a-fA-F]{64}$/;
+
+/**
+ * Verifies strict exact structural contract-address binding for a single top-level `$wallet.poseidon2`
+ * operand (`Grok WALLET-001`). Rejects substring spoofing inside labels, claim commitments, or unrelated
+ * expressions — ONLY exact structural forms decoding to `targetBytes` (or `H(targetBytes)` /
+ * `domainSeparator(target)` / `scopedTag(target)`) pass.
+ */
+async function isOperandStructurallyBoundToContract(
+  rawArg: string,
+  resolvedArgBytes: Uint8Array,
+  ctx: WalletDerivationContext,
+  targetContractAddress: string,
+  targetBytes: Uint8Array,
+  targetHash: Uint8Array
+): Promise<boolean> {
+  const trimmed = rawArg.trim();
+
+  // Form 1: Exact canonical Bech32m fort1... contract address literal
+  if (EXACT_FORT1_RE.test(trimmed)) {
+    try {
+      const dec = decodeFortAddress(trimmed);
+      return bytesEqual(dec, targetBytes) && bytesEqual(resolvedArgBytes, targetBytes);
+    } catch {
+      return false;
+    }
+  }
+
+  // Form 2: Exact 32-byte hex literal matching decoded target contract address bytes
+  if (EXACT_HEX32_RE.test(trimmed)) {
+    try {
+      const raw = hexToBytes(trimmed);
+      return bytesEqual(raw, targetBytes) && bytesEqual(resolvedArgBytes, targetBytes);
+    } catch {
+      return false;
+    }
+  }
+
+  // Form 3: Exact `$wallet.hash(<targetContractAddress | 32-byte hex of targetBytes>)`
+  if (trimmed.startsWith("$wallet.hash(") && trimmed.endsWith(")")) {
+    const inner = trimmed.slice("$wallet.hash(".length, -1).trim();
+    if (EXACT_FORT1_RE.test(inner)) {
+      try {
+        return (
+          bytesEqual(decodeFortAddress(inner), targetBytes) &&
+          bytesEqual(resolvedArgBytes, targetHash)
+        );
+      } catch {
+        return false;
+      }
+    }
+    if (EXACT_HEX32_RE.test(inner)) {
+      try {
+        return (
+          bytesEqual(hexToBytes(inner), targetBytes) &&
+          bytesEqual(resolvedArgBytes, targetHash)
+        );
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  // Form 4: Exact `$wallet.domainSeparator:<targetContractAddress>`
+  if (trimmed.startsWith("$wallet.domainSeparator:")) {
+    const inner = trimmed.slice("$wallet.domainSeparator:".length).trim();
+    if (!EXACT_FORT1_RE.test(inner) || !ctx.resolveDomainSeparator) return false;
+    try {
+      if (!bytesEqual(decodeFortAddress(inner), targetBytes)) return false;
+      const expectedDomSep = await ctx.resolveDomainSeparator(targetContractAddress);
+      return expectedDomSep.length === 32 && bytesEqual(resolvedArgBytes, expectedDomSep);
+    } catch {
+      return false;
+    }
+  }
+
+  // Form 5: Exact `$wallet.scopedTag:<targetContractAddress>`
+  if (trimmed.startsWith("$wallet.scopedTag:")) {
+    const inner = trimmed.slice("$wallet.scopedTag:".length).trim();
+    if (!EXACT_FORT1_RE.test(inner)) return false;
+    try {
+      return bytesEqual(decodeFortAddress(inner), targetBytes);
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Pure, testable B1 derivation evaluator (`WALLET-006`, `Grok WALLET-001`):
- * - Supports `$wallet.spendSk`, `$wallet.contractSpendSk`, `$wallet.ownerPk`, `$wallet.claimSecret:<label>`
- *   (strictly forbidden as top-level public outputs AND inside `$wallet.hash(...)` / `$wallet.compress(...)`)
- * - Supports `$wallet.scopedTag:<fort1...>` (cross-contract targets gated on `allowedScopedTagContracts`),
- *   `$wallet.claimCommitment:<domHex_or_fort1>:<label>[:<nonceHex>]`, `$wallet.claimNonce:...`,
- *   `$wallet.hash(<expr>)`, `$wallet.compress(<a>, <b>)`, `$wallet.poseidon2(<domain>, <arg1>, ...)`,
- *   and `u128:<value>` operands up to nesting depth 8.
+ * - Global `$wallet.spendSk` is UNCONDITIONALLY FORBIDDEN in generic verified L2 derivations!
+ * - Supports contract-scoped `$wallet.contractSpendSk` derived per `(chainId, contractAddress)`,
+ *   `$wallet.ownerPk` / `$wallet.claimSecret:<label>` (strictly private inputs only, forbidden in
+ *   public inputs and inside `$wallet.hash`/`$wallet.compress`/`$wallet.poseidon2`),
+ *   same-contract `$wallet.scopedTag:<targetContractAddress>` ONLY (cross-contract tags unconditionally
+ *   rejected), `$wallet.claimCommitment:...`, `$wallet.claimNonce:...`, `$wallet.hash(...)`,
+ *   `$wallet.compress(a, b)`, `$wallet.poseidon2(domain, arg1, ...)`, and `u128:<value>` up to depth 8.
  * - Strict semantic allowlist for `$wallet.poseidon2` with secrets:
- *   - `$wallet.ownerPk` and `$wallet.claimSecret:*` are STRICTLY FORBIDDEN inside generic `$wallet.poseidon2`.
- *   - `$wallet.spendSk` inside generic `$wallet.poseidon2` is ONLY permitted with explicitly audited
- *     contract-bound domains (`0x46545201` Router deposit nullifier) and requires `ctx.allowGlobalSpendSk !== false`.
+ *   - `$wallet.spendSk`, `$wallet.ownerPk`, and `$wallet.claimSecret:*` are STRICTLY FORBIDDEN.
+ *   - `$wallet.contractSpendSk` is ONLY permitted with explicitly allowlisted domains
+ *     (`AUDITED_CONTRACT_SPEND_SK_POSEIDON2_DOMAINS`) AND exact structural contract-address binding
+ *     to `ctx.targetContractAddress` (NO substring check, NO function-name waiver).
  */
 export async function resolveWalletDigestExpr(
   raw: string,
@@ -948,30 +1058,23 @@ export async function resolveWalletDigestExpr(
   }
   const trimmed = raw.trim();
   if (trimmed === "$wallet.spendSk") {
-    if (!allowTopLevelSecrets) {
-      throw new Error(
-        "Security block: `$wallet.spendSk` is strictly forbidden in public inputs or $wallet.hash/$wallet.compress."
-      );
-    }
-    // Fail-closed: require explicit `allowGlobalSpendSk === true` (`WALLET-006` B5)
-    if (ctx.allowGlobalSpendSk !== true) {
-      throw new Error(
-        "Security block: generic L2 proving with raw global `$wallet.spendSk` requires explicit user consent (or use `$wallet.contractSpendSk`)."
-      );
-    }
-    return ctx.spendSk;
+    throw new Error(
+      "Security block: global `$wallet.spendSk` is unconditionally forbidden in generic verified L2 calls; use contract-scoped `$wallet.contractSpendSk`."
+    );
   }
   if (trimmed === "$wallet.contractSpendSk") {
     if (!allowTopLevelSecrets) {
       throw new Error(
-        "Security block: `$wallet.contractSpendSk` is strictly forbidden in public inputs."
+        "Security block: `$wallet.contractSpendSk` is strictly forbidden in public inputs or $wallet.hash/$wallet.compress."
       );
     }
     if (ctx.contractSpendSk) return ctx.contractSpendSk;
-    if (ctx.targetContractAddress) {
-      return deriveContractScopedSpendSk(ctx.spendSk, ctx.targetContractAddress);
+    if (ctx.targetContractAddress && Number.isSafeInteger(ctx.chainId) && (ctx.chainId ?? 0) > 0) {
+      return deriveContractScopedSpendSk(ctx.spendSk, ctx.targetContractAddress, ctx.chainId!);
     }
-    throw new Error("`$wallet.contractSpendSk` requires a target contract address.");
+    throw new Error(
+      "`$wallet.contractSpendSk` requires both targetContractAddress and a positive chainId."
+    );
   }
   if (trimmed === "$wallet.ownerPk") {
     if (!allowTopLevelSecrets) {
@@ -992,18 +1095,20 @@ export async function resolveWalletDigestExpr(
   }
   if (trimmed.startsWith("$wallet.scopedTag:")) {
     const target = trimmed.slice("$wallet.scopedTag:".length).trim();
-    if (ctx.targetContractAddress) {
-      const targetLower = target.toLowerCase();
-      const callLower = ctx.targetContractAddress.trim().toLowerCase();
-      const allowed = ctx.allowedScopedTagContracts ?? [];
-      if (
-        targetLower !== callLower &&
-        !allowed.some((a) => a.trim().toLowerCase() === targetLower)
-      ) {
-        throw new Error(
-          `Security block: cross-contract $wallet.scopedTag:${target} was not consented by the user.`
-        );
-      }
+    if (!EXACT_FORT1_RE.test(target)) {
+      throw new Error(`Invalid $wallet.scopedTag contract address: ${target}`);
+    }
+    if (!ctx.targetContractAddress || !EXACT_FORT1_RE.test(ctx.targetContractAddress.trim())) {
+      throw new Error(
+        "Security block: $wallet.scopedTag requires an explicit targetContractAddress."
+      );
+    }
+    const targetBytes = decodeFortAddress(target);
+    const callTargetBytes = decodeFortAddress(ctx.targetContractAddress.trim());
+    if (!bytesEqual(targetBytes, callTargetBytes)) {
+      throw new Error(
+        `Security block: cross-contract $wallet.scopedTag:${target} is unconditionally forbidden in generic verified L2 calls.`
+      );
     }
     return await ctx.deriveScopedTag(target);
   }
@@ -1099,9 +1204,14 @@ export async function resolveWalletDigestExpr(
     if (!Number.isSafeInteger(domain) || domain < 0 || domain > 0xffffffff) {
       throw new Error(`Invalid Poseidon2 domain separator: ${domStr}`);
     }
-    // Strict semantic allowlist for secret-bearing $wallet.poseidon2 derivations (`WALLET-006`, `Grok WALLET-001`):
+    // Strict semantic allowlist for secret-bearing $wallet.poseidon2 derivations (`Grok WALLET-001`, `WALLET-006`):
     const operandStr = args.slice(1).join(",");
     const refs = exprReferencesSecret(operandStr);
+    if (refs.spendSk) {
+      throw new Error(
+        "Security block: global `$wallet.spendSk` is unconditionally forbidden inside generic $wallet.poseidon2 derivations; use `$wallet.contractSpendSk`."
+      );
+    }
     if (refs.ownerPk) {
       throw new Error(
         "Security block: `$wallet.ownerPk` is forbidden inside generic $wallet.poseidon2 derivations to prevent cross-protocol note/account linking."
@@ -1112,38 +1222,51 @@ export async function resolveWalletDigestExpr(
         "Security block: `$wallet.claimSecret:*` is forbidden inside generic $wallet.poseidon2 derivations (use `$wallet.claimCommitment:...`)."
       );
     }
-    if (refs.spendSk) {
-      if (!AUDITED_SPEND_SK_POSEIDON2_DOMAINS.has(domain)) {
+    if (refs.contractSpendSk) {
+      if (!AUDITED_CONTRACT_SPEND_SK_POSEIDON2_DOMAINS.has(domain)) {
         throw new Error(
-          `Security block: Poseidon2 domain 0x${domain.toString(16).padStart(8, "0")} is not allowlisted for raw $wallet.spendSk derivations.`
+          `Security block: Poseidon2 domain 0x${domain.toString(16).padStart(8, "0")} is not allowlisted for $wallet.contractSpendSk derivations.`
         );
       }
-      // Fail-closed: require explicit `allowGlobalSpendSk === true` (`WALLET-006` B5)
-      if (ctx.allowGlobalSpendSk !== true) {
+      if (!ctx.targetContractAddress || !EXACT_FORT1_RE.test(ctx.targetContractAddress.trim())) {
         throw new Error(
-          "Security block: $wallet.poseidon2 with global $wallet.spendSk requires explicit user consent."
+          "Security block: $wallet.poseidon2 with $wallet.contractSpendSk requires a valid targetContractAddress."
         );
-      }
-      // Restrict 0x46545201 with $wallet.spendSk to private_digests ONLY, unless an operand binds
-      // `ctx.targetContractAddress` or the verified FortSwap Router deposit circuit binds `routerHash == H(targetContractAddress)` (`WALLET-006` B5).
-      if (!allowTopLevelSecrets) {
-        const targetLower = (ctx.targetContractAddress ?? "").trim().toLowerCase();
-        const operandBindsTarget =
-          targetLower.length > 0 && operandStr.toLowerCase().includes(targetLower);
-        if (!operandBindsTarget && !ctx.verifiedRouterDepositBinding) {
-          throw new Error(
-            "Security block: $wallet.poseidon2(0x46545201, $wallet.spendSk, ...) in public inputs requires contract binding to targetContractAddress (or use private_digests)."
-          );
-        }
       }
     }
     const allowSecretsForArgs =
-      (refs.spendSk && AUDITED_SPEND_SK_POSEIDON2_DOMAINS.has(domain)) || refs.contractSpendSk;
+      refs.contractSpendSk && AUDITED_CONTRACT_SPEND_SK_POSEIDON2_DOMAINS.has(domain);
     const resolvedArgs: Uint8Array[] = [];
     for (let i = 1; i < args.length; i++) {
       resolvedArgs.push(
         await resolveWalletDigestExpr(args[i], ctx, allowSecretsForArgs, depth + 1)
       );
+    }
+    if (refs.contractSpendSk) {
+      const targetAddr = ctx.targetContractAddress!.trim();
+      const targetBytes = decodeFortAddress(targetAddr);
+      const targetHash = zkPoseidon2HashBytes(targetBytes);
+      let hasStrictContractBinding = false;
+      for (let i = 1; i < args.length; i++) {
+        if (
+          await isOperandStructurallyBoundToContract(
+            args[i],
+            resolvedArgs[i - 1],
+            ctx,
+            targetAddr,
+            targetBytes,
+            targetHash
+          )
+        ) {
+          hasStrictContractBinding = true;
+          break;
+        }
+      }
+      if (!hasStrictContractBinding) {
+        throw new Error(
+          "Security block: $wallet.poseidon2 with $wallet.contractSpendSk requires exact structural contract-address binding to targetContractAddress."
+        );
+      }
     }
     return zkPoseidon2Sponge(domain, resolvedArgs);
   }
@@ -1224,15 +1347,21 @@ export async function proveAndBuildVerifiedL2Payload(args: {
   contractAddress: string;
   params: GenericVerifiedL2CallParams;
   ctx: WalletDerivationContext;
-  /** Protocol V15 `FTL2ST02`/`FTL2PF02` chainId (when set with `statementVersion !== 1`, emits domain-bound `FTL2PF02`). */
-  chainId?: number;
-  statementVersion?: 1 | 2;
+  /** Protocol V15 `FTL2ST02`/`FTL2PF02` chainId (unconditionally required for contract-bound proofs). */
+  chainId: number;
+  statementVersion?: 2;
 }): Promise<{
   payload: Uint8Array;
   verifierIdHex: string;
   publicInputs: Record<string, string>;
 }> {
   const { circuit, abi, contractAddress, params, ctx } = args;
+
+  if (!Number.isSafeInteger(args.chainId) || args.chainId <= 0) {
+    throw new Error(
+      "Security block: proveAndBuildVerifiedL2Payload requires a positive chainId for FTL2ST02/FTL2PF02 binding."
+    );
+  }
 
   // Validate every declared public input name against the circuit's public_bindings
   const declaredPublicNames = new Set<string>();
@@ -1256,26 +1385,12 @@ export async function proveAndBuildVerifiedL2Payload(args: {
   checkDeclared("public_u128s", params.publicU128s);
   checkDeclared("public_u64s", params.publicU64s);
 
-  // Determine whether this call is a verified FortSwap Router `depositFRC20WithTagProof` whose
-  // public `routerHash` is cryptographically bound to `H(contractAddress)` (`WALLET-006` B5).
-  let verifiedRouterDepositBinding = false;
-  if (
-    circuit.function_name === "depositFRC20WithTagProof" &&
-    params.publicBytes32?.routerHash
-  ) {
-    try {
-      const expectedRouterHash = zkPoseidon2HashBytes(decodeFortAddress(contractAddress));
-      const suppliedRouterHash = hexToBytes(params.publicBytes32.routerHash);
-      verifiedRouterDepositBinding = bytesEqual(expectedRouterHash, suppliedRouterHash);
-    } catch {
-      verifiedRouterDepositBinding = false;
-    }
-  }
   const effectiveCtx: WalletDerivationContext = {
     ...ctx,
-    targetContractAddress: ctx.targetContractAddress ?? contractAddress,
-    allowedScopedTagContracts: ctx.allowedScopedTagContracts ?? [],
-    verifiedRouterDepositBinding: ctx.verifiedRouterDepositBinding ?? verifiedRouterDepositBinding,
+    chainId: ctx.chainId ?? args.chainId,
+    targetContractAddress: contractAddress,
+    contractSpendSk:
+      ctx.contractSpendSk ?? deriveContractScopedSpendSk(ctx.spendSk, contractAddress, args.chainId),
   };
 
   const privateDigests: Record<string, Uint8Array> = {};
@@ -1487,10 +1602,12 @@ export async function proveAndBuildVerifiedL2Payload(args: {
       encodedValues.push(pubVal !== undefined ? pubVal : argVal);
     }
 
-    const payload = encodeCall(abiEntries, abiEntry.signature ?? abiEntry.name, [
-      ...encodedValues,
-      proved.proof,
-    ]);
+    const payload = encodeCall(
+      abiEntries,
+      abiEntry.signature ?? abiEntry.name,
+      [...encodedValues, proved.proof],
+      { isShielded: true }
+    );
     if (circuitSelHex.length === 8 && bytesToHex(payload.subarray(0, 4)) !== circuitSelHex) {
       throw new Error(
         `Security block: encoded calldata selector (0x${bytesToHex(payload.subarray(0, 4))}) does not match verified circuit selector (0x${circuitSelHex}).`
@@ -1631,7 +1748,11 @@ export async function buildVerifiedGenericL2CallEnvelope(args: {
 
   const spendSk = deriveFrcKoalaSpendSk(args.account.spendKey);
   const ownerPk = deriveFrcOwnerPk(spendSk);
-  const contractSpendSk = deriveContractScopedSpendSk(spendSk, args.params.contractAddress);
+  const contractSpendSk = deriveContractScopedSpendSk(
+    spendSk,
+    args.params.contractAddress,
+    args.chainId
+  );
   try {
     const built = await proveAndBuildVerifiedL2Payload({
       circuit: resolved.circuit,
@@ -1644,9 +1765,8 @@ export async function buildVerifiedGenericL2CallEnvelope(args: {
         spendSk,
         ownerPk,
         contractSpendSk,
+        chainId: args.chainId,
         targetContractAddress: args.params.contractAddress,
-        allowGlobalSpendSk: args.params.allowGlobalSpendSk === true,
-        allowedScopedTagContracts: args.params.allowedScopedTagContracts ?? [],
         deriveScopedTag: (target) => getFortShieldedContractTag(args.account, target),
         resolveDomainSeparator: (target) => queryContractDomainSeparator(args.network, target),
         origin: args.params.origin,

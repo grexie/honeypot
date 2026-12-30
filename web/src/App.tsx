@@ -54,21 +54,31 @@ import {
 } from "./crypto/fortitude";
 import {
   authenticateWithPasskey,
+  authorizeDestructiveActionWithSession,
   confirmPasskeyAction,
   createPasskeyWithPrf,
-  decryptVaultWithPassphrase,
+  DEFAULT_ARGON2_PARAMS,
   decryptVaultWithPrf,
   deriveCloudAuth,
   encryptVaultWithPassphrase,
   encryptVaultWithPrf,
   fromBase64Url,
+  MIN_NEW_PASSPHRASE_LEN,
+  rotateVaultPassphrase,
   toBase64Url,
+  unlockAndUpgradePassphraseVault,
   unwrapSessionSecrets,
   verifyRevealPassphrase,
   wrapSessionSecrets,
   type SessionSecretsPlaintext,
   type VaultPayload,
 } from "./crypto/passkey";
+import {
+  parseScopedPermitRequest,
+  parseShieldedL2ActionRequest,
+  type NormalizedActionRequest,
+  type NormalizedScopedPermitRequest,
+} from "./services/actionIntentParser";
 import { DEFAULT_NETWORKS, findNetwork, type NetworkConfig } from "./services/networks";
 import {
   broadcastEvmRawTx,
@@ -278,15 +288,23 @@ export const App: React.FC = () => {
   // Fortitude Faucet busy state
   const [faucetBusy, setFaucetBusy] = useState(false);
 
-  // Passphrase re-auth confirmation modal for non-passkey fallback vaults (`WALLET-011`)
+  // Passphrase re-auth confirmation modal for non-passkey fallback vaults (`WALLET-011`, `Grok WALLET-006`)
   const [passConfirmReq, setPassConfirmReq] = useState<{
     actionLabel: string;
     resolve: () => void;
     reject: (err: Error) => void;
   } | null>(null);
+  const passConfirmReqRef = useRef(passConfirmReq);
+  passConfirmReqRef.current = passConfirmReq;
   const [passConfirmInput, setPassConfirmInput] = useState("");
   const [passConfirmErr, setPassConfirmErr] = useState<string | null>(null);
   const [passConfirmBusy, setPassConfirmBusy] = useState(false);
+
+  // Non-dismissible passphrase-strength upgrade modal for legacy <12-char passphrases (`Grok WALLET-005`)
+  const [weakUpgradeInput, setWeakUpgradeInput] = useState("");
+  const [weakUpgradeConfirm, setWeakUpgradeConfirm] = useState("");
+  const [weakUpgradeErr, setWeakUpgradeErr] = useState<string | null>(null);
+  const [weakUpgradeBusy, setWeakUpgradeBusy] = useState(false);
 
   // WalletConnect E2E engine
   const wcRef = useRef<HoneypotWcWalletEngine | null>(null);
@@ -299,6 +317,7 @@ export const App: React.FC = () => {
   const [wcProposal, setWcProposal] = useState<WcSessionProposal | null>(null);
   const [wcRequestQueue, setWcRequestQueue] = useState<WcPendingRequest[]>([]);
   const [redeemingClaimId, setRedeemingClaimId] = useState<string | null>(null);
+  const [claimFromContractInputs, setClaimFromContractInputs] = useState<Record<string, string>>({});
   const wcRequest = wcRequestQueue[0] ?? null;
 
   const flash = useCallback((msg: string) => {
@@ -533,46 +552,78 @@ export const App: React.FC = () => {
         }
         const prfSecret = secrets.prfSecretB64 ? fromBase64Url(secrets.prfSecretB64) : undefined;
         let payload: VaultPayload;
+        let cloudSynced = !needsCloudPush;
+        let resolvedScheme = secrets.passphraseScheme ?? rec.envelope.scheme;
+        let resolvedKdfParams = secrets.passphraseKdfParams ?? rec.envelope.kdfParams;
+        let resolvedAuthToken = secrets.authToken;
+        let resolvedAuthHash = secrets.authHash;
+        let pendingLegacyAuthToken: string | undefined;
+        let requiresPassphraseStrengthUpgrade = false;
+
         if (prfSecret) {
           payload = await decryptVaultWithPrf(rec.envelope, prfSecret);
+          if (needsCloudPush) {
+            const reEnvelope = await encryptVaultWithPrf(payload, prfSecret);
+            const pushed = await pushEncryptedVaultToCloud({
+              vaultId: rec.vaultId,
+              credentialId: stored.credentialId,
+              seedFingerprint: computeSeedFingerprint(payload.mnemonic),
+              authHash: resolvedAuthHash,
+              authToken: resolvedAuthToken,
+              envelope: reEnvelope,
+              updatedAt: Math.max(Date.now(), rec.updatedAt || payload.updatedAt || 0),
+            });
+            cloudSynced = pushed.synced;
+          }
         } else if (secrets.passphrase) {
-          payload = await decryptVaultWithPassphrase(rec.envelope, secrets.passphrase);
+          // Always upgrade any legacy PBKDF2 envelope (even 8..=11 char passphrases) to Argon2id (`Grok WALLET-005`)
+          const upgraded = await unlockAndUpgradePassphraseVault(rec.envelope, secrets.passphrase);
+          payload = upgraded.payload;
+          resolvedScheme = upgraded.scheme;
+          resolvedKdfParams = upgraded.kdfParams;
+          resolvedAuthToken = upgraded.authToken;
+          resolvedAuthHash = upgraded.authHash;
+          requiresPassphraseStrengthUpgrade = upgraded.requiresPassphraseStrengthUpgrade;
+          if (upgraded.upgradedFromLegacyKdf || needsCloudPush) {
+            const envelopeToPush = upgraded.upgradedFromLegacyKdf
+              ? upgraded.upgradedEnvelope
+              : await encryptVaultWithPassphrase(
+                  payload,
+                  secrets.passphrase,
+                  upgraded.saltB64,
+                  {
+                    scheme: "passphrase-argon2id-hkdf-aes256gcm",
+                    kdfParams: upgraded.kdfParams,
+                    enforceMinLength: false,
+                  }
+                );
+            const pushed = await pushEncryptedVaultToCloud({
+              vaultId: rec.vaultId,
+              credentialId: stored.credentialId,
+              seedFingerprint: computeSeedFingerprint(payload.mnemonic),
+              authHash: resolvedAuthHash,
+              authToken: resolvedAuthToken,
+              ...(upgraded.previousAuthToken
+                ? { previousAuthToken: upgraded.previousAuthToken }
+                : {}),
+              envelope: envelopeToPush,
+              updatedAt: Math.max(Date.now(), rec.updatedAt || payload.updatedAt || 0),
+            });
+            cloudSynced = pushed.synced;
+            if (!pushed.synced && upgraded.previousAuthToken) {
+              // Cloud still stores the legacy PBKDF2 authHash; retain previousAuthToken so
+              // the next cloud sync completes migration cleanly instead of hitting 403.
+              pendingLegacyAuthToken = upgraded.previousAuthToken;
+            }
+          }
         } else {
           clearSessionStorageRecord();
           return;
-        }
-        let cloudSynced = !needsCloudPush;
-        const resolvedScheme = secrets.passphraseScheme ?? rec.envelope.scheme;
-        const resolvedKdfParams = secrets.passphraseKdfParams ?? rec.envelope.kdfParams;
-        if (needsCloudPush) {
-          const pushScheme =
-            resolvedScheme === "passphrase-argon2id-hkdf-aes256gcm"
-              ? "passphrase-argon2id-hkdf-aes256gcm"
-              : "passphrase-pbkdf2-hkdf-aes256gcm";
-          const reEnvelope = prfSecret
-            ? await encryptVaultWithPrf(payload, prfSecret)
-            : await encryptVaultWithPassphrase(
-                payload,
-                secrets.passphrase ?? "",
-                secrets.passphraseSaltB64 ?? rec.envelope.saltB64,
-                { scheme: pushScheme, kdfParams: resolvedKdfParams, enforceMinLength: false }
-              );
-          const pushed = await pushEncryptedVaultToCloud({
-            vaultId: rec.vaultId,
-            credentialId: stored.credentialId,
-            seedFingerprint: computeSeedFingerprint(payload.mnemonic),
-            authHash: secrets.authHash,
-            authToken: secrets.authToken,
-            envelope: reEnvelope,
-            updatedAt: Math.max(Date.now(), rec.updatedAt || payload.updatedAt || 0),
-          });
-          cloudSynced = pushed.synced;
         }
         if (cancelled) {
           prfSecret?.fill(0);
           return;
         }
-        saveSessionStorageRecord({ ...stored, expiresAt: resumed.expiresAt });
         const restored: UnlockedSession = {
           vaultId: rec.vaultId,
           credentialId: stored.credentialId,
@@ -581,11 +632,53 @@ export const App: React.FC = () => {
           passphraseSaltB64: secrets.passphraseSaltB64 ?? rec.envelope.saltB64,
           passphraseScheme: resolvedScheme,
           passphraseKdfParams: resolvedKdfParams,
-          authToken: secrets.authToken,
-          authHash: secrets.authHash,
+          requiresPassphraseStrengthUpgrade,
+          ...(pendingLegacyAuthToken ? { pendingLegacyAuthToken } : {}),
+          authToken: resolvedAuthToken,
+          authHash: resolvedAuthHash,
           payload,
           cloudSynced,
         };
+        const authHashRotated = resolvedAuthHash !== secrets.authHash;
+        const kdfMetadataChanged =
+          resolvedScheme !== secrets.passphraseScheme ||
+          JSON.stringify(resolvedKdfParams ?? null) !==
+            JSON.stringify(secrets.passphraseKdfParams ?? null);
+        if (authHashRotated && cloudSynced) {
+          // Server-side `VAULT#<vaultId>` now pins the rotated Argon2id `resolvedAuthHash`,
+          // so `SESS#<stored.sessionId>` (bound to the old PBKDF2 hash per `WALLET-012`) would
+          // fail with 403 on the next reload; mint a fresh server session and revoke the old one!
+          saveSessionStorageRecord({
+            ...stored,
+            expiresAt: resumed.expiresAt,
+          });
+          void establishBrowserSession(restored);
+        } else if (!authHashRotated && (resolvedAuthToken !== secrets.authToken || kdfMetadataChanged)) {
+          const updatedWrappedSession = await wrapSessionSecrets(
+            {
+              ...secrets,
+              ...(resolvedScheme ? { passphraseScheme: resolvedScheme } : {}),
+              ...(resolvedKdfParams ? { passphraseKdfParams: resolvedKdfParams } : {}),
+              authToken: resolvedAuthToken,
+              authHash: resolvedAuthHash,
+            },
+            resumed.wrapSecret,
+            stored.sessionToken,
+            stored.sessionId
+          );
+          saveSessionStorageRecord({
+            ...stored,
+            wrappedSession: updatedWrappedSession,
+            expiresAt: resumed.expiresAt,
+          });
+        } else {
+          // Keep stored.wrappedSession aligned with the live server session's authHash when
+          // cloud rotation has not yet succeeded (`!cloudSynced`), preventing reload 403 loops.
+          saveSessionStorageRecord({
+            ...stored,
+            expiresAt: resumed.expiresAt,
+          });
+        }
         latestSessionRef.current = restored;
         setSession(restored);
       } catch {
@@ -600,20 +693,21 @@ export const App: React.FC = () => {
   }, []);
 
   const authorizeDestructiveAction = useCallback(async (actionLabel: string): Promise<void> => {
-    const cur = latestSessionRef.current;
-    if (!cur) {
-      throw new Error("Honeypot is locked. Unlock with your Passkey first.");
-    }
-    if (cur.credentialId) {
-      await confirmPasskeyAction(cur.credentialId, cur.prfSecret);
-      return;
-    }
-    // Passphrase-fallback vaults MUST re-authenticate via in-app passphrase confirmation (`WALLET-011`)
-    await new Promise<void>((resolve, reject) => {
-      setPassConfirmInput("");
-      setPassConfirmErr(null);
-      setPassConfirmBusy(false);
-      setPassConfirmReq({ actionLabel, resolve, reject });
+    await authorizeDestructiveActionWithSession({
+      actionLabel,
+      session: latestSessionRef.current,
+      confirmPasskey: confirmPasskeyAction,
+      requestPassphraseReauth: async (label) => {
+        if (passConfirmReqRef.current) {
+          throw new Error("Another authorization prompt is already open.");
+        }
+        await new Promise<void>((resolve, reject) => {
+          setPassConfirmInput("");
+          setPassConfirmErr(null);
+          setPassConfirmBusy(false);
+          setPassConfirmReq({ actionLabel: label, resolve, reject });
+        });
+      },
     });
   }, []);
 
@@ -759,10 +853,7 @@ export const App: React.FC = () => {
       const job = persistQueueRef.current.then(async () => {
         const active = latestSessionRef.current;
         if (!active || active.vaultId !== cur.vaultId) return;
-        const passScheme =
-          active.passphraseScheme === "passphrase-argon2id-hkdf-aes256gcm"
-            ? "passphrase-argon2id-hkdf-aes256gcm"
-            : "passphrase-pbkdf2-hkdf-aes256gcm";
+        // NEVER encrypt or sync passphrase vaults under legacy PBKDF2 (`Grok WALLET-005`)!
         const envelope = active.prfSecret
           ? await encryptVaultWithPrf(stamped, active.prfSecret)
           : await encryptVaultWithPassphrase(
@@ -770,8 +861,8 @@ export const App: React.FC = () => {
               active.passphrase ?? "",
               active.passphraseSaltB64,
               {
-                scheme: passScheme,
-                kdfParams: active.passphraseKdfParams,
+                scheme: "passphrase-argon2id-hkdf-aes256gcm",
+                kdfParams: active.passphraseKdfParams ?? { ...DEFAULT_ARGON2_PARAMS },
                 enforceMinLength: false,
               }
             );
@@ -783,12 +874,20 @@ export const App: React.FC = () => {
           seedFingerprint,
           authHash: active.authHash,
           authToken: active.authToken,
+          ...(active.pendingLegacyAuthToken
+            ? { previousAuthToken: active.pendingLegacyAuthToken }
+            : {}),
           envelope,
           updatedAt: stamped.updatedAt,
         });
+        const migratedLegacyNow = Boolean(active.pendingLegacyAuthToken && sync.synced);
         setSession((prev) => {
           if (!prev || prev.vaultId !== active.vaultId) return prev;
-          const updated = { ...prev, cloudSynced: sync.synced };
+          const updated: UnlockedSession = {
+            ...prev,
+            cloudSynced: sync.synced,
+            ...(migratedLegacyNow ? { pendingLegacyAuthToken: undefined } : {}),
+          };
           latestSessionRef.current = updated;
           return updated;
         });
@@ -801,8 +900,13 @@ export const App: React.FC = () => {
             flash(`Saved locally — cloud sync failed (${sync.error || "retry needed"}).`);
           }
         }
-        if (stamped.autoLockMinutes !== prevAutoLock) {
-          void establishBrowserSession({ ...active, payload: stamped, cloudSynced: sync.synced });
+        if (stamped.autoLockMinutes !== prevAutoLock || migratedLegacyNow) {
+          void establishBrowserSession({
+            ...active,
+            payload: stamped,
+            cloudSynced: sync.synced,
+            ...(migratedLegacyNow ? { pendingLegacyAuthToken: undefined } : {}),
+          });
         }
       });
       persistQueueRef.current = job.catch(() => {});
@@ -1053,7 +1157,13 @@ export const App: React.FC = () => {
         for (const c of incoming) {
           const k = c.claimCommitmentHex.toLowerCase();
           const prevEntry = byComm.get(k);
-          byComm.set(k, prevEntry ? { ...prevEntry, ...c } : c);
+          const mergedFrom = c.fromContract || prevEntry?.fromContract;
+          byComm.set(
+            k,
+            prevEntry
+              ? { ...prevEntry, ...c, ...(mergedFrom ? { fromContract: mergedFrom } : {}) }
+              : c
+          );
         }
         return {
           ...prev,
@@ -1139,11 +1249,24 @@ export const App: React.FC = () => {
     [persistPayload]
   );
 
-  const handleRedeemSavedClaimInWallet = async (claim: SavedClaimEntry) => {
+  const handleRedeemSavedClaimInWallet = async (
+    claim: SavedClaimEntry,
+    overrideFromContract?: string
+  ) => {
     if (!activeAccount?.fortitude || activeNetwork.kind !== "fortitude") return;
+    const effectiveFromContract = (overrideFromContract ?? claim.fromContract ?? "").trim();
+    if (!isValidFortAddress(effectiveFromContract)) {
+      flash(
+        "Please enter a valid Bech32m fort1... source pool/contract (fromContract) to redeem this claim."
+      );
+      return;
+    }
     setRedeemingClaimId(claim.id);
     try {
       await authorizeDestructiveAction(`Redeem shielded claim "${claim.claimLabel}"`);
+      if (!claim.fromContract && effectiveFromContract) {
+        await persistSavedClaims([{ ...claim, fromContract: effectiveFromContract }]);
+      }
       await ensureFortZkReady();
       const [status, finality] = await Promise.all([
         getFortitudeStatus(activeNetwork),
@@ -1160,7 +1283,7 @@ export const App: React.FC = () => {
           chainId: identity.chainId,
           genesisHash: identity.genesisHash,
           vaultAddress: claim.contractAddress,
-          fromPool: claim.fromContract,
+          fromPool: effectiveFromContract,
           claimLabel: claim.scopedLabel,
           allowInternalPreScoped: true,
           claimNonceHex: claim.claimNonceHex,
@@ -1189,7 +1312,7 @@ export const App: React.FC = () => {
             network: activeNetwork,
             account: activeAccount.fortitude,
             tokenAddress: claim.contractAddress,
-            fromContract: claim.fromContract || "",
+            fromContract: effectiveFromContract,
             claimLabel: claim.scopedLabel,
             allowInternalPreScoped: true,
             claimNonceHex: claim.claimNonceHex,
@@ -1214,8 +1337,18 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleResumePendingExitInWallet = async (exitEntry: PendingVaultExitEntry) => {
+  const handleResumePendingExitInWallet = async (
+    exitEntry: PendingVaultExitEntry,
+    overrideFromPool?: string
+  ) => {
     if (!activeAccount?.fortitude || activeNetwork.kind !== "fortitude") return;
+    const effectiveFromPool = (overrideFromPool ?? exitEntry.fromPool ?? "").trim();
+    if (exitEntry.step === "claim_to_note" && !isValidFortAddress(effectiveFromPool)) {
+      flash(
+        "Please enter a valid Bech32m fort1... source pool/router (fromPool) to resume this Vault exit."
+      );
+      return;
+    }
     setRedeemingClaimId(exitEntry.id);
     try {
       await authorizeDestructiveAction(`Resume Vault exit "${exitEntry.claimLabel}" (${exitEntry.step})`);
@@ -1233,7 +1366,7 @@ export const App: React.FC = () => {
         chainId: identity.chainId,
         genesisHash: identity.genesisHash,
         vaultAddress: exitEntry.vaultAddress,
-        fromPool: exitEntry.fromPool,
+        fromPool: effectiveFromPool || undefined,
         claimLabel: exitEntry.claimLabel,
         allowInternalPreScoped: true,
         claimNonceHex: exitEntry.claimNonceHex,
@@ -1255,8 +1388,8 @@ export const App: React.FC = () => {
   // Handle confirmed E2E WalletConnect request in Wallet tab
   const handleConfirmWcRequest = async (options?: {
     consentedBalanceKeys?: string[];
-    allowGlobalSpendSk?: boolean;
-    allowedScopedTagContracts?: string[];
+    normalizedAction?: NormalizedActionRequest;
+    normalizedPermit?: NormalizedScopedPermitRequest;
   }) => {
     if (!wcRequest || !wcRef.current || !activeAccount || !session) return;
     const req = wcRequest;
@@ -1367,6 +1500,7 @@ export const App: React.FC = () => {
           accountId: activeAccount.id,
           rawPayload: validation.dataBytes,
           origin: req.peer.url || req.peer.name,
+          defaultFromContract: validation.to,
           derivedSlots: validation.derivedSlots,
           payoutSlots: validation.payoutSlots,
         });
@@ -1623,18 +1757,14 @@ export const App: React.FC = () => {
       }
       if (!activeAccount.fortitude) throw new Error("Active account has no Fortitude key.");
       assertSessionAccountAuthorized(req.chainId, activeAccount.fortitude.address);
-      const p = (req.params[0] ?? {}) as Record<string, any>;
-      const tokenAddress = String(p.token_address ?? p.tokenAddress ?? "").trim();
-      const spenderAddress = String(p.spender_address ?? p.spenderAddress ?? "").trim();
-      if (!isValidFortAddress(tokenAddress) || !isValidFortAddress(spenderAddress)) {
-        throw new Error("fort_signScopedPermit requires valid fort1... token_address and spender_address.");
-      }
-      const maxAmount = BigInt(String(p.max_amount ?? p.maxAmount ?? "0"));
-      const exactAmount =
-        p.amount !== undefined && p.amount !== null && p.amount !== ""
-          ? BigInt(String(p.amount))
-          : maxAmount;
-      const expiryMs = Number(p.expiry_ms ?? p.expiryMs ?? Date.now() + 1_800_000);
+      const parsedPermit =
+        options?.normalizedPermit ??
+        parseScopedPermitRequest(req.params[0], { defaultSubmit: false });
+      const tokenAddress = parsedPermit.tokenAddress;
+      const spenderAddress = parsedPermit.spenderAddress;
+      const maxAmount = parsedPermit.maxAmount;
+      const exactAmount = parsedPermit.amount;
+      const expiryMs = parsedPermit.expiryMs ?? Date.now() + 1_800_000;
       await ensureFortZkReady();
       const [status, finality] = await Promise.all([
         getFortitudeStatus(targetNet),
@@ -1651,25 +1781,25 @@ export const App: React.FC = () => {
           throw new Error("RPC genesis_hash mismatch.");
         }
       }
-      let finalCallbackDataHex: string | undefined =
-        p.callback_data_hex ?? p.callbackDataHex;
+      let finalCallbackDataHex: string | undefined = parsedPermit.callbackDataHex ?? undefined;
       let permitClaimsOut: Array<Record<string, any>> = [];
-      const rawPermitDerived = p.derived_slots ?? p.derivedSlots;
-      const rawPermitPayout = p.payout_slots ?? p.payoutSlots;
-      const rawPermitScopedTags = p.scoped_tag_slots ?? p.scopedTagSlots;
-      if (rawPermitDerived || rawPermitPayout || rawPermitScopedTags) {
-        const cleanCb = String(finalCallbackDataHex ?? "").trim().replace(/^0x/i, "");
-        if (!cleanCb || cleanCb.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(cleanCb)) {
+      const hasPermitSlots = Boolean(
+        parsedPermit.derivedSlots?.length ||
+          parsedPermit.payoutSlots?.length ||
+          parsedPermit.scopedTagSlots?.length
+      );
+      if (hasPermitSlots) {
+        if (!finalCallbackDataHex) {
           throw new Error(
             "fort_signScopedPermit requires valid hex callback_data_hex when derived_slots/payout_slots/scoped_tag_slots are provided."
           );
         }
-        const rawCbBytes = hexToBytes(cleanCb);
+        const rawCbBytes = hexToBytes(finalCallbackDataHex);
         const slotCheck = validateSlotSpecsForBytes(
           rawCbBytes,
-          rawPermitDerived,
-          rawPermitPayout,
-          rawPermitScopedTags,
+          parsedPermit.derivedSlots,
+          parsedPermit.payoutSlots,
+          parsedPermit.scopedTagSlots,
           0
         );
         if (!slotCheck.ok) {
@@ -1681,6 +1811,7 @@ export const App: React.FC = () => {
           accountId: activeAccount.id,
           rawPayload: rawCbBytes,
           origin: req.peer.url || req.peer.name,
+          defaultFromContract: spenderAddress,
           derivedSlots: slotCheck.derivedSlots,
           payoutSlots: slotCheck.payoutSlots,
           scopedTagSlots: slotCheck.scopedTagSlots,
@@ -1705,15 +1836,12 @@ export const App: React.FC = () => {
         expiryMs,
         callbackDataHex: finalCallbackDataHex,
         operationHashHex:
-          permitClaimsOut.length > 0 || rawPermitDerived || rawPermitPayout || rawPermitScopedTags
+          permitClaimsOut.length > 0 || hasPermitSlots
             ? undefined
-            : p.operation_hash_hex ?? p.operationHashHex,
+            : parsedPermit.operationHashHex ?? undefined,
       });
-      if (p.submit === true) {
-        const gasLimit = Math.min(
-          10_000_000,
-          Math.max(100_000, Number(p.gas_limit ?? p.gasLimit ?? 6_000_000))
-        );
+      if (parsedPermit.submit) {
+        const gasLimit = parsedPermit.gasLimit;
         const { notes, commitments, commitmentsByEpoch } = await getFortitudeUnspentNotes(
           targetNet,
           activeAccount.fortitude
@@ -1773,8 +1901,12 @@ export const App: React.FC = () => {
       const p = (req.params[0] ?? {}) as Record<string, any>;
       const contractAddress = String(p.contract_address ?? p.contractAddress ?? "").trim();
       const claimLabel = String(p.claim_label ?? p.claimLabel ?? "").trim();
+      const rawFromContract = String(p.from_contract ?? p.fromContract ?? "").trim();
       if (!isValidFortAddress(contractAddress)) {
         throw new Error("fort_getClaimCommitment requires a valid fort1... contract_address.");
+      }
+      if (rawFromContract && !isValidFortAddress(rawFromContract)) {
+        throw new Error("fort_getClaimCommitment from_contract must be a valid fort1... address.");
       }
       const computed = await computeWalletClaimCommitment({
         network: targetNet,
@@ -1790,6 +1922,7 @@ export const App: React.FC = () => {
           chainId: targetNet.chainId,
           accountId: activeAccount.id,
           contractAddress,
+          ...(rawFromContract ? { fromContract: rawFromContract } : {}),
           kind: "vault",
           origin: req.peer.url || req.peer.name,
           claimLabel: computed.claimLabel,
@@ -1842,20 +1975,10 @@ export const App: React.FC = () => {
       }
       if (!activeAccount.fortitude) throw new Error("Active account has no Fortitude key.");
       assertSessionAccountAuthorized(req.chainId, activeAccount.fortitude.address);
-      const p = (req.params[0] ?? {}) as Record<string, any>;
-      const actionType = String(p.action_type ?? p.actionType ?? "").trim();
-      const contractAddress = String(p.contract_address ?? p.contractAddress ?? "").trim();
-      if (!isValidFortAddress(contractAddress)) {
-        throw new Error("fort_proveAndCallL2 requires a valid fort1... contract_address.");
-      }
-      const sp = (p.params ?? {}) as Record<string, any>;
-      const gasLimit = Math.min(
-        10_000_000,
-        Math.max(100_000, Number(p.gas_limit ?? p.gasLimit ?? 6_000_000))
-      );
-      const attached = sp.attached_value_base_units
-        ? BigInt(String(sp.attached_value_base_units))
-        : 0n;
+      // WALLET-002: Consume the EXACT immutable NormalizedActionRequest shown in WcRequestModal — NEVER re-read raw req.params[0]!
+      const act = options?.normalizedAction ?? parseShieldedL2ActionRequest(req.params[0]);
+      const gasLimit = act.gasLimit;
+      const attached = act.attachedValue;
       const peerOrigin = req.peer.url || req.peer.name;
       await ensureFortZkReady();
       const [{ notes, commitments, commitmentsByEpoch }, status, finality] = await Promise.all([
@@ -1875,19 +1998,19 @@ export const App: React.FC = () => {
         }
       }
 
-      if (actionType === "fortswap_redeem_claim") {
+      if (act.actionType === "fortswap_redeem_claim") {
         const redeemRes = await executeResumableVaultRedeemClaim({
           network: targetNet,
           account: activeAccount.fortitude,
           accountId: activeAccount.id,
           chainId: identity.chainId,
           genesisHash: identity.genesisHash,
-          vaultAddress: contractAddress,
-          fromPool: String(sp.from_pool ?? sp.fromPool ?? ""),
-          claimLabel: String(sp.claim_label ?? sp.claimLabel ?? ""),
+          vaultAddress: act.contractAddress,
+          fromPool: act.fromPool,
+          claimLabel: act.claimLabel ?? "",
           origin: peerOrigin,
-          claimNonceHex: sp.claim_nonce_hex ?? sp.claimNonceHex,
-          claimSecretHex: sp.claim_secret_hex ?? sp.claimSecretHex,
+          claimNonceHex: act.claimNonceHex ?? undefined,
+          claimSecretHex: act.claimSecretHex ?? undefined,
           gasLimit,
           onStatus: (m) => flash(m),
           onPersistExit: persistPendingVaultExit,
@@ -1915,26 +2038,26 @@ export const App: React.FC = () => {
         let verifierIdHex = "";
         let codeHash = "";
         let extraRes: Record<string, unknown> = {};
-        if (actionType === "frc34_transfer") {
+        if (act.actionType === "frc34_transfer") {
           env = await buildFrc34ShieldedTransferEnvelope({
             network: targetNet,
             account: activeAccount.fortitude,
-            contractAddress,
-            recipientShieldedAddress: String(sp.recipient),
-            amount: BigInt(String(sp.amount_base_units ?? sp.amount ?? "0")),
+            contractAddress: act.contractAddress,
+            recipientShieldedAddress: act.recipient,
+            amount: act.amount,
             l1Spends: spends,
             l1AnchorRoot: anchorRoot,
             chainId: identity.chainId,
             genesisHash: identity.genesisHash,
           });
-        } else if (actionType === "frc34_mint") {
+        } else if (act.actionType === "frc34_mint") {
           const built = await buildFrc34MintEnvelope({
             network: targetNet,
             account: activeAccount.fortitude,
-            contractAddress,
-            amount: sp.amount_base_units ?? sp.amount ? BigInt(String(sp.amount_base_units ?? sp.amount)) : undefined,
-            testnetMinterSeedHex: sp.testnet_minter_seed_hex ?? sp.testnetMinterSeedHex,
-            recipientShieldedAddress: sp.recipient ? String(sp.recipient) : undefined,
+            contractAddress: act.contractAddress,
+            amount: act.amount ?? undefined,
+            testnetMinterSeedHex: act.testnetMinterSeedHex ?? undefined,
+            recipientShieldedAddress: act.recipient ?? undefined,
             l1Spends: spends,
             l1AnchorRoot: anchorRoot,
             chainId: identity.chainId,
@@ -1945,15 +2068,15 @@ export const App: React.FC = () => {
           verifierIdHex = built.verifierIdHex;
           codeHash = built.codeHash;
           extraRes = { amount_base_units: built.amount.toString() };
-          void autoAddFrc34Token(targetNet, contractAddress);
-        } else if (actionType === "frc34_deposit_to_escrow") {
+          void autoAddFrc34Token(targetNet, act.contractAddress);
+        } else if (act.actionType === "frc34_deposit_to_escrow") {
           const built = await buildFrc34DepositToEscrowEnvelope({
             network: targetNet,
             account: activeAccount.fortitude,
-            tokenAddress: contractAddress,
-            targetContract: String(sp.target_contract ?? sp.targetContract),
-            depositCommitmentHex: String(sp.deposit_commitment_hex ?? sp.depositCommitmentHex),
-            amount: BigInt(String(sp.amount_base_units ?? sp.amount ?? "0")),
+            tokenAddress: act.contractAddress,
+            targetContract: act.targetContract,
+            depositCommitmentHex: act.depositCommitmentHex,
+            amount: act.amount,
             l1Spends: spends,
             l1AnchorRoot: anchorRoot,
             chainId: identity.chainId,
@@ -1963,20 +2086,17 @@ export const App: React.FC = () => {
           env = built.envelope;
           verifierIdHex = built.verifierIdHex;
           codeHash = built.codeHash;
-        } else if (actionType === "frc34_claim_from_escrow") {
+        } else if (act.actionType === "frc34_claim_from_escrow") {
           const built = await buildFrc34ClaimFromEscrowEnvelope({
             network: targetNet,
             account: activeAccount.fortitude,
-            tokenAddress: contractAddress,
-            fromContract: String(sp.from_contract ?? sp.fromContract ?? ""),
-            claimLabel: sp.claim_label ?? sp.claimLabel,
+            tokenAddress: act.contractAddress,
+            fromContract: act.fromContract,
+            claimLabel: act.claimLabel ?? undefined,
             origin: peerOrigin,
-            claimSecretHex: sp.claim_secret_hex ?? sp.claimSecretHex,
-            claimNonceHex: sp.claim_nonce_hex ?? sp.claimNonceHex,
-            amount:
-              sp.amount_base_units ?? sp.amount
-                ? BigInt(String(sp.amount_base_units ?? sp.amount))
-                : undefined,
+            claimSecretHex: act.claimSecretHex ?? undefined,
+            claimNonceHex: act.claimNonceHex ?? undefined,
+            amount: act.amount ?? undefined,
             l1Spends: spends,
             l1AnchorRoot: anchorRoot,
             chainId: identity.chainId,
@@ -1987,17 +2107,17 @@ export const App: React.FC = () => {
           verifierIdHex = built.verifierIdHex;
           codeHash = built.codeHash;
           extraRes = { amount_base_units: built.amount.toString() };
-          void autoAddFrc34Token(targetNet, contractAddress);
-        } else if (actionType === "fortswap_claim_to_vault_note") {
+          void autoAddFrc34Token(targetNet, act.contractAddress);
+        } else if (act.actionType === "fortswap_claim_to_vault_note") {
           const built = await buildVaultClaimToNoteEnvelope({
             network: targetNet,
             account: activeAccount.fortitude,
-            vaultAddress: contractAddress,
-            fromPool: String(sp.from_pool ?? sp.fromPool ?? ""),
-            claimLabel: sp.claim_label ?? sp.claimLabel,
+            vaultAddress: act.contractAddress,
+            fromPool: act.fromPool,
+            claimLabel: act.claimLabel ?? undefined,
             origin: peerOrigin,
-            claimSecretHex: sp.claim_secret_hex ?? sp.claimSecretHex,
-            claimNonceHex: sp.claim_nonce_hex ?? sp.claimNonceHex,
+            claimSecretHex: act.claimSecretHex ?? undefined,
+            claimNonceHex: act.claimNonceHex ?? undefined,
             l1Spends: spends,
             l1AnchorRoot: anchorRoot,
             chainId: identity.chainId,
@@ -2011,14 +2131,14 @@ export const App: React.FC = () => {
             asset: built.assetAddress,
             amount_base_units: built.amount.toString(),
           };
-        } else if (actionType === "fortswap_vault_withdraw") {
+        } else if (act.actionType === "fortswap_vault_withdraw") {
           const built = await buildVaultWithdrawEnvelope({
             network: targetNet,
             account: activeAccount.fortitude,
-            vaultAddress: contractAddress,
-            assetAddress: String(sp.asset),
-            amount: BigInt(String(sp.amount_base_units ?? sp.amount ?? "0")),
-            recipientOrClaimHex: sp.recipient_or_claim_hex ?? sp.recipientOrClaimHex,
+            vaultAddress: act.contractAddress,
+            assetAddress: act.asset,
+            amount: act.amount,
+            recipientOrClaimHex: act.recipientOrClaimHex ?? undefined,
             l1Spends: spends,
             l1AnchorRoot: anchorRoot,
             chainId: identity.chainId,
@@ -2032,8 +2152,8 @@ export const App: React.FC = () => {
                 id: `claim_${targetNet.chainId}_${built.tokenClaim.claimCommitmentHex.slice(0, 16)}`,
                 chainId: targetNet.chainId,
                 accountId: activeAccount.id,
-                contractAddress: String(sp.asset),
-                fromContract: contractAddress,
+                contractAddress: act.asset,
+                fromContract: act.contractAddress,
                 kind: "frc34",
                 origin: peerOrigin,
                 claimLabel: built.tokenClaim.claimLabel,
@@ -2048,7 +2168,7 @@ export const App: React.FC = () => {
           const sub1 = await submitFortitudeTx(targetNet, built.envelope);
           let settleTxHash: string | undefined;
           if (
-            sp.settle_to_wallet === true &&
+            act.settleToWallet &&
             built.assetKind === VAULT_KIND_FRC34_ESCROW &&
             built.tokenClaim
           ) {
@@ -2068,9 +2188,9 @@ export const App: React.FC = () => {
             const settleBuilt = await buildVaultSettleFrc34Envelope({
               network: targetNet,
               account: activeAccount.fortitude,
-              tokenAddress: String(sp.asset),
-              vaultAddress: contractAddress,
-              fromContract: String(sp.from_contract ?? sp.fromContract ?? contractAddress),
+              tokenAddress: act.asset,
+              vaultAddress: act.contractAddress,
+              fromContract: act.fromContract ?? act.contractAddress,
               claimLabel: built.tokenClaim.claimLabel,
               claimNonceHex: built.tokenClaim.claimNonceHex,
               amount: built.amount,
@@ -2082,7 +2202,7 @@ export const App: React.FC = () => {
             });
             const sub2 = await submitFortitudeTx(targetNet, settleBuilt.envelope);
             settleTxHash = sub2.tx_hash;
-            void autoAddFrc34Token(targetNet, String(sp.asset));
+            void autoAddFrc34Token(targetNet, act.asset);
           }
           result = {
             tx_hash: sub1.tx_hash,
@@ -2092,32 +2212,34 @@ export const App: React.FC = () => {
             code_hash: built.codeHash,
           };
           env = null;
-        } else if (actionType === "verified_l2_call") {
+        } else {
           const built = await buildVerifiedGenericL2CallEnvelope({
             network: targetNet,
             account: activeAccount.fortitude,
             params: {
-              contractAddress,
-              functionName: String(sp.function_name ?? sp.functionName),
-              args: sp.args,
-              calldataPrefixHex:
-                sp.calldata_prefix_hex ?? sp.calldataPrefixHex
-                  ? String(sp.calldata_prefix_hex ?? sp.calldataPrefixHex)
-                  : undefined,
-              calldataSlots: sp.calldata_slots ?? sp.calldataSlots,
-              privateDigests: sp.private_digests ?? sp.privateDigests,
-              privateU128s: sp.private_u128s ?? sp.privateU128s,
-              privateBools: sp.private_bools ?? sp.privateBools,
-              privateMerklePaths: sp.private_merkle_paths ?? sp.privateMerklePaths,
-              publicBytes32: sp.public_bytes32 ?? sp.publicBytes32,
-              publicU128s: sp.public_u128s ?? sp.publicU128s,
-              publicU64s: sp.public_u64s ?? sp.publicU64s,
+              contractAddress: act.contractAddress,
+              functionName: act.functionName,
+              args: act.args ? { ...act.args } : undefined,
+              calldataPrefixHex: act.calldataPrefixHex,
+              calldataSlots: act.calldataSlots ? [...act.calldataSlots] : undefined,
+              privateDigests: act.privateDigests ? { ...act.privateDigests } : undefined,
+              privateU128s: act.privateU128s ? { ...act.privateU128s } : undefined,
+              privateBools: act.privateBools ? { ...act.privateBools } : undefined,
+              privateMerklePaths: act.privateMerklePaths
+                ? Object.fromEntries(
+                    Object.entries(act.privateMerklePaths).map(([k, steps]) => [
+                      k,
+                      steps.map(([dir, sib]): [boolean, string] => [dir, sib]),
+                    ])
+                  )
+                : undefined,
+              publicBytes32: act.publicBytes32 ? { ...act.publicBytes32 } : undefined,
+              publicU128s: act.publicU128s ? { ...act.publicU128s } : undefined,
+              publicU64s: act.publicU64s ? { ...act.publicU64s } : undefined,
               gasLimit,
-              scoped: sp.scoped !== false,
+              scoped: act.scoped,
               attachedValue: attached,
               origin: peerOrigin,
-              allowGlobalSpendSk: Boolean(options?.allowGlobalSpendSk),
-              allowedScopedTagContracts: options?.allowedScopedTagContracts ?? [],
             },
             l1Spends: spends,
             l1AnchorRoot: anchorRoot,
@@ -2128,8 +2250,6 @@ export const App: React.FC = () => {
           verifierIdHex = built.verifierIdHex;
           codeHash = built.codeHash;
           extraRes = { public_inputs: built.publicInputs };
-        } else {
-          throw new Error(`Unsupported fort_proveAndCallL2 action_type: ${actionType}`);
         }
         if (env) {
           const submitted = await submitFortitudeTx(targetNet, env);
@@ -2211,6 +2331,136 @@ export const App: React.FC = () => {
       setPassConfirmBusy(false);
     }
   };
+
+  const needsWeakPassphraseUpgrade = Boolean(
+    session &&
+      !session.credentialId &&
+      (session.requiresPassphraseStrengthUpgrade ||
+        (session.passphrase !== undefined && session.passphrase.length < MIN_NEW_PASSPHRASE_LEN))
+  );
+
+  const handleWeakPassphraseUpgradeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cur = latestSessionRef.current;
+    if (!cur) return;
+    setWeakUpgradeErr(null);
+    if (weakUpgradeInput.length < MIN_NEW_PASSPHRASE_LEN) {
+      setWeakUpgradeErr(
+        `New passphrase must be at least ${MIN_NEW_PASSPHRASE_LEN} characters long.`
+      );
+      return;
+    }
+    if (weakUpgradeInput !== weakUpgradeConfirm) {
+      setWeakUpgradeErr("Passphrases do not match.");
+      return;
+    }
+    setWeakUpgradeBusy(true);
+    try {
+      const nextPayload: VaultPayload = {
+        ...cur.payload,
+        updatedAt: Math.max(Date.now(), (cur.payload.updatedAt || 0) + 1),
+      };
+      const rotated = await rotateVaultPassphrase(nextPayload, weakUpgradeInput);
+      const sync = await pushEncryptedVaultToCloud({
+        vaultId: cur.vaultId,
+        seedFingerprint: computeSeedFingerprint(nextPayload.mnemonic),
+        authHash: rotated.authHash,
+        authToken: rotated.authToken,
+        previousAuthToken: cur.pendingLegacyAuthToken ?? cur.authToken,
+        envelope: rotated.envelope,
+        updatedAt: nextPayload.updatedAt,
+      });
+      const upgradedSession: UnlockedSession = {
+        ...cur,
+        passphrase: weakUpgradeInput,
+        passphraseSaltB64: rotated.saltB64,
+        passphraseScheme: rotated.scheme,
+        passphraseKdfParams: rotated.kdfParams,
+        requiresPassphraseStrengthUpgrade: false,
+        pendingLegacyAuthToken: sync.synced
+          ? undefined
+          : (cur.pendingLegacyAuthToken ?? cur.authToken),
+        authToken: rotated.authToken,
+        authHash: rotated.authHash,
+        payload: nextPayload,
+        cloudSynced: sync.synced,
+      };
+      latestSessionRef.current = upgradedSession;
+      setSession(upgradedSession);
+      void establishBrowserSession(upgradedSession);
+      setWeakUpgradeInput("");
+      setWeakUpgradeConfirm("");
+      flash("Upgraded vault passphrase to 12+ characters with Argon2id encryption!");
+    } catch (err: any) {
+      setWeakUpgradeErr(err?.message || "Failed to upgrade vault passphrase.");
+    } finally {
+      setWeakUpgradeBusy(false);
+    }
+  };
+
+  // Non-dismissible security modal whenever a legacy <12-char passphrase unlocked a vault (`Grok WALLET-005`)
+  const weakPassphraseModal = needsWeakPassphraseUpgrade ? (
+    <div className="hp-modal-backdrop" style={{ zIndex: 1300 }}>
+      <div className="hp-modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 430 }}>
+        <div className="hp-modal-header">
+          <div className="hp-modal-title">
+            <Lock size={17} color="#f5a623" />
+            Passphrase Upgrade Required
+          </div>
+          <span className="hp-badge purple">Argon2id Upgraded</span>
+        </div>
+        <form className="hp-modal-body" onSubmit={handleWeakPassphraseUpgradeSubmit}>
+          <div className="hp-alert error" style={{ fontSize: "0.78rem", marginBottom: 10 }}>
+            Your legacy vault encryption was immediately upgraded to memory-hard{" "}
+            <strong>Argon2id (t=2, 19 MiB)</strong>, but your passphrase is shorter than{" "}
+            <strong>{MIN_NEW_PASSPHRASE_LEN} characters</strong>. Set a stronger passphrase now to
+            continue using Honeypot.
+          </div>
+          {weakUpgradeErr && <div className="hp-alert error">{weakUpgradeErr}</div>}
+          <div className="hp-field">
+            <label className="hp-label">
+              New Vault Passphrase (min {MIN_NEW_PASSPHRASE_LEN} characters)
+            </label>
+            <input
+              type="password"
+              className="hp-input"
+              placeholder={`At least ${MIN_NEW_PASSPHRASE_LEN} characters`}
+              value={weakUpgradeInput}
+              onChange={(e) => setWeakUpgradeInput(e.target.value)}
+              autoComplete="new-password"
+              autoFocus
+              required
+            />
+          </div>
+          <div className="hp-field">
+            <label className="hp-label">Confirm New Passphrase</label>
+            <input
+              type="password"
+              className="hp-input"
+              placeholder="Re-enter new passphrase"
+              value={weakUpgradeConfirm}
+              onChange={(e) => setWeakUpgradeConfirm(e.target.value)}
+              autoComplete="new-password"
+              required
+            />
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+            <button
+              type="button"
+              className="hp-btn-secondary"
+              disabled={weakUpgradeBusy}
+              onClick={() => lockWallet("Honeypot locked.")}
+            >
+              Lock Wallet
+            </button>
+            <button type="submit" className="hp-btn-primary" disabled={weakUpgradeBusy}>
+              {weakUpgradeBusy ? "Re-encrypting..." : "Upgrade Passphrase"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  ) : null;
 
   const passConfirmModal = passConfirmReq ? (
     <div
@@ -2326,6 +2576,7 @@ export const App: React.FC = () => {
       >
         <Onboarding onUnlocked={handleSessionUnlocked} pendingWcUri={pendingWcUri} />
       </DeployIntentPanel>
+      {weakPassphraseModal}
       {passConfirmModal}
       </>
     );
@@ -2374,6 +2625,7 @@ export const App: React.FC = () => {
       >
         <Onboarding onUnlocked={handleSessionUnlocked} pendingWcUri={pendingWcUri} />
       </ActionIntentPanel>
+      {weakPassphraseModal}
       {passConfirmModal}
       </>
     );
@@ -2398,6 +2650,7 @@ export const App: React.FC = () => {
       >
         <Onboarding onUnlocked={handleSessionUnlocked} pendingWcUri={pendingWcUri} />
       </McpAuthorizePanel>
+      {weakPassphraseModal}
       {passConfirmModal}
       </>
     );
@@ -2440,6 +2693,7 @@ export const App: React.FC = () => {
       >
         <Onboarding onUnlocked={handleSessionUnlocked} pendingWcUri={pendingWcUri} />
       </OracleBridgePanel>
+      {weakPassphraseModal}
       {passConfirmModal}
       </>
     );
@@ -3095,63 +3349,159 @@ export const App: React.FC = () => {
                         <span className="hp-badge purple">Seed-Recoverable</span>
                       </div>
                       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                        {pendingExits.map((ex) => (
-                          <div
-                            key={ex.id}
-                            style={{
-                              padding: "8px 10px",
-                              borderRadius: 8,
-                              background: "rgba(245, 166, 35, 0.08)",
-                              border: "1px solid rgba(245, 166, 35, 0.3)",
-                            }}
-                          >
-                            <div className="hp-row" style={{ marginBottom: 4 }}>
-                              <strong>Resume Exit: {ex.claimLabel}</strong>
-                              <span className="hp-badge">{ex.step}</span>
-                            </div>
-                            <div className="hp-muted hp-mono" style={{ fontSize: "0.69rem", wordBreak: "break-all" }}>
-                              Vault: {ex.vaultAddress}
-                            </div>
-                            <button
-                              className="hp-btn-primary"
-                              style={{ marginTop: 8, padding: "6px 10px", fontSize: "0.76rem" }}
-                              disabled={redeemingClaimId !== null}
-                              onClick={() => void handleResumePendingExitInWallet(ex)}
+                        {pendingExits.map((ex) => {
+                          const needsExitPool = ex.step === "claim_to_note" && !ex.fromPool;
+                          const enteredPool = (claimFromContractInputs[ex.id] ?? "").trim();
+                          const exitPoolValid = !needsExitPool || isValidFortAddress(enteredPool);
+                          return (
+                            <div
+                              key={ex.id}
+                              style={{
+                                padding: "8px 10px",
+                                borderRadius: 8,
+                                background: "rgba(245, 166, 35, 0.08)",
+                                border: "1px solid rgba(245, 166, 35, 0.3)",
+                              }}
                             >
-                              {redeemingClaimId === ex.id ? "Resuming..." : "Resume Exit in Wallet"}
-                            </button>
-                          </div>
-                        ))}
-                        {openClaims.map((cl) => (
-                          <div
-                            key={cl.id}
-                            style={{
-                              padding: "8px 10px",
-                              borderRadius: 8,
-                              background: "rgba(147, 64, 255, 0.06)",
-                            }}
-                          >
-                            <div className="hp-row" style={{ marginBottom: 3 }}>
-                              <strong>{cl.claimLabel}</strong>
-                              {cl.origin && (
-                                <span className="hp-muted" style={{ fontSize: "0.68rem" }}>
-                                  {cl.origin}
-                                </span>
+                              <div className="hp-row" style={{ marginBottom: 4 }}>
+                                <strong>Resume Exit: {ex.claimLabel}</strong>
+                                <span className="hp-badge">{ex.step}</span>
+                              </div>
+                              <div className="hp-muted hp-mono" style={{ fontSize: "0.69rem", wordBreak: "break-all" }}>
+                                Vault: {ex.vaultAddress}
+                              </div>
+                              {ex.fromPool ? (
+                                <div className="hp-muted hp-mono" style={{ fontSize: "0.68rem", wordBreak: "break-all", marginTop: 2 }}>
+                                  From Pool: {ex.fromPool}
+                                </div>
+                              ) : needsExitPool ? (
+                                <div style={{ marginTop: 6 }}>
+                                  <label
+                                    style={{
+                                      display: "block",
+                                      fontSize: "0.69rem",
+                                      color: "#f5a623",
+                                      marginBottom: 4,
+                                    }}
+                                  >
+                                    Missing source pool/contract (<code>fromContract</code> / <code>fromPool</code>):
+                                  </label>
+                                  <input
+                                    type="text"
+                                    className="hp-input hp-mono"
+                                    style={{ fontSize: "0.72rem", padding: "6px 8px" }}
+                                    placeholder="fort1... (pool or router that opened this claim)"
+                                    value={claimFromContractInputs[ex.id] ?? ""}
+                                    onChange={(e) =>
+                                      setClaimFromContractInputs((prev) => ({
+                                        ...prev,
+                                        [ex.id]: e.target.value,
+                                      }))
+                                    }
+                                  />
+                                  {enteredPool && !isValidFortAddress(enteredPool) && (
+                                    <div style={{ fontSize: "0.68rem", color: "#ff6b6b", marginTop: 3 }}>
+                                      Must be a valid Bech32m fort1... address.
+                                    </div>
+                                  )}
+                                </div>
+                              ) : null}
+                              <button
+                                className="hp-btn-primary"
+                                style={{ marginTop: 8, padding: "6px 10px", fontSize: "0.76rem" }}
+                                disabled={redeemingClaimId !== null || !exitPoolValid}
+                                onClick={() =>
+                                  void handleResumePendingExitInWallet(
+                                    ex,
+                                    needsExitPool ? enteredPool : undefined
+                                  )
+                                }
+                              >
+                                {redeemingClaimId === ex.id ? "Resuming..." : "Resume Exit in Wallet"}
+                              </button>
+                            </div>
+                          );
+                        })}
+                        {openClaims.map((cl) => {
+                          const missingFrom = !cl.fromContract;
+                          const enteredFrom = (claimFromContractInputs[cl.id] ?? "").trim();
+                          const effectiveFrom = (cl.fromContract || enteredFrom).trim();
+                          const fromValid = isValidFortAddress(effectiveFrom);
+                          return (
+                            <div
+                              key={cl.id}
+                              style={{
+                                padding: "8px 10px",
+                                borderRadius: 8,
+                                background: "rgba(147, 64, 255, 0.06)",
+                              }}
+                            >
+                              <div className="hp-row" style={{ marginBottom: 3 }}>
+                                <strong>{cl.claimLabel}</strong>
+                                {cl.origin && (
+                                  <span className="hp-muted" style={{ fontSize: "0.68rem" }}>
+                                    {cl.origin}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="hp-muted hp-mono" style={{ fontSize: "0.68rem", wordBreak: "break-all" }}>
+                                Contract: {cl.contractAddress}
+                              </div>
+                              {cl.fromContract ? (
+                                <div className="hp-muted hp-mono" style={{ fontSize: "0.68rem", wordBreak: "break-all", marginTop: 2 }}>
+                                  From: {cl.fromContract}
+                                </div>
+                              ) : (
+                                <div style={{ marginTop: 6 }}>
+                                  <label
+                                    style={{
+                                      display: "block",
+                                      fontSize: "0.69rem",
+                                      color: "#f5a623",
+                                      marginBottom: 4,
+                                    }}
+                                  >
+                                    Enter <code>fromContract</code> (<code>fort1...</code> pool, router, or vault that opened this claim):
+                                  </label>
+                                  <input
+                                    type="text"
+                                    className="hp-input hp-mono"
+                                    style={{ fontSize: "0.72rem", padding: "6px 8px" }}
+                                    placeholder="fort1... (required source contract / pool)"
+                                    value={claimFromContractInputs[cl.id] ?? ""}
+                                    onChange={(e) =>
+                                      setClaimFromContractInputs((prev) => ({
+                                        ...prev,
+                                        [cl.id]: e.target.value,
+                                      }))
+                                    }
+                                  />
+                                  {enteredFrom && !isValidFortAddress(enteredFrom) && (
+                                    <div style={{ fontSize: "0.68rem", color: "#ff6b6b", marginTop: 3 }}>
+                                      Must be a valid Bech32m fort1... address.
+                                    </div>
+                                  )}
+                                </div>
                               )}
+                              <div className="hp-muted hp-mono" style={{ fontSize: "0.68rem", wordBreak: "break-all", marginTop: 2 }}>
+                                Commitment: 0x{cl.claimCommitmentHex.slice(0, 20)}…
+                              </div>
+                              <button
+                                className="hp-btn-secondary"
+                                style={{ marginTop: 6, padding: "5px 10px", fontSize: "0.74rem" }}
+                                disabled={redeemingClaimId !== null || !fromValid}
+                                onClick={() =>
+                                  void handleRedeemSavedClaimInWallet(
+                                    cl,
+                                    missingFrom ? enteredFrom : undefined
+                                  )
+                                }
+                              >
+                                {redeemingClaimId === cl.id ? "Redeeming..." : "Redeem Claim"}
+                              </button>
                             </div>
-                            <div className="hp-muted hp-mono" style={{ fontSize: "0.68rem", wordBreak: "break-all" }}>
-                              Commitment: 0x{cl.claimCommitmentHex.slice(0, 20)}…
-                            </div>
-                            <button
-                              className="hp-btn-secondary"
-                              style={{ marginTop: 6, padding: "5px 10px", fontSize: "0.74rem" }}
-                              disabled={redeemingClaimId !== null}
-                              onClick={() => void handleRedeemSavedClaimInWallet(cl)}
-                            >
-                              {redeemingClaimId === cl.id ? "Redeeming..." : "Redeem Claim"}
-                            </button>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   );
@@ -3823,6 +4173,7 @@ export const App: React.FC = () => {
           }}
         />
       )}
+      {weakPassphraseModal}
       {passConfirmModal}
     </div>
   );

@@ -113,7 +113,6 @@ export interface WriteSessionGrant {
   writeSessionId: string;
   chainId: number;
   walletLabel: string;
-  callerTagByContract?: Record<string, string>;
 }
 
 export interface WriteCallRequest {

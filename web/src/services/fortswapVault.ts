@@ -38,7 +38,7 @@ import {
   type ShieldedTxEnvelope,
 } from "../crypto/fortitude";
 import type { NetworkConfig } from "./networks";
-import { resolveVerifiedCircuit } from "./verifiedCircuits";
+import { PINNED_TYPED_ACTION_VERIFIER_IDS, resolveVerifiedCircuit } from "./verifiedCircuits";
 import {
   computeWalletClaimCommitment,
   deriveDeterministicClaimNonce,
@@ -795,7 +795,8 @@ export async function buildVaultClaimToNoteEnvelope(args: {
       args.vaultAddress,
       "shieldedClaimToNote",
       undefined,
-      true
+      true,
+      { allowedVerifierIds: PINNED_TYPED_ACTION_VERIFIER_IDS.shieldedClaimToNote }
     );
 
     const assetHash = zkPoseidon2HashBytes(onchain.assetBytes);
@@ -952,7 +953,8 @@ export async function buildVaultWithdrawEnvelope(args: {
     args.vaultAddress,
     "shieldedWithdraw",
     undefined,
-    true
+    true,
+    { allowedVerifierIds: PINNED_TYPED_ACTION_VERIFIER_IDS.shieldedWithdraw }
   );
 
   const assetLower = args.assetAddress.trim().toLowerCase();

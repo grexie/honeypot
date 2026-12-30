@@ -1,7 +1,7 @@
 # Honeypot — A pot to store your honey
 
-**Closed-source, proprietary software © 2026 Grexie.**  
-Live at **https://honeypot.grexie.com** (powered by **Solid Hosted**).
+**Open-source software dual-licensed under MIT OR Apache-2.0 © 2026 Grexie.**  
+Live at **https://honeypot.grexie.com** (powered by **Solid**).
 
 ## Overview
 
@@ -21,3 +21,12 @@ Honeypot is a self-custodial MetaMask-style multi-chain wallet initialized with 
 chmod +x build.sh
 ./build.sh
 ```
+
+## License
+
+Dual-licensed under either of:
+
+- [MIT License](./LICENSE-MIT)
+- [Apache License, Version 2.0](./LICENSE-APACHE)
+
+at your option.

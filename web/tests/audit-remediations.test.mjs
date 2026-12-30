@@ -336,24 +336,23 @@ test("WALLET-005 / R4-5 / R4-6: namespaceClaimLabel blocks origin: spoofing and 
 });
 
 // =========================================================================
-// WALLET-006 / Grok WALLET-001 / Grok WALLET-003: SpendSk consent, cross-tag gating & bytecode pinning
+// WALLET-006 / Grok WALLET-001 / Grok WALLET-003: Unconditional global spendSk block, (chainId, contract) contractSpendSk isolation, cross-contract tag block & bytecode pinning
 // =========================================================================
-test("WALLET-006 / Grok WALLET-001: global spendSk consent, contractSpendSk isolation, and cross-contract tag gating", async () => {
-  const nonceHex = "0x" + "ab".repeat(32);
+test("WALLET-006 / Grok WALLET-001: global spendSk unconditionally blocked, (chainId, contract) contractSpendSk isolation, and cross-contract tag unconditionally blocked", async () => {
+  const nonceHex = "0x" + "11".repeat(32);
   const baseCtx = {
     spendSk: SPEND_SK,
     ownerPk: OWNER_PK,
+    chainId: 4314,
     targetContractAddress: CONTRACT_A,
-    allowGlobalSpendSk: false,
-    allowedScopedTagContracts: [],
     deriveScopedTag: async (addr) =>
       libFort.zkCallerTag(FORT_ACCT.spendKey, libFort.decodeFortAddress(addr)),
   };
 
-  // Global $wallet.spendSk blocked without explicit user consent
+  // Global $wallet.spendSk is UNCONDITIONALLY blocked (even in private_digests or $wallet.poseidon2!)
   await assert.rejects(
     () => l2Prover.resolveWalletDigestExpr("$wallet.spendSk", baseCtx, true),
-    /explicit user consent/
+    /unconditionally forbidden/
   );
   await assert.rejects(
     () =>
@@ -362,32 +361,32 @@ test("WALLET-006 / Grok WALLET-001: global spendSk consent, contractSpendSk isol
         baseCtx,
         false
       ),
-    /explicit user consent/
+    /unconditionally forbidden/
   );
 
-  // Contract-scoped $wallet.contractSpendSk succeeds and differs across contracts!
+  // Contract-scoped $wallet.contractSpendSk succeeds and differs across BOTH contractAddress AND chainId!
   const kA = await l2Prover.resolveWalletDigestExpr("$wallet.contractSpendSk", baseCtx, true);
   const kB = await l2Prover.resolveWalletDigestExpr(
     "$wallet.contractSpendSk",
     { ...baseCtx, targetContractAddress: CONTRACT_B },
     true
   );
+  const kOtherChain = await l2Prover.resolveWalletDigestExpr(
+    "$wallet.contractSpendSk",
+    { ...baseCtx, chainId: 4134 },
+    true
+  );
   assert.equal(kA.length, 32);
   assert.notEqual(libFort.bytesToHex(kA), libFort.bytesToHex(kB));
+  assert.notEqual(libFort.bytesToHex(kA), libFort.bytesToHex(kOtherChain));
 
-  // Cross-contract $wallet.scopedTag:<other> blocked without consent, allowed once consented
+  // Cross-contract $wallet.scopedTag:<other> is UNCONDITIONALLY blocked in generic verified L2 calls!
   await assert.rejects(
     () => l2Prover.resolveWalletDigestExpr(`$wallet.scopedTag:${CONTRACT_B}`, baseCtx, false),
-    /not consented/
+    /cross-contract.*forbidden/i
   );
-  const consentedTag = await l2Prover.resolveWalletDigestExpr(
-    `$wallet.scopedTag:${CONTRACT_B}`,
-    { ...baseCtx, allowedScopedTagContracts: [CONTRACT_B] },
-    false
-  );
-  assert.equal(consentedTag.length, 32);
 
-  // Self-contract tag always allowed without cross-contract consent
+  // Self-contract tag always allowed
   const selfTag = await l2Prover.resolveWalletDigestExpr(
     `$wallet.scopedTag:${CONTRACT_A}`,
     baseCtx,
@@ -415,9 +414,10 @@ test("WALLET-006 / Grok WALLET-003: verifiedCircuits prefers bundled pinned circ
   const rogueVerifierId = "99".repeat(32);
   const committedRemoteId = "22".repeat(32);
 
-  // Construct live contract bytecode containing bundledVerifierId + committedRemoteId (NOT rogueVerifierId)
+  // Construct live contract bytecode containing FTL2ST02 + bundledVerifierId + committedRemoteId (NOT rogueVerifierId)
   const bytecode = Buffer.concat([
     Buffer.from("0061736d01000000", "hex"),
+    Buffer.from("FTL2ST02", "ascii"),
     Buffer.from(bundledVerifierId, "hex"),
     Buffer.from("deadbeef", "hex"),
     Buffer.from(committedRemoteId, "hex"),
@@ -1732,26 +1732,28 @@ test("B3 (WALLET-017): dense block parses fort-node top-level data.decoded_logs 
   );
 });
 
-test("B5 (WALLET-006 / Grok WALLET-001): fail-closed undefined flags, whitespace scopedTag regex, 0x46545201 public restriction, Mode 1 selector check", async () => {
-  // Canonical KoalaBear digest (every u32 lane < 0x7f000001)
-  const nonceHex = "0x" + "11".repeat(32);
+test("B5 (WALLET-006 / Grok WALLET-001): fail-closed global spendSk & cross-tag bans, structural contract binding in poseidon2, Mode 1 selector check", async () => {
+  // Canonical KoalaBear digest distinct from CONTRACT_A (0x11..11) and CONTRACT_B (0x22..22)
+  const nonceHex = "0x" + "33".repeat(32);
 
-  // 1. Omitting allowGlobalSpendSk (undefined) MUST fail closed!
-  const ctxUndefinedFlags = {
+  const ctxBase = {
     spendSk: SPEND_SK,
     ownerPk: OWNER_PK,
+    chainId: 4314,
     targetContractAddress: CONTRACT_A,
     deriveScopedTag: async (addr) =>
       libFort.zkCallerTag(FORT_ACCT.spendKey, libFort.decodeFortAddress(addr)),
   };
+
+  // 1. Global $wallet.spendSk is unconditionally rejected!
   await assert.rejects(
-    () => l2Prover.resolveWalletDigestExpr("$wallet.spendSk", ctxUndefinedFlags, true),
-    /explicit user consent/
+    () => l2Prover.resolveWalletDigestExpr("$wallet.spendSk", ctxBase, true),
+    /unconditionally forbidden/
   );
-  // 2. Omitting allowedScopedTagContracts (undefined) MUST fail closed for cross-contract tag!
+  // 2. Cross-contract $wallet.scopedTag is unconditionally rejected!
   await assert.rejects(
-    () => l2Prover.resolveWalletDigestExpr(`$wallet.scopedTag:${CONTRACT_B}`, ctxUndefinedFlags, false),
-    /not consented/
+    () => l2Prover.resolveWalletDigestExpr(`$wallet.scopedTag:${CONTRACT_B}`, ctxBase, false),
+    /cross-contract.*forbidden/i
   );
 
   // 3. Whitespace after `$wallet.scopedTag:` MUST still be detected by extractCrossContractTagTargets!
@@ -1761,32 +1763,20 @@ test("B5 (WALLET-006 / Grok WALLET-001): fail-closed undefined flags, whitespace
   );
   assert.deepEqual(foundWithSpace, [CONTRACT_B.toLowerCase()]);
 
-  // 4. 0x46545201 with $wallet.spendSk in public inputs WITHOUT contract binding -> REJECTED!
-  const ctxConsentedUnbound = {
-    ...ctxUndefinedFlags,
-    allowGlobalSpendSk: true,
-    allowedScopedTagContracts: [],
-  };
+  // 4. 0x46545201 with $wallet.contractSpendSk WITHOUT structural contract binding -> REJECTED!
   await assert.rejects(
     () =>
       l2Prover.resolveWalletDigestExpr(
-        `$wallet.poseidon2(0x46545201, $wallet.spendSk, ${nonceHex})`,
-        ctxConsentedUnbound,
+        `$wallet.poseidon2(0x46545201, $wallet.contractSpendSk, ${nonceHex})`,
+        ctxBase,
         false
       ),
-    /requires contract binding/
+    /exact structural contract-address binding/
   );
-  // Same expression inside private_digests (allowTopLevelSecrets=true) -> ALLOWED!
-  const privRes = await l2Prover.resolveWalletDigestExpr(
-    `$wallet.poseidon2(0x46545201, $wallet.spendSk, ${nonceHex})`,
-    ctxConsentedUnbound,
-    true
-  );
-  assert.equal(privRes.length, 32);
-  // Public expression binding targetContractAddress -> ALLOWED!
+  // Same expression with exact structural $wallet.hash(CONTRACT_A) -> ALLOWED!
   const boundRes = await l2Prover.resolveWalletDigestExpr(
-    `$wallet.poseidon2(0x46545201, $wallet.spendSk, $wallet.hash(${CONTRACT_A}), ${nonceHex})`,
-    ctxConsentedUnbound,
+    `$wallet.poseidon2(0x46545201, $wallet.contractSpendSk, $wallet.hash(${CONTRACT_A}), ${nonceHex})`,
+    ctxBase,
     false
   );
   assert.equal(boundRes.length, 32);
@@ -1811,13 +1801,14 @@ test("B5 (WALLET-006 / Grok WALLET-001): fail-closed undefined flags, whitespace
         circuit: depCircuit,
         abi: spoofedAbi,
         contractAddress: CONTRACT_A,
+        chainId: 4314,
         params: {
           contractAddress: CONTRACT_A,
           functionName: "depositFRC20WithTagProof",
           privateDigests: {},
           publicBytes32: {},
         },
-        ctx: ctxConsentedUnbound,
+        ctx: ctxBase,
       }),
     /Verified ABI entry matching selector|does not match/i
   );
@@ -2030,9 +2021,12 @@ test("FortSwap v0.8.7 cross-repo sync: selectors, genesisHash domainSeparator, s
       ),
     "0x33725d2e"
   );
-  // Protocol V15 `FTL2ST02` vs legacy `FTL2ST01` detection from live contract bytecode
+  // Protocol V15 `FTL2ST02` unconditionally required; legacy `FTL2ST01`-only bytecode MUST be rejected (`Grok WALLET-001`)
   assert.equal(verifiedCircuits.detectL2StatementVersion(new TextEncoder().encode("xxFTL2ST02yy")), 2);
-  assert.equal(verifiedCircuits.detectL2StatementVersion(new TextEncoder().encode("xxFTL2ST01yy")), 1);
+  assert.throws(
+    () => verifiedCircuits.detectL2StatementVersion(new TextEncoder().encode("xxFTL2ST01yy")),
+    /FTL2ST01/
+  );
   assert.equal(verifiedCircuits.detectL2StatementVersion(null), 2);
   // Bundled ScopedPermitFRC20 circuit matches `forc 0.8.7` + `HashedBytes32("spender")`
   const bundledPermit = JSON.parse(
