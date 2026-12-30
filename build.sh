@@ -5,8 +5,6 @@ ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 if [ -z "${SOLID_BIN:-}" ]; then
   if command -v solid >/dev/null 2>&1; then
     SOLID_BIN="$(command -v solid)"
-  elif [ -x "$ROOT_DIR/../solid-wasm/target/release/solid" ]; then
-    SOLID_BIN="$ROOT_DIR/../solid-wasm/target/release/solid"
   elif [ -x "$ROOT_DIR/../solid/target/release/solid" ]; then
     SOLID_BIN="$ROOT_DIR/../solid/target/release/solid"
   else
