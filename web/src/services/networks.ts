@@ -1,9 +1,9 @@
 /**
- * Honeypot — Multi-Chain Network Registry (Mainnets & Testnets + Fortitude Maranaia Testnet v0.8.9 / Protocol V16)
+ * Honeypot — Multi-Chain Network Registry (Mainnets & Testnets + Fortitude Maranaia Testnet v0.8.10 / Protocol V16)
  */
 
-export const FORTITUDE_PROTOCOL_VERSION = "v0.8.9";
-export const FORTITUDE_PROTOCOL_LABEL = "v0.8.9 / Protocol V16";
+export const FORTITUDE_PROTOCOL_VERSION = "v0.8.10";
+export const FORTITUDE_PROTOCOL_LABEL = "v0.8.10 / Protocol V16";
 
 export interface NetworkConfig {
   key: string;
@@ -176,7 +176,7 @@ export const DEFAULT_NETWORKS: NetworkConfig[] = [
     isTestnet: true,
     rpcUrl: "https://rpc.testnet-maranaia.fortitude.grexie.com",
     explorerUrl: "https://fortscan.grexie.com/testnet-maranaia",
-    genesisHash: "79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd",
+    genesisHash: "d3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad",
     color: "#9340ff",
     supportsSwap: false,
     supportsBridge: false,

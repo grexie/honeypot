@@ -36,9 +36,9 @@ const spendBytes = libFort.hexToBytes(SPEND_KEY_HEX);
 const viewBytes = libFort.hexToBytes(VIEWING_SEED_HEX);
 const idBytes = libFort.hexToBytes(IDENTITY_SEED_HEX);
 
-test("imports Vault fortk1: shielded v2 token, Vault secret JSON, Vault recovery JSON, and Rust ShieldedWallet JSON with exact forts2: parity", () => {
+test("imports Vault fortk1: shielded v3 (ML-KEM-1024) token, Vault secret JSON, Vault recovery JSON, and Rust ShieldedWallet JSON with exact forts3: parity", () => {
   const payload = new Uint8Array(1 + 32 + 64 + 32);
-  payload[0] = 0x02;
+  payload[0] = 0x04;
   payload.set(spendBytes, 1);
   payload.set(viewBytes, 33);
   payload.set(idBytes, 97);
@@ -49,30 +49,34 @@ test("imports Vault fortk1: shielded v2 token, Vault secret JSON, Vault recovery
   const fromTok = importFortitudeFromKeyInput(token);
   assert.equal(fromTok.normalizedKeyHex, token);
   assert.equal(fromTok.account.address, WANT_IDENTITY_ADDR);
+  assert.equal(fromTok.account.viewingEk.length, 1568);
   const payAddr = libFort.getWalletShieldedAddress(toLibFortitudeWallet(fromTok.account));
-  assert.equal(libFort.encodeShieldedAddressV2(payAddr), WANT_FORTS2);
+  const wantForts3 = libFort.encodeShieldedAddressV3(payAddr);
+  assert.equal(wantForts3.startsWith("forts3:"), true);
+  assert.equal(wantForts3.length, 2147);
 
-  // Vault FortitudeWalletSecret JSON
+  // Vault FortitudeWalletSecret JSON (v3 ML-KEM-1024)
   const vaultSecretJson = JSON.stringify({
-    version: 2,
+    version: 3,
     alg: "ml-dsa-65",
+    kem_alg: "ml-kem-1024",
     spendKey: SPEND_KEY_HEX,
     viewingSeed: VIEWING_SEED_HEX,
     seed: IDENTITY_SEED_HEX,
   });
-  assert.equal(detectFortitudeKeyInputFormat(vaultSecretJson), "Vault Fortitude Wallet Secret JSON");
+  assert.equal(detectFortitudeKeyInputFormat(vaultSecretJson), "Vault Fortitude Wallet Secret JSON (ML-KEM-1024)");
   const fromVaultSecret = importFortitudeFromKeyInput(vaultSecretJson);
   assert.equal(fromVaultSecret.normalizedKeyHex, token);
   assert.equal(fromVaultSecret.account.address, WANT_IDENTITY_ADDR);
 
-  // Vault recovery export JSON
+  // Vault recovery export JSON (v3 ML-KEM-1024)
   const recoveryJson = JSON.stringify({
     format: "fortitude-vault-recovery-v1",
-    version: 2,
+    version: 3,
     walletKind: "shielded",
     name: "Treasury",
     display_id: payAddr.display_id,
-    receiving_address: WANT_FORTS2,
+    receiving_address: wantForts3,
     viewing_ek: libFort.bytesToHex(fromTok.account.viewingEk),
     vaultSecret: JSON.parse(vaultSecretJson),
     fortCryptoShieldedWallet: {
@@ -87,17 +91,17 @@ test("imports Vault fortk1: shielded v2 token, Vault secret JSON, Vault recovery
         pubkey: Array.from(fromTok.account.publicKey),
       },
       display_id: payAddr.display_id,
-      receiving_address: WANT_FORTS2,
+      receiving_address: wantForts3,
     },
   });
-  assert.equal(detectFortitudeKeyInputFormat(recoveryJson), "Vault Shielded Recovery JSON (forts2:)");
+  assert.equal(detectFortitudeKeyInputFormat(recoveryJson), "Vault Shielded Recovery JSON (forts3: · ML-KEM-1024)");
   const fromRecovery = importFortitudeFromKeyInput(recoveryJson);
   assert.equal(fromRecovery.normalizedKeyHex, token);
   assert.equal(fromRecovery.account.address, WANT_IDENTITY_ADDR);
 
   // Rust fort-crypto ShieldedWallet JSON standalone
   const rustJson = JSON.stringify(JSON.parse(recoveryJson).fortCryptoShieldedWallet);
-  assert.equal(detectFortitudeKeyInputFormat(rustJson), "Fortitude Rust ShieldedWallet JSON");
+  assert.equal(detectFortitudeKeyInputFormat(rustJson), "Fortitude Rust ShieldedWallet JSON (ML-KEM-1024)");
   const fromRust = importFortitudeFromKeyInput(rustJson);
   assert.equal(fromRust.normalizedKeyHex, token);
 });
@@ -123,9 +127,9 @@ test("imports Vault legacy signing-only fortk1: token and Rust PqKeypair JSON", 
   assert.equal(fromRustKp.normalizedKeyHex, legToken);
 });
 
-test("rejects tampered tokens, legacy Goldilocks forts1: exports, and preserves 32-byte master seed compatibility", () => {
+test("rejects tampered tokens, legacy ML-KEM-768 forts2: & Goldilocks forts1: exports, and preserves 32-byte master seed compatibility", () => {
   const payload = new Uint8Array(1 + 32 + 64 + 32);
-  payload[0] = 0x02;
+  payload[0] = 0x04;
   payload.set(spendBytes, 1);
   payload.set(viewBytes, 33);
   payload.set(idBytes, 97);
@@ -135,14 +139,38 @@ test("rejects tampered tokens, legacy Goldilocks forts1: exports, and preserves 
   assert.throws(() => importFortitudeFromKeyInput(flipped), /checksum/i);
   assert.throws(() => importFortitudeFromKeyInput(token + "="), /invalid characters or padding/i);
 
+  // Legacy 0x02 ML-KEM-768 token must be rejected under FIP-118
+  const legacyV2Payload = new Uint8Array(1 + 32 + 64 + 32);
+  legacyV2Payload[0] = 0x02;
+  legacyV2Payload.set(spendBytes, 1);
+  legacyV2Payload.set(viewBytes, 33);
+  legacyV2Payload.set(idBytes, 97);
+  assert.throws(() => importFortitudeFromKeyInput(encodeFortitudeKeyToken(legacyV2Payload)), /Legacy ML-KEM-768/i);
+
   const legacyV1Recovery = JSON.stringify({
     format: "fortitude-vault-recovery-v1",
     version: 1,
     walletKind: "shielded-legacy",
     vaultSecret: { version: 1, alg: "ml-dsa-65", spendKey: SPEND_KEY_HEX, viewingSeed: VIEWING_SEED_HEX },
   });
-  assert.equal(detectFortitudeKeyInputFormat(legacyV1Recovery), "Legacy Goldilocks Vault Recovery (unsupported)");
-  assert.throws(() => importFortitudeFromKeyInput(legacyV1Recovery), /Goldilocks.*forts1/i);
+  assert.equal(
+    detectFortitudeKeyInputFormat(legacyV1Recovery),
+    "Legacy ML-KEM-768 / Goldilocks Vault Recovery (unsupported)"
+  );
+  assert.throws(() => importFortitudeFromKeyInput(legacyV1Recovery), /forts1:\/forts2:/i);
+
+  const legacyV2Recovery = JSON.stringify({
+    format: "fortitude-vault-recovery-v1",
+    version: 2,
+    walletKind: "shielded",
+    receiving_address: WANT_FORTS2,
+    vaultSecret: { version: 2, alg: "ml-dsa-65", spendKey: SPEND_KEY_HEX, viewingSeed: VIEWING_SEED_HEX },
+  });
+  assert.equal(
+    detectFortitudeKeyInputFormat(legacyV2Recovery),
+    "Legacy ML-KEM-768 / Goldilocks Vault Recovery (unsupported)"
+  );
+  assert.throws(() => importFortitudeFromKeyInput(legacyV2Recovery), /forts1:\/forts2:/i);
 
   // Existing 32-byte master seed hex compatibility
   const rawSeed = "11".repeat(32);

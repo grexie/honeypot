@@ -2,12 +2,12 @@
  * Honeypot — FRC-34 Private Shielded-Map Fungible Token Service (`FIP-114` Level 2)
  *
  * Implements zero-address-exposure private token discovery, incremental event-log
- * scanning & local `ShieldedMapTree` reconstruction, ML-KEM-768 private note
+ * scanning & local `ShieldedMapTree` reconstruction, ML-KEM-1024 private note
  * decryption/encryption, and client-side `Fip114L2Air` (`fort_zk.wasm`) proving
  * for `FRC-34` `shieldedTransfer(...)` — keeping all wallet secrets in RAM only.
  */
 
-import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
+import { ml_kem1024 } from "@noble/post-quantum/ml-kem.js";
 import { sha3_256, shake256 } from "@noble/hashes/sha3.js";
 import {
   decodeFortAddress,
@@ -56,11 +56,11 @@ const te = new TextEncoder();
 const FRC34_NOTE_MAGIC = new Uint8Array([0x46, 0x33, 0x34, 0x01]); // "F34\x01"
 const FRC34_ENC_KEYSTREAM_DOMAIN = te.encode("fort:frc34:note-enc:v1:");
 const FRC34_ENC_MAC_DOMAIN = te.encode("fort:frc34:note-mac:v1:");
-const MLKEM_CT_LEN = 1088;
+const MLKEM_CT_LEN = 1568;
 // Plaintext layout per FRC-34 note: tweak(32) || mapId(32) || slotKey(32) || blinding(32) || value_u128_le(16) = 144 bytes
 const FRC34_PT_LEN = 144;
 const FRC34_MAC_LEN = 32;
-const FRC34_SINGLE_ENV_LEN = 4 + MLKEM_CT_LEN + FRC34_PT_LEN + FRC34_MAC_LEN; // 1268 bytes
+const FRC34_SINGLE_ENV_LEN = 4 + MLKEM_CT_LEN + FRC34_PT_LEN + FRC34_MAC_LEN; // 1748 bytes
 
 const ZERO_32 = new Uint8Array(32);
 
@@ -146,7 +146,7 @@ function randomCanonicalDigest(): Uint8Array {
   return zkPoseidon2HashBytes(out);
 }
 
-/** Seals a single FRC-34 note entry to a recipient's ML-KEM-768 viewing encapsulation key. */
+/** Seals a single FRC-34 note entry to a recipient's ML-KEM-1024 viewing encapsulation key. */
 export function sealFrc34NoteEnvelope(params: {
   viewingEk: Uint8Array;
   tweak: Uint8Array;
@@ -155,7 +155,7 @@ export function sealFrc34NoteEnvelope(params: {
   blinding: Uint8Array;
   value: bigint;
 }): Uint8Array {
-  const { cipherText, sharedSecret } = ml_kem768.encapsulate(params.viewingEk);
+  const { cipherText, sharedSecret } = ml_kem1024.encapsulate(params.viewingEk);
   const pt = new Uint8Array(FRC34_PT_LEN);
   let ks: Uint8Array | null = null;
   try {
@@ -213,7 +213,7 @@ export function tryOpenFrc34NoteEnvelopes(
     let ks: Uint8Array | null = null;
     let pt: Uint8Array | null = null;
     try {
-      sharedSecret = ml_kem768.decapsulate(kemCt, viewingDk);
+      sharedSecret = ml_kem1024.decapsulate(kemCt, viewingDk);
       const expectedMac = sha3_256(concatBytes(FRC34_ENC_MAC_DOMAIN, sharedSecret, kemCt, ct));
       if (!constantTimeEqual(mac, expectedMac)) continue;
       ks = shake256(concatBytes(FRC34_ENC_KEYSTREAM_DOMAIN, sharedSecret, kemCt), {

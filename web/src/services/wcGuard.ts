@@ -712,7 +712,7 @@ export function validateSlotSpecsForBytes(
         return { ok: false, error: `payout_slots[${i}].encoding must be "fip115_sealed".` };
       }
       const off = Number(s.byte_offset);
-      const err = checkSlotRange(off, 1332, `payout_slots[${i}]`);
+      const err = checkSlotRange(off, 1813, `payout_slots[${i}]`);
       if (err) return { ok: false, error: err };
       const amt = parseNonNegativeBigInt(s.amount_base_units);
       if (amt === null || amt <= 0n || amt > (1n << 128n) - 1n) {

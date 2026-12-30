@@ -170,8 +170,8 @@ export const SendModal: React.FC<SendModalProps> = ({
       if (isFortShieldedRecipient && !isValidFortShieldedAddress(to)) {
         setError(
           token.kind === "frc34"
-            ? "Private FRC-34 transfers require a valid forts2:... or forts1:... shielded payment address."
-            : "Fortitude is shielded-only: enter a valid forts2:... or forts1:... shielded payment address."
+            ? "Private FRC-34 transfers require a valid FIP-118 ML-KEM-1024 forts3:... shielded payment address."
+            : "Fortitude Protocol V16+ requires a valid FIP-118 ML-KEM-1024 forts3:... shielded payment address (legacy forts2:/forts1: addresses are rejected)."
         );
         return;
       }
@@ -417,7 +417,7 @@ export const SendModal: React.FC<SendModalProps> = ({
               Recipient (
               {network.kind === "fortitude"
                 ? token.kind === "native" || token.kind === "frc34"
-                  ? "forts2:... or forts1:... shielded address"
+                  ? "forts3:... shielded address (ML-KEM-1024)"
                   : "64-char hex anonymous holder tag32"
                 : "0x... address"}
               )
@@ -427,7 +427,7 @@ export const SendModal: React.FC<SendModalProps> = ({
               placeholder={
                 network.kind === "fortitude"
                   ? token.kind === "native" || token.kind === "frc34"
-                    ? "forts2:..."
+                    ? "forts3:..."
                     : "64-char hex tag32..."
                   : "0x..."
               }

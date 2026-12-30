@@ -200,8 +200,8 @@ function parseFort1Address(raw: unknown, label: string): string {
 
 function parseShieldedAddress(raw: unknown, label: string): string {
   const s = parseExactTrimmedString(raw, label);
-  if (!s.startsWith("forts2:") && !s.startsWith("forts1:")) {
-    throw new Error(`${label} must be a valid forts2:... or forts1:... shielded address.`);
+  if (!s.startsWith("forts3:")) {
+    throw new Error(`${label} must be a valid FIP-118 ML-KEM-1024 forts3:... shielded address (legacy forts2:/forts1: addresses are rejected on Protocol V16+).`);
   }
   if (/\s/.test(s) || s.length < 20 || s.length > 4096) {
     throw new Error(`${label} is malformed.`);

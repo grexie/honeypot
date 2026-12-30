@@ -1,6 +1,6 @@
 {
   "name": "honeypot-wallet",
-  "version": "0.8.9",
+  "version": "0.8.10",
   "private": true,
   "license": "MIT OR Apache-2.0",
   "description": "Honeypot - A pot to store your honey. Open-source Passkey & Post-Quantum multi-chain wallet by Grexie.",

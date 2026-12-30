@@ -2799,7 +2799,7 @@ export const App: React.FC = () => {
       } catch (err: any) {
         flash(
           err?.message ||
-            "Fortitude shielded address (forts2:) is not ready yet. Wait for fort_zk.wasm to initialize."
+            "Fortitude shielded address (forts3:) is not ready yet. Wait for fort_zk.wasm to initialize."
         );
         return;
       }
@@ -2828,7 +2828,7 @@ export const App: React.FC = () => {
       } catch {}
       flash(
         recipientToCopy
-          ? `Faucet now uses GitHub Gist verification. Copied your ${asset === "FORT" ? "forts2 address" : "tFRC20 owner tag"} and opened fortitude.grexie.com.`
+          ? `Faucet now uses GitHub Gist verification. Copied your ${asset === "FORT" ? "forts3 address" : "tFRC20 owner tag"} and opened fortitude.grexie.com.`
           : "Faucet uses GitHub Gist verification. Opening fortitude.grexie.com/engineering/faucet/."
       );
     };
@@ -3033,7 +3033,7 @@ export const App: React.FC = () => {
                   {activeNetwork.kind === "fortitude"
                     ? fortShieldedAddress
                       ? `${fortShieldedAddress.slice(0, 13)}…${fortShieldedAddress.slice(-8)}`
-                      : "forts2:loading…"
+                      : "forts3:loading…"
                     : `${activeAddress.slice(0, 10)}…${activeAddress.slice(-8)}`}
                 </span>
                 {copiedAddr ? <Check size={13} color="var(--success)" /> : <Copy size={13} />}
@@ -4140,9 +4140,10 @@ export const App: React.FC = () => {
               try {
                 await ensureFortZkReady();
                 const sh = await getFortShieldedAddress(fortAcct);
-                const payloadBytes = new Uint8Array(sh.spend_pk.length + sh.viewing_ek.length);
+                const payloadBytes = new Uint8Array(sh.spend_pk.length + 1 + sh.viewing_ek.length);
                 payloadBytes.set(sh.spend_pk, 0);
-                payloadBytes.set(sh.viewing_ek, sh.spend_pk.length);
+                payloadBytes[sh.spend_pk.length] = sh.kem_alg ?? 2;
+                payloadBytes.set(sh.viewing_ek, sh.spend_pk.length + 1);
                 const shieldedRecipientHash = bytesToHex(sha256(payloadBytes));
                 fortitudeMeta.shieldedDisplayId = sh.display_id;
                 fortitudeMeta.shieldedRecipientHash = shieldedRecipientHash;

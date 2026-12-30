@@ -160,7 +160,7 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
       return;
     }
     QRCode.toDataURL(qrSource, {
-      width: 220,
+      width: addrTab === "shielded" ? 260 : 220,
       margin: 1,
       errorCorrectionLevel: addrTab === "shielded" ? "L" : "M",
       color: { dark: "#160e02", light: "#fff8eb" },
@@ -209,7 +209,7 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
               disabled={!hasFort}
               onClick={() => setAddrTab("shielded")}
             >
-              <Shield size={13} /> FORT (forts2:)
+              <Shield size={13} /> FORT (forts3:)
             </button>
             <button
               className={addrTab === "frc20tag" ? "hp-btn-primary" : "hp-btn-secondary"}
@@ -264,7 +264,13 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
                 marginBottom: 14,
               }}
             >
-              <img src={qrUrl} alt="Address QR" width={196} height={196} style={{ display: "block" }} />
+              <img
+                src={qrUrl}
+                alt="Address QR"
+                width={addrTab === "shielded" ? 240 : 196}
+                height={addrTab === "shielded" ? 240 : 196}
+                style={{ display: "block" }}
+              />
             </div>
           )}
 
@@ -274,7 +280,7 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
                 {addrTab === "evm"
                   ? `Ethereum / BSC / Base / Polygon (${account.evmPath})`
                   : addrTab === "shielded"
-                    ? `Fortitude Shielded Address (Checksummed forts2: + KoalaBear STARK)`
+                    ? `Fortitude Shielded Address (Checksummed forts3: · ML-KEM-1024 + KoalaBear STARK)`
                     : `Public ${selectedTargetLabel} Caller Tag (64-char hex tag32)`}
               </span>
             </div>
@@ -313,7 +319,7 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
             {copied
               ? "Copied to Clipboard!"
               : addrTab === "shielded"
-                ? "Copy forts2:... Shielded Address"
+                ? "Copy forts3:... Shielded Address"
                 : addrTab === "frc20tag"
                   ? `Copy ${selectedTargetLabel} Tag`
                   : "Copy Address"}

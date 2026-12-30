@@ -1,14 +1,20 @@
 /**
  * Honeypot — WebAuthn PRF Passkey Initialisation & Zero-Knowledge Vault Encryption
  *
- * Security model:
+ * Security model (Post-Quantum Symmetric PRF Critical Path):
  * - Passkey creation/assertion evaluates W3C WebAuthn `prf` extension with frozen domain salt
- *   `honeypot:webauthn:prf:v1`.
+ *   `honeypot:webauthn:prf:v1`. Honeypot NEVER relies on the classical WebAuthn ECDSA/RSA
+ *   assertion signature for vault decryption or authorization — the authenticator computes
+ *   hardware-bound HMAC-SHA-256 over the PRF salt, keeping the entire vault-key critical path
+ *   purely symmetric (~128-bit post-quantum security after Grover).
  * - The 32-byte hardware-bound PRF output is expanded via WebCrypto HKDF-SHA256 into:
  *     1) AES-256-GCM encryption key (`honeypot:vault:enc:v1`) for encrypting the 24-word seed
  *        phrase, legacy 12-word phrases, accounts, custom tokens, and activity log.
  *     2) Cloud write-auth token (`honeypot:cloud:auth:v1`) whose SHA-256 hash authorizes
  *        updates/deletes in `solid:db` without ever revealing the encryption key to the server.
+ * - `pubKeyCredParams` lists COSE ML-DSA-65 (`-49`), ML-DSA-87 (`-50`), and ML-DSA-44 (`-48`)
+ *   ahead of ES256 (`-7`) and RS256 (`-257`) so new passkeys automatically adopt post-quantum
+ *   WebAuthn attestation/assertion signatures as platform authenticators add ML-DSA support.
  * - Zero plaintext seed words or private keys EVER leave the browser.
  * - If a user loses their passkey, they restore from their 24-word (or 12-word) seed phrase
  *   and immediately bind a fresh Passkey to re-encrypt their cloud vault.
@@ -250,9 +256,16 @@ export async function createPasskeyWithPrf(passkeyName = "Honeypot Wallet"): Pro
         displayName: humanLabel,
       },
       challenge,
+      // Prefer IETF COSE post-quantum ML-DSA algorithms (FIPS 204: -49 ML-DSA-65, -50 ML-DSA-87,
+      // -48 ML-DSA-44) when supported by platform authenticators, falling back cleanly to ES256 /
+      // RS256. Note: vault security relies strictly on the symmetric HMAC-SHA-256 PRF output, not
+      // on the WebAuthn signature algorithm.
       pubKeyCredParams: [
-        { type: "public-key", alg: -7 },
-        { type: "public-key", alg: -257 },
+        { type: "public-key", alg: -49 }, // ML-DSA-65 (FIPS 204)
+        { type: "public-key", alg: -50 }, // ML-DSA-87 (FIPS 204)
+        { type: "public-key", alg: -48 }, // ML-DSA-44 (FIPS 204)
+        { type: "public-key", alg: -7 },  // ES256 fallback
+        { type: "public-key", alg: -257 }, // RS256 fallback
       ],
       authenticatorSelection: {
         residentKey: "required",

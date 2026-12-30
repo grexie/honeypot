@@ -297,9 +297,9 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
             return;
           }
 
-          // Pure viewing_dk ML-KEM-768 decapsulation: ZERO spend_sk access!
+          // Pure viewing_dk ML-KEM-1024 decapsulation: ZERO spend_sk access!
           const results = notes.map((n) =>
-            decryptShieldedNoteViewingOnly(acct.fortitude!.viewingDk, n)
+            decryptShieldedNoteViewingOnly(acct.fortitude!.viewingDk, n, vs.grant.chainId)
           );
           const matched = results.filter((r) => r.matched).length;
           // EXPLORER-006: Render plaintext values, memos, and directions strictly inside the
@@ -1098,7 +1098,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
                 <div className="hp-card-box" style={{ marginBottom: 16 }}>
                   <p style={{ margin: "0 0 12px", fontSize: "13px", lineHeight: 1.5, color: "var(--text)" }}>
                     Allows <strong>{parentHost}</strong> to request local trial-decryption of shielded
-                    notes using your <strong>ML-KEM-768 viewing key only</strong> inside Honeypot.
+                    notes using your <strong>ML-KEM-1024 viewing key only</strong> inside Honeypot.
                   </p>
                   <ul className="hp-bridge-list">
                     <li>

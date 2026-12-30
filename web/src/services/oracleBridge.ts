@@ -8,7 +8,7 @@
  *    click inside Honeypot before `spend_sk` proves `FTKOAL01` locally).
  */
 
-import { ml_kem768 } from "@noble/post-quantum/ml-kem";
+import { ml_kem1024 } from "@noble/post-quantum/ml-kem";
 import { sha3_256, shake256 } from "@noble/hashes/sha3";
 import {
   computeLocalNoteMerklePath,
@@ -41,14 +41,26 @@ const PROD_ALLOWED_ORACLE_ORIGINS = [
 const te = new TextEncoder();
 const td = new TextDecoder();
 
-// Bit-for-bit domain separators from `fort-crypto/src/privacy.rs` & `libfortitude`
-const ETAG_DOMAIN = te.encode("fort:etag:v1:");
-const ENC_KEY_DOMAIN = te.encode("fort:enc:v1:");
-const MAC_DOMAIN = te.encode("fort:mac:v1:");
+// Bit-for-bit FIP-118 domain separators from `fort-crypto/src/privacy.rs` & `libfortitude`
+const KEM_ALG_ML_KEM_1024 = 2;
+const ML_KEM_1024_CT_LEN = 1568;
+const ETAG_DOMAIN_V3 = te.encode("fort:etag:v3:");
+const ENC_KEY_DOMAIN_V3 = te.encode("fort:enc:v3:");
+const MAC_DOMAIN_V3 = te.encode("fort:mac:v3:");
+const ETAG_DOMAIN_V4 = te.encode("fort:etag:v4:");
+const ENC_KEY_DOMAIN_V4 = te.encode("fort:enc:v4:");
+const MAC_DOMAIN_V4 = te.encode("fort:mac:v4:");
 const FIXED_NOTE_PLAINTEXT_LEN = 16 + 32 + 32 + 64; // 144 bytes
+
+function u64le(n: number): Uint8Array {
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, BigInt(n), true);
+  return b;
+}
 
 export interface EncryptedNoteWire {
   outputIndex: number;
+  kemAlg?: number;
   kemCiphertextHex: string;
   ephemeralTagHex: string;
   ciphertextHex: string;
@@ -219,12 +231,14 @@ function cleanHex(s: string): string {
 }
 
 /**
- * Pure read-only note trial-decryption using ONLY `viewingDk` (ML-KEM-768 decapsulation).
+ * Pure read-only note trial-decryption using ONLY `viewingDk` (FIP-118 ML-KEM-1024 decapsulation).
+ * Supports both v3 (`fort:etag/enc/mac:v3:`) and v4 (chain-id + commitment bound) notes.
  * NEVER accesses `spendKey`. Strips and zeroizes `sharedSecret` and `blinding` before returning.
  */
 export function decryptShieldedNoteViewingOnly(
   viewingDk: Uint8Array,
-  note: EncryptedNoteWire
+  note: EncryptedNoteWire,
+  chainId?: number
 ): DecryptedNoteView {
   let sharedSecret: Uint8Array | null = null;
   let etagInput: Uint8Array | null = null;
@@ -238,9 +252,11 @@ export function decryptShieldedNoteViewingOnly(
     const epTag = hexToBytes(cleanHex(note.ephemeralTagHex));
     const ct = hexToBytes(cleanHex(note.ciphertextHex));
     const mac = hexToBytes(cleanHex(note.macHex));
+    const algByte = new Uint8Array([note.kemAlg ?? KEM_ALG_ML_KEM_1024]);
 
     if (
-      kemCt.length !== 1088 ||
+      algByte[0] !== KEM_ALG_ML_KEM_1024 ||
+      kemCt.length !== ML_KEM_1024_CT_LEN ||
       epTag.length !== 4 ||
       ct.length !== FIXED_NOTE_PLAINTEXT_LEN ||
       mac.length !== 32
@@ -248,25 +264,47 @@ export function decryptShieldedNoteViewingOnly(
       return { outputIndex: note.outputIndex, matched: false };
     }
 
-    sharedSecret = ml_kem768.decapsulate(kemCt, viewingDk);
+    sharedSecret = ml_kem1024.decapsulate(kemCt, viewingDk);
 
-    etagInput = concatBytes(ETAG_DOMAIN, sharedSecret);
-    const expectedEtag = sha3_256(etagInput).subarray(0, 4);
-    if (!constantTimeEqual(expectedEtag, epTag)) {
-      return { outputIndex: note.outputIndex, matched: false };
+    let matchedV4 = false;
+    if (chainId !== undefined && note.commitmentHex) {
+      const cmBytes = hexToBytes(cleanHex(note.commitmentHex));
+      if (cmBytes.length === 32) {
+        const cid = u64le(chainId);
+        etagInput = concatBytes(ETAG_DOMAIN_V4, algByte, sharedSecret, cid, cmBytes, kemCt);
+        const expectedEtag4 = sha3_256(etagInput).subarray(0, 4);
+        if (constantTimeEqual(expectedEtag4, epTag)) {
+          macInput = concatBytes(MAC_DOMAIN_V4, algByte, sharedSecret, cid, cmBytes, kemCt, ct);
+          const expectedMac4 = sha3_256(macInput);
+          if (constantTimeEqual(expectedMac4, mac)) {
+            ksInput = concatBytes(ENC_KEY_DOMAIN_V4, algByte, sharedSecret, cid, cmBytes, kemCt);
+            ks = shake256(ksInput, { dkLen: FIXED_NOTE_PLAINTEXT_LEN });
+            matchedV4 = true;
+          }
+        }
+      }
     }
 
-    macInput = concatBytes(MAC_DOMAIN, sharedSecret, kemCt, ct);
-    const expectedMac = sha3_256(macInput);
-    if (!constantTimeEqual(expectedMac, mac)) {
-      return { outputIndex: note.outputIndex, matched: false };
+    if (!matchedV4) {
+      if (etagInput) etagInput.fill(0);
+      if (macInput) macInput.fill(0);
+      etagInput = concatBytes(ETAG_DOMAIN_V3, algByte, sharedSecret, kemCt);
+      const expectedEtag = sha3_256(etagInput).subarray(0, 4);
+      if (!constantTimeEqual(expectedEtag, epTag)) {
+        return { outputIndex: note.outputIndex, matched: false };
+      }
+      macInput = concatBytes(MAC_DOMAIN_V3, algByte, sharedSecret, kemCt, ct);
+      const expectedMac = sha3_256(macInput);
+      if (!constantTimeEqual(expectedMac, mac)) {
+        return { outputIndex: note.outputIndex, matched: false };
+      }
+      ksInput = concatBytes(ENC_KEY_DOMAIN_V3, algByte, sharedSecret, kemCt);
+      ks = shake256(ksInput, { dkLen: FIXED_NOTE_PLAINTEXT_LEN });
     }
 
-    ksInput = concatBytes(ENC_KEY_DOMAIN, sharedSecret);
-    ks = shake256(ksInput, { dkLen: FIXED_NOTE_PLAINTEXT_LEN });
     pt = new Uint8Array(FIXED_NOTE_PLAINTEXT_LEN);
     for (let i = 0; i < FIXED_NOTE_PLAINTEXT_LEN; i++) {
-      pt[i] = ct[i] ^ ks[i];
+      pt[i] = ct[i] ^ ks![i];
     }
 
     const value = decodeU128Le(pt.subarray(0, 16));
@@ -302,14 +340,15 @@ export function decryptShieldedNoteViewingOnly(
  */
 export function decryptSingleNoteForAudit(
   viewingDk: Uint8Array,
-  note: EncryptedNoteWire
+  note: EncryptedNoteWire,
+  chainId?: number
 ): {
   valueBaseUnits: string;
   assetIdHex: string;
   memoUtf8: string;
   blindingHex: string;
 } | null {
-  const opened = decryptSingleNoteForAuditInternal(viewingDk, note);
+  const opened = decryptSingleNoteForAuditInternal(viewingDk, note, chainId);
   if (!opened) return null;
   opened.sharedSecret.fill(0);
   return {
@@ -322,7 +361,8 @@ export function decryptSingleNoteForAudit(
 
 function decryptSingleNoteForAuditInternal(
   viewingDk: Uint8Array,
-  note: EncryptedNoteWire
+  note: EncryptedNoteWire,
+  chainId?: number
 ): {
   valueBaseUnits: string;
   assetIdHex: string;
@@ -339,23 +379,50 @@ function decryptSingleNoteForAuditInternal(
     const epTag = hexToBytes(cleanHex(note.ephemeralTagHex));
     const ct = hexToBytes(cleanHex(note.ciphertextHex));
     const mac = hexToBytes(cleanHex(note.macHex));
+    const algByte = new Uint8Array([note.kemAlg ?? KEM_ALG_ML_KEM_1024]);
     if (
-      kemCt.length !== 1088 ||
+      algByte[0] !== KEM_ALG_ML_KEM_1024 ||
+      kemCt.length !== ML_KEM_1024_CT_LEN ||
       epTag.length !== 4 ||
       ct.length !== FIXED_NOTE_PLAINTEXT_LEN ||
       mac.length !== 32
     ) {
       return null;
     }
-    sharedSecret = ml_kem768.decapsulate(kemCt, viewingDk);
-    const expectedEtag = sha3_256(concatBytes(ETAG_DOMAIN, sharedSecret)).subarray(0, 4);
-    if (!constantTimeEqual(expectedEtag, epTag)) return null;
-    const expectedMac = sha3_256(concatBytes(MAC_DOMAIN, sharedSecret, kemCt, ct));
-    if (!constantTimeEqual(expectedMac, mac)) return null;
-
-    ks = shake256(concatBytes(ENC_KEY_DOMAIN, sharedSecret), { dkLen: FIXED_NOTE_PLAINTEXT_LEN });
+    sharedSecret = ml_kem1024.decapsulate(kemCt, viewingDk);
+    let matchedV4 = false;
+    if (chainId !== undefined && note.commitmentHex) {
+      const cmBytes = hexToBytes(cleanHex(note.commitmentHex));
+      if (cmBytes.length === 32) {
+        const cid = u64le(chainId);
+        const expectedEtag4 = sha3_256(
+          concatBytes(ETAG_DOMAIN_V4, algByte, sharedSecret, cid, cmBytes, kemCt)
+        ).subarray(0, 4);
+        if (
+          constantTimeEqual(expectedEtag4, epTag) &&
+          constantTimeEqual(
+            sha3_256(concatBytes(MAC_DOMAIN_V4, algByte, sharedSecret, cid, cmBytes, kemCt, ct)),
+            mac
+          )
+        ) {
+          ks = shake256(concatBytes(ENC_KEY_DOMAIN_V4, algByte, sharedSecret, cid, cmBytes, kemCt), {
+            dkLen: FIXED_NOTE_PLAINTEXT_LEN,
+          });
+          matchedV4 = true;
+        }
+      }
+    }
+    if (!matchedV4) {
+      const expectedEtag = sha3_256(concatBytes(ETAG_DOMAIN_V3, algByte, sharedSecret, kemCt)).subarray(0, 4);
+      if (!constantTimeEqual(expectedEtag, epTag)) return null;
+      const expectedMac = sha3_256(concatBytes(MAC_DOMAIN_V3, algByte, sharedSecret, kemCt, ct));
+      if (!constantTimeEqual(expectedMac, mac)) return null;
+      ks = shake256(concatBytes(ENC_KEY_DOMAIN_V3, algByte, sharedSecret, kemCt), {
+        dkLen: FIXED_NOTE_PLAINTEXT_LEN,
+      });
+    }
     pt = new Uint8Array(FIXED_NOTE_PLAINTEXT_LEN);
-    for (let i = 0; i < FIXED_NOTE_PLAINTEXT_LEN; i++) pt[i] = ct[i] ^ ks[i];
+    for (let i = 0; i < FIXED_NOTE_PLAINTEXT_LEN; i++) pt[i] = ct[i] ^ ks![i];
 
     returnedShared = true;
     return {
@@ -393,7 +460,7 @@ export async function verifyAndBuildAuditReceipt(args: {
   verifiedNoteRoot: Uint8Array;
 }): Promise<AuditReceiptBundle> {
   await ensureFortZkReady();
-  const opened = decryptSingleNoteForAuditInternal(args.account.viewingDk, args.note);
+  const opened = decryptSingleNoteForAuditInternal(args.account.viewingDk, args.note, args.chainId);
   if (!opened) {
     throw new Error("Note does not belong to the active Fortitude account.");
   }

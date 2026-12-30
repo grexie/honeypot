@@ -504,7 +504,7 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 200,
                 "application/json; charset=utf-8",
                 "no-store",
-                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"0.8.9","fortitude_protocol":"v0.8.9-koalabear-v16","license":"MIT OR Apache-2.0","runtime":"solid-wasip2"}"#,
+                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"0.8.10","fortitude_protocol":"v0.8.10-koalabear-v16","license":"MIT OR Apache-2.0","runtime":"solid-wasip2"}"#,
                 false,
             );
             return;

@@ -1,9 +1,9 @@
 /**
  * Honeypot — Native Post-Quantum Fortitude (FORT) Cryptography & Transaction Signing
  *
- * Bit-for-bit compatible with `libfortitude` & Fortitude v0.8.9 Testnet (`chain_id = 4314`, Protocol V16 KoalaBear + Poseidon2):
+ * Bit-for-bit compatible with `libfortitude` & Fortitude v0.8.10 Testnet (`chain_id = 4314`, Protocol V16 FIP-118 ML-KEM-1024 + KoalaBear Poseidon2):
  * - NIST FIPS 204 ML-DSA-65 signing with domain context `fort:sig:v1`
- * - NIST FIPS 203 ML-KEM-768 shielded viewing key
+ * - NIST FIPS 203 ML-KEM-1024 shielded viewing key (`forts3:`)
  * - Bech32m `fort1...` 32-byte addresses (`SHA3-256("fort:addr:v1:" || pubkey)`)
  * - Sender-bound v3 Public Transaction hashing (`fort:tx:body:v3:`)
  * - Canonical FRC-20 (`FIP-4` SHA3-256 4-byte selectors) encoding & holder tag resolution
@@ -11,7 +11,7 @@
 
 import { sha3_256, shake256 } from "@noble/hashes/sha3";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa";
-import { ml_kem768 } from "@noble/post-quantum/ml-kem";
+import { ml_kem1024 } from "@noble/post-quantum/ml-kem";
 import { getMessage } from "@noble/post-quantum/utils";
 import { bech32m } from "@scure/base";
 import {
@@ -24,13 +24,14 @@ import {
   deriveContractAddress,
   encodeFortDeployEnvelope,
   encodeFrc20Transfer,
-  encodeShieldedAddressV2,
+  encodeShieldedAddressV3,
   fixedResourceBaseFee,
   FORT_ZK_WASM_SHA256,
   getWalletShieldedAddress,
   getWalletShieldedContractTag,
   hexToBytes as libHexToBytes,
   initFortZk,
+  KEM_ALG_ML_KEM_1024,
   scanOwnedNotes,
   stringifyJsonWithBigInt,
   verifyFeeSponsorAuth,
@@ -163,6 +164,7 @@ export function toLibFortitudeWallet(account: FortitudeAccount): any {
       }
     },
     viewing: {
+      alg: KEM_ALG_ML_KEM_1024,
       encapsulationKey: account.viewingEk,
       decapsulationKey: account.viewingDk,
     },
@@ -184,7 +186,7 @@ export async function getFortShieldedAddress(
 
 export async function getFortShieldedAddressString(account: FortitudeAccount): Promise<string> {
   const addr = await getFortShieldedAddress(account);
-  return encodeShieldedAddressV2(addr);
+  return encodeShieldedAddressV3(addr);
 }
 
 export async function getFortShieldedContractTag(
@@ -425,18 +427,21 @@ const FORT_MSG_DOMAIN_SEP = te.encode("fort:msg:v1:");
 const PUB_CALLTAG_DOMAIN = te.encode("fort:pub-calltag:v1:");
 const TX_BODY_V3_DOMAIN = te.encode("fort:tx:body:v3:");
 const DERIV_IDENTITY_DOMAIN = te.encode("fort:wallet:mldsa65:v1:");
-const DERIV_VIEWING_DOMAIN = te.encode("fort:wallet:mlkem768:v1:");
+const DERIV_VIEWING_DOMAIN = te.encode("fort:wallet:mlkem1024:v1:");
 const DERIV_SPEND_DOMAIN = te.encode("fort:wallet:spend:v1:");
 const FORTK1_PREFIX = "fortk1:";
 const FORTK1_CHECKSUM_DOMAIN = te.encode("fort:fortk1:v1:");
 const FORT_SHIELDED_ID_DOMAIN = te.encode("fort:shielded-id:v1:");
 
-const FORTK1_KIND_SHIELDED_V2 = 0x02; // spendKey(32) || viewingSeed(64) || identitySeed(32)
-const FORTK1_KIND_SHIELDED_V2_NO_ID = 0x03; // spendKey(32) || viewingSeed(64)
+const FORTK1_KIND_SHIELDED_V2 = 0x02; // legacy ML-KEM-768 forts2:
+const FORTK1_KIND_SHIELDED_V2_NO_ID = 0x03; // legacy ML-KEM-768 forts2: (no id)
+const FORTK1_KIND_SHIELDED_V3 = 0x04; // spendKey(32) || viewingSeed(64) || identitySeed(32) [FIP-118 ML-KEM-1024 forts3:]
+const FORTK1_KIND_SHIELDED_V3_NO_ID = 0x05; // spendKey(32) || viewingSeed(64) [FIP-118 ML-KEM-1024 forts3:]
 const FORTK1_KIND_LEGACY_SIGNING = 0x11; // identitySeed(32)
 const FORTK1_KIND_LEGACY_WITH_AUX = 0x12; // spendKey(32) || viewingSeed(64) || identitySeed(32)
 
 export interface ShieldedPaymentAddress {
+  kem_alg?: number;
   display_id: string;
   spend_pk: number[];
   viewing_ek: number[];
@@ -575,7 +580,7 @@ export function deriveFortitudeFromMaster32(
     const spendKey = shake256(spendInput, { dkLen: 32 });
 
     const dsa = ml_dsa65.keygen(idSeed);
-    const kem = ml_kem768.keygen(viewSeed);
+    const kem = ml_kem1024.keygen(viewSeed);
     const addressBytes = deriveFortAddressBytes(dsa.publicKey);
     const address = encodeFortAddress(addressBytes);
 
@@ -601,7 +606,7 @@ export function deriveFortitudeFromMaster32(
 /**
  * Exports a canonical checksummed `fortk1:...` private key token from a BIP-44 32-byte
  * Fortitude master secret and account index so it imports back into Honeypot or Vault
- * with the exact same `fort1...` and `forts2:...` addresses.
+ * with the exact same `fort1...` and `forts3:...` (FIP-118 ML-KEM-1024) addresses.
  */
 export function exportFortitudeKeyTokenFromMaster32(
   masterSecret32: Uint8Array,
@@ -619,7 +624,7 @@ export function exportFortitudeKeyTokenFromMaster32(
     idSeed = shake256(idInput, { dkLen: 32 });
     viewSeed = shake256(viewInput, { dkLen: 64 });
     spendKey = shake256(spendInput, { dkLen: 32 });
-    payload = concatBytes(new Uint8Array([FORTK1_KIND_SHIELDED_V2]), spendKey, viewSeed, idSeed);
+    payload = concatBytes(new Uint8Array([FORTK1_KIND_SHIELDED_V3]), spendKey, viewSeed, idSeed);
     return encodeFortitudeKeyToken(payload);
   } finally {
     idInput.fill(0);
@@ -839,13 +844,18 @@ function decodeFortitudeKeyToken(token: string): { kind: number; body: Uint8Arra
     const body = payload.subarray(1);
     let expectedLen: number;
     switch (kind) {
-      case FORTK1_KIND_SHIELDED_V2:
+      case FORTK1_KIND_SHIELDED_V3:
       case FORTK1_KIND_LEGACY_WITH_AUX:
         expectedLen = 32 + 64 + 32;
         break;
-      case FORTK1_KIND_SHIELDED_V2_NO_ID:
+      case FORTK1_KIND_SHIELDED_V3_NO_ID:
         expectedLen = 32 + 64;
         break;
+      case FORTK1_KIND_SHIELDED_V2:
+      case FORTK1_KIND_SHIELDED_V2_NO_ID:
+        throw new Error(
+          "Legacy ML-KEM-768 (forts2:) fortk1: key tokens are not supported on Protocol V16 / FIP-118. Create a FIP-118 ML-KEM-1024 (forts3:) Fortitude wallet in Vault."
+        );
       case FORTK1_KIND_LEGACY_SIGNING:
         expectedLen = 32;
         break;
@@ -932,17 +942,17 @@ function buildFortitudeAccountFromSeeds(args: {
     let finalSpendKey: Uint8Array;
 
     if (spendKey && viewingSeed) {
-      kem = ml_kem768.keygen(viewingSeed);
+      kem = ml_kem1024.keygen(viewingSeed);
       if (args.expectedViewingEk && !bytesEqualConstantTime(kem.publicKey, args.expectedViewingEk)) {
         kem.secretKey.fill(0);
         throw new Error("Fortitude viewing_ek does not match viewingSeed.");
       }
       if (args.expectedReceivingAddress) {
         const recv = args.expectedReceivingAddress.trim();
-        if (recv.startsWith("forts1:")) {
+        if (recv.startsWith("forts1:") || recv.startsWith("forts2:")) {
           kem.secretKey.fill(0);
           throw new Error(
-            "Legacy pre-KoalaBear Goldilocks (forts1:) Vault wallets are not supported in Honeypot. Create a canonical KoalaBear (forts2:) Fortitude wallet in Vault."
+            "Legacy ML-KEM-768 / Goldilocks (forts1:/forts2:) wallets are not supported on Protocol V16 / FIP-118. Create a canonical ML-KEM-1024 (forts3:) Fortitude wallet in Vault."
           );
         }
         const decoded = decodeShieldedAddress(recv);
@@ -979,7 +989,7 @@ function buildFortitudeAccountFromSeeds(args: {
       if (identitySeed) {
         payload = concatBytes(new Uint8Array([kind]), spendKey, viewingSeed, identitySeed);
       } else {
-        payload = concatBytes(new Uint8Array([FORTK1_KIND_SHIELDED_V2_NO_ID]), spendKey, viewingSeed);
+        payload = concatBytes(new Uint8Array([FORTK1_KIND_SHIELDED_V3_NO_ID]), spendKey, viewingSeed);
       }
     } else if (identitySeed) {
       dsa = ml_dsa65.keygen(identitySeed);
@@ -998,7 +1008,7 @@ function buildFortitudeAccountFromSeeds(args: {
       spendInput = concatBytes(DERIV_SPEND_DOMAIN, sidecarSeed, u32le(0));
       viewSeedTmp = shake256(viewInput, { dkLen: 64 });
       finalSpendKey = shake256(spendInput, { dkLen: 32 });
-      kem = ml_kem768.keygen(viewSeedTmp);
+      kem = ml_kem1024.keygen(viewSeedTmp);
       payload = concatBytes(new Uint8Array([FORTK1_KIND_LEGACY_SIGNING]), identitySeed);
     } else {
       throw new Error("Fortitude wallet input is missing required key material.");
@@ -1049,25 +1059,29 @@ export function detectFortitudeKeyInputFormat(rawInput: string): string | null {
         const recv = typeof parsed.receiving_address === "string" ? parsed.receiving_address.trim() : "";
         if (
           parsed.walletKind === "shielded-legacy" ||
-          (parsed.walletKind === "shielded" && (parsed.version === 1 || recv.startsWith("forts1:")))
+          (parsed.walletKind === "shielded" &&
+            (parsed.version === 1 || parsed.version === 2 || recv.startsWith("forts1:") || recv.startsWith("forts2:")))
         ) {
-          return "Legacy Goldilocks Vault Recovery (unsupported)";
+          return "Legacy ML-KEM-768 / Goldilocks Vault Recovery (unsupported)";
         }
         return parsed.walletKind === "legacy-signing"
           ? "Vault Legacy ML-DSA-65 Recovery JSON"
-          : "Vault Shielded Recovery JSON (forts2:)";
+          : "Vault Shielded Recovery JSON (forts3: · ML-KEM-1024)";
       }
       if ("spendKey" in parsed || "viewingSeed" in parsed) {
-        if (parsed.version === 1) {
-          return "Legacy Goldilocks Vault Secret (unsupported)";
+        if (parsed.version === 1 || parsed.version === 2) {
+          return "Legacy ML-KEM-768 / Goldilocks Vault Secret (unsupported)";
         }
-        return "Vault Fortitude Wallet Secret JSON";
+        return "Vault Fortitude Wallet Secret JSON (ML-KEM-1024)";
       }
       if ("spend_key" in parsed || "viewing_key" in parsed) {
-        if (typeof parsed.receiving_address === "string" && parsed.receiving_address.trim().startsWith("forts1:")) {
-          return "Legacy Goldilocks ShieldedWallet JSON (unsupported)";
+        if (
+          typeof parsed.receiving_address === "string" &&
+          (parsed.receiving_address.trim().startsWith("forts1:") || parsed.receiving_address.trim().startsWith("forts2:"))
+        ) {
+          return "Legacy ML-KEM-768 / Goldilocks ShieldedWallet JSON (unsupported)";
         }
-        return "Fortitude Rust ShieldedWallet JSON";
+        return "Fortitude Rust ShieldedWallet JSON (ML-KEM-1024)";
       }
       if (Array.isArray(parsed.seed)) {
         return "Fortitude Rust PqKeypair JSON";
@@ -1116,7 +1130,7 @@ export function importFortitudeFromKeyInput(rawInput: string): {
   if (trimmed.startsWith(FORTK1_PREFIX)) {
     const { kind, body } = decodeFortitudeKeyToken(trimmed);
     try {
-      if (kind === FORTK1_KIND_SHIELDED_V2 || kind === FORTK1_KIND_LEGACY_WITH_AUX) {
+      if (kind === FORTK1_KIND_SHIELDED_V3 || kind === FORTK1_KIND_LEGACY_WITH_AUX) {
         return buildFortitudeAccountFromSeeds({
           kind,
           spendKey: body.subarray(0, 32),
@@ -1124,7 +1138,7 @@ export function importFortitudeFromKeyInput(rawInput: string): {
           identitySeed: body.subarray(96, 128),
         });
       }
-      if (kind === FORTK1_KIND_SHIELDED_V2_NO_ID) {
+      if (kind === FORTK1_KIND_SHIELDED_V3_NO_ID) {
         return buildFortitudeAccountFromSeeds({
           kind,
           spendKey: body.subarray(0, 32),
@@ -1162,10 +1176,11 @@ export function importFortitudeFromKeyInput(rawInput: string): {
       const recvAddr = typeof parsed.receiving_address === "string" ? parsed.receiving_address.trim() : "";
       if (
         walletKind === "shielded-legacy" ||
-        (walletKind === "shielded" && (parsed.version === 1 || recvAddr.startsWith("forts1:")))
+        (walletKind === "shielded" &&
+          (parsed.version === 1 || parsed.version === 2 || recvAddr.startsWith("forts1:") || recvAddr.startsWith("forts2:")))
       ) {
         throw new Error(
-          "Legacy pre-KoalaBear Goldilocks (forts1:) Vault wallets are not supported in Honeypot. Create a canonical KoalaBear (forts2:) Fortitude wallet in Vault."
+          "Legacy ML-KEM-768 / Goldilocks (forts1:/forts2:) Vault wallets are not supported on Protocol V16 / FIP-118. Create a canonical ML-KEM-1024 (forts3:) Fortitude wallet in Vault."
         );
       }
 
@@ -1178,9 +1193,9 @@ export function importFortitudeFromKeyInput(rawInput: string): {
         if (!vs && !rw) {
           throw new Error("Vault recovery file is missing vaultSecret and fortCryptoShieldedWallet.");
         }
-        if (vs && vs.version === 1) {
+        if (vs && (vs.version === 1 || vs.version === 2)) {
           throw new Error(
-            "Legacy pre-KoalaBear Goldilocks (v1 / forts1:) Vault wallets are not supported in Honeypot."
+            "Legacy ML-KEM-768 / Goldilocks (v1/v2) Vault wallets are not supported on Protocol V16 / FIP-118."
           );
         }
         let spendKey: Uint8Array | null = null;
@@ -1216,7 +1231,7 @@ export function importFortitudeFromKeyInput(rawInput: string): {
             if (Array.isArray(rw.viewing_key?.encapsulation_key) && rw.viewing_key.encapsulation_key.length > 0) {
               expectedViewingEk = intsToExactBytes(
                 rw.viewing_key.encapsulation_key,
-                1184,
+                1568,
                 "fortCryptoShieldedWallet.viewing_key.encapsulation_key"
               );
             }
@@ -1239,7 +1254,7 @@ export function importFortitudeFromKeyInput(rawInput: string): {
             }
           }
           if (typeof parsed.viewing_ek === "string" && parsed.viewing_ek.trim() !== "") {
-            const topEk = hexToExactBytes(parsed.viewing_ek, 1184, "viewing_ek");
+            const topEk = hexToExactBytes(parsed.viewing_ek, 1568, "viewing_ek");
             if (expectedViewingEk && !bytesEqualConstantTime(topEk, expectedViewingEk)) {
               throw new Error("Vault recovery file viewing_ek mismatch.");
             }
@@ -1250,7 +1265,7 @@ export function importFortitudeFromKeyInput(rawInput: string): {
               ? hexToExactBytes(parsed.spend_pk, 32, "spend_pk")
               : undefined;
           return buildFortitudeAccountFromSeeds({
-            kind: identitySeed ? FORTK1_KIND_SHIELDED_V2 : FORTK1_KIND_SHIELDED_V2_NO_ID,
+            kind: identitySeed ? FORTK1_KIND_SHIELDED_V3 : FORTK1_KIND_SHIELDED_V3_NO_ID,
             spendKey: spendKey!,
             viewingSeed: viewingSeed!,
             identitySeed: identitySeed ?? undefined,
@@ -1339,9 +1354,9 @@ export function importFortitudeFromKeyInput(rawInput: string): {
 
     // 3. Vault `FortitudeWalletSecret` JSON (`{ version, alg, spendKey, viewingSeed, seed? }`)
     if ("spendKey" in parsed || "viewingSeed" in parsed) {
-      if (parsed.version === 1) {
+      if (parsed.version === 1 || parsed.version === 2) {
         throw new Error(
-          "Legacy pre-KoalaBear Goldilocks (v1 / forts1:) Vault wallets are not supported in Honeypot. Create a canonical KoalaBear (forts2:) Fortitude wallet in Vault."
+          "Legacy ML-KEM-768 / Goldilocks (v1/v2) Vault wallets are not supported on Protocol V16 / FIP-118. Create a canonical ML-KEM-1024 (forts3:) Fortitude wallet in Vault."
         );
       }
       if (parsed.alg && parsed.alg !== "ml-dsa-65" && parsed.alg !== "MlDsa65") {
@@ -1357,7 +1372,7 @@ export function importFortitudeFromKeyInput(rawInput: string): {
           identitySeed = hexToExactBytes(parsed.seed, 32, "seed");
         }
         return buildFortitudeAccountFromSeeds({
-          kind: identitySeed ? FORTK1_KIND_SHIELDED_V2 : FORTK1_KIND_SHIELDED_V2_NO_ID,
+          kind: identitySeed ? FORTK1_KIND_SHIELDED_V3 : FORTK1_KIND_SHIELDED_V3_NO_ID,
           spendKey,
           viewingSeed,
           identitySeed: identitySeed ?? undefined,
@@ -1372,9 +1387,9 @@ export function importFortitudeFromKeyInput(rawInput: string): {
     // 4. Rust `fort-crypto` `ShieldedWallet` JSON (`{ spend_key, viewing_key, identity_key? }`)
     if ("spend_key" in parsed || "viewing_key" in parsed) {
       const recvAddr = typeof parsed.receiving_address === "string" ? parsed.receiving_address.trim() : "";
-      if (recvAddr.startsWith("forts1:")) {
+      if (recvAddr.startsWith("forts1:") || recvAddr.startsWith("forts2:")) {
         throw new Error(
-          "Legacy pre-KoalaBear Goldilocks (forts1:) ShieldedWallet JSON is not supported in Honeypot."
+          "Legacy ML-KEM-768 / Goldilocks (forts1:/forts2:) ShieldedWallet JSON is not supported on Protocol V16 / FIP-118."
         );
       }
       let spendKey: Uint8Array | null = null;
@@ -1388,7 +1403,7 @@ export function importFortitudeFromKeyInput(rawInput: string): {
         if (Array.isArray(parsed.viewing_key?.encapsulation_key) && parsed.viewing_key.encapsulation_key.length > 0) {
           expectedViewingEk = intsToExactBytes(
             parsed.viewing_key.encapsulation_key,
-            1184,
+            1568,
             "viewing_key.encapsulation_key"
           );
         }
@@ -1402,7 +1417,7 @@ export function importFortitudeFromKeyInput(rawInput: string): {
           }
         }
         return buildFortitudeAccountFromSeeds({
-          kind: identitySeed ? FORTK1_KIND_SHIELDED_V2 : FORTK1_KIND_SHIELDED_V2_NO_ID,
+          kind: identitySeed ? FORTK1_KIND_SHIELDED_V3 : FORTK1_KIND_SHIELDED_V3_NO_ID,
           spendKey,
           viewingSeed,
           identitySeed: identitySeed ?? undefined,
@@ -1515,7 +1530,7 @@ export function importFortitudeFromKeyInput(rawInput: string): {
     try {
       viewSeed = shake256(viewInput, { dkLen: 64 });
       const spendKey = shake256(spendInput, { dkLen: 32 });
-      const kem = ml_kem768.keygen(viewSeed);
+      const kem = ml_kem1024.keygen(viewSeed);
       const account: FortitudeAccount = {
         accountIndex: 0,
         address,

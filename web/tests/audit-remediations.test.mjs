@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { ml_kem768 } from "@noble/post-quantum/ml-kem";
+import { ml_kem1024 } from "@noble/post-quantum/ml-kem";
 import { sha3_256, shake256 } from "@noble/hashes/sha3";
 import { encodeFunctionData, parseAbi } from "viem";
 
@@ -78,9 +78,10 @@ function jsonResp(obj, status = 200) {
 }
 
 function buildEncryptedL1Note(account, valueBigInt, assetIdBytes, blindingBytes, memoText = "") {
-  const { cipherText: kemCt, sharedSecret } = ml_kem768.encapsulate(account.viewingEk);
+  const { cipherText: kemCt, sharedSecret } = ml_kem1024.encapsulate(account.viewingEk);
   const te = new TextEncoder();
-  const etag = sha3_256(Buffer.concat([te.encode("fort:etag:v1:"), sharedSecret])).subarray(0, 4);
+  const algByte = Uint8Array.of(2);
+  const etag = sha3_256(Buffer.concat([te.encode("fort:etag:v3:"), algByte, sharedSecret, kemCt])).subarray(0, 4);
   const pt = new Uint8Array(144);
   let v = valueBigInt;
   for (let i = 0; i < 16; i++) {
@@ -92,10 +93,10 @@ function buildEncryptedL1Note(account, valueBigInt, assetIdBytes, blindingBytes,
   const memoBytes = te.encode(memoText).subarray(0, 64);
   pt.set(memoBytes, 80);
 
-  const ks = shake256(Buffer.concat([te.encode("fort:enc:v1:"), sharedSecret]), { dkLen: 144 });
+  const ks = shake256(Buffer.concat([te.encode("fort:enc:v3:"), algByte, sharedSecret, kemCt]), { dkLen: 144 });
   const ct = new Uint8Array(144);
   for (let i = 0; i < 144; i++) ct[i] = pt[i] ^ ks[i];
-  const mac = sha3_256(Buffer.concat([te.encode("fort:mac:v1:"), sharedSecret, kemCt, ct]));
+  const mac = sha3_256(Buffer.concat([te.encode("fort:mac:v3:"), algByte, sharedSecret, kemCt, ct]));
 
   const spendPk = libFort.zkDeriveSpendPk(account.spendKey);
   const stealthPkHash = libFort.zkDeriveStealthPkHash(spendPk, sharedSecret, blindingBytes);
@@ -106,6 +107,7 @@ function buildEncryptedL1Note(account, valueBigInt, assetIdBytes, blindingBytes,
     commitmentHex: libFort.bytesToHex(commitment),
     wire: {
       outputIndex: 0,
+      kemAlg: 2,
       kemCiphertextHex: libFort.bytesToHex(kemCt),
       ephemeralTagHex: libFort.bytesToHex(etag),
       ciphertextHex: libFort.bytesToHex(ct),
@@ -116,6 +118,7 @@ function buildEncryptedL1Note(account, valueBigInt, assetIdBytes, blindingBytes,
       leaf_index: 0,
       commitment: libFort.bytesToHex(commitment),
       encrypted_note: {
+        kem_alg: 2,
         kem_ciphertext: Array.from(kemCt),
         ephemeral_tag: Array.from(etag),
         ciphertext: Array.from(ct),
@@ -302,7 +305,7 @@ test("WALLET-005 / R4-5 / R4-6: namespaceClaimLabel blocks origin: spoofing and 
   );
 
   // R4-5: derived_slots with origin: prefix MUST be rejected
-  const cbBuf = new Uint8Array(32 + 1332);
+  const cbBuf = new Uint8Array(32 + 1813);
   const badOriginSlot = wcGuard.validateSlotSpecsForBytes(
     cbBuf,
     [{ byte_offset: 0, claim: { contract_address: CONTRACT_A, claim_label: "origin:https://victim|x" } }],

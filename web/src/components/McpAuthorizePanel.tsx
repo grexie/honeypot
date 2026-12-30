@@ -225,7 +225,7 @@ export const McpAuthorizePanel: React.FC<McpAuthorizePanelProps> = ({
                 <div style={{ fontWeight: 650, fontSize: "0.84rem" }}>Shared Public Capabilities</div>
                 <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "0.8rem" }}>
                   <CheckCircle2 size={14} color="var(--success)" />
-                  Look up configured account labels, <code>fort1...</code>, <code>forts2:...</code> &amp; <code>0x...</code> addresses
+                  Look up configured account labels, <code>fort1...</code>, <code>forts3:...</code> &amp; <code>0x...</code> addresses
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "0.8rem" }}>
                   <CheckCircle2 size={14} color="var(--success)" />

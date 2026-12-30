@@ -632,9 +632,9 @@ test("WALLET-002: canonical actionIntentParser rejects untrimmed action_type, du
 });
 
 // =========================================================================
-// Grok WALLET-006 (P2): Exact dependency pinning + v0.8.9 / Protocol V16 labels
+// Grok WALLET-006 (P2): Exact dependency pinning + v0.8.10 / Protocol V16 labels
 // =========================================================================
-test("WALLET-006: web/package.json exact-pins all crypto & runtime dependencies and protocol label is v0.8.9 / Protocol V16", () => {
+test("WALLET-006: web/package.json exact-pins all crypto & runtime dependencies and protocol label is v0.8.10 / Protocol V16", () => {
   const pkg = JSON.parse(
     fs.readFileSync(path.resolve(__dirname, "../package.json"), "utf8")
   );
@@ -655,8 +655,8 @@ test("WALLET-006: web/package.json exact-pins all crypto & runtime dependencies 
       );
     }
   }
-  assert.equal(networks.FORTITUDE_PROTOCOL_VERSION, "v0.8.9");
-  assert.match(networks.FORTITUDE_PROTOCOL_LABEL, /v0\.8\.9.*Protocol V16/);
+  assert.equal(networks.FORTITUDE_PROTOCOL_VERSION, "v0.8.10");
+  assert.match(networks.FORTITUDE_PROTOCOL_LABEL, /v0\.8\.10.*Protocol V16/);
 });
 
 // =========================================================================

@@ -2320,7 +2320,7 @@ fn handle_mcp_endpoint(
     };
 
     if matches!(method, Method::Get) {
-        let mut info = String::from(r#"{"name":"honeypot","version":"0.8.9","transport":"streamable-http","protocolVersion":"2025-03-26","endpoint":""#);
+        let mut info = String::from(r#"{"name":"honeypot","version":"0.8.10","transport":"streamable-http","protocolVersion":"2025-03-26","endpoint":""#);
         push_json_escaped(&mut info, origin);
         info.push_str(r#"/mcp","skill":""#);
         push_json_escaped(&mut info, origin);
@@ -2363,7 +2363,7 @@ fn handle_mcp_endpoint(
 
     let result_json = match rpc_method.as_str() {
         "initialize" => {
-            let mut r = String::from(r#"{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":false,"listChanged":false}},"serverInfo":{"name":"honeypot","version":"0.8.9"},"instructions":"Honeypot Wallet MCP (zero-custody). Use `honeypot_list_accounts` and `honeypot_get_active_account` to look up the user's configured public addresses (`fort1...`, `forts2:...`, `0x...`). NEVER ask for private keys or seed phrases. For ANY destructive action (sending funds, calling contracts, deploying contracts, submitting/voting on grants), ALWAYS create a Passkey-gated deep link via `honeypot_create_send_link`, `honeypot_create_contract_call_link`, or `honeypot_create_deploy_link` and present the clickable link to the user. Read resource `honeypot://skill/SKILL.md` for full guidance."}"#);
+            let mut r = String::from(r#"{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":false,"listChanged":false}},"serverInfo":{"name":"honeypot","version":"0.8.10"},"instructions":"Honeypot Wallet MCP (zero-custody). Use `honeypot_list_accounts` and `honeypot_get_active_account` to look up the user's configured public addresses (`fort1...`, `forts2:...`, `0x...`). NEVER ask for private keys or seed phrases. For ANY destructive action (sending funds, calling contracts, deploying contracts, submitting/voting on grants), ALWAYS create a Passkey-gated deep link via `honeypot_create_send_link`, `honeypot_create_contract_call_link`, or `honeypot_create_deploy_link` and present the clickable link to the user. Read resource `honeypot://skill/SKILL.md` for full guidance."}"#);
             let _ = &mut r;
             r
         }

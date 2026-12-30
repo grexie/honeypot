@@ -2,7 +2,7 @@
  * Honeypot — FortSwap `ShieldedAssetVault` Multi-Asset Shielded Note Service (`FSV\x01`, B3)
  *
  * Implements `fortswap-ri/specs/VAULT-NOTES.md` strictly inside Honeypot's local browser WASM RAM:
- * - Fixed 1,236-byte `FSV\x01` ML-KEM-768 + SHAKE256-CTR + SHA3-256 note encryption/decryption
+ * - Fixed 1,716-byte `FSV\x01` ML-KEM-1024 + SHAKE256-CTR + SHA3-256 note encryption/decryption
  * - Full depth-20 KoalaBear Poseidon2 Merkle tree reconstruction from `/logs` across all 5 events:
  *   `ShieldedDeposited`, `ShieldedNoteTransferred`, `ShieldedPoolFunded`, `ShieldedClaimMinted`, `ShieldedWithdrawn`
  * - Local proving for `shieldedClaimToNote` and `shieldedWithdraw` (ephemeral caller_tag!)
@@ -10,7 +10,7 @@
  *   `shieldedClaimToNote` -> `shieldedWithdraw` -> (if FRC-34) `shieldedClaimFromEscrow`
  */
 
-import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
+import { ml_kem1024 } from "@noble/post-quantum/ml-kem.js";
 import { sha3_256, shake256 } from "@noble/hashes/sha3.js";
 import {
   decodeFortAddress,
@@ -53,11 +53,11 @@ const te = new TextEncoder();
 const VAULT_NOTE_MAGIC = new Uint8Array([0x46, 0x53, 0x56, 0x01]); // "FSV\x01"
 const VAULT_ENC_KEYSTREAM_DOMAIN = te.encode("fort:fsv:note-enc:v1:");
 const VAULT_ENC_MAC_DOMAIN = te.encode("fort:fsv:note-mac:v1:");
-const MLKEM_CT_LEN = 1088;
+const MLKEM_CT_LEN = 1568;
 // Plaintext: asset(32) || tweak(32) || blinding(32) || value_u128_le(16) = 112 bytes
 const VAULT_PT_LEN = 112;
 const VAULT_MAC_LEN = 32;
-export const VAULT_SINGLE_ENV_LEN = 4 + MLKEM_CT_LEN + VAULT_PT_LEN + VAULT_MAC_LEN; // 1236 bytes
+export const VAULT_SINGLE_ENV_LEN = 4 + MLKEM_CT_LEN + VAULT_PT_LEN + VAULT_MAC_LEN; // 1716 bytes
 
 const DOM_FS_NOTE = 0x46545301;
 const DOM_FS_NF = 0x46545302;
@@ -175,7 +175,7 @@ export function deriveVaultNullifier(
   return zkPoseidon2Sponge(DOM_FS_NF, [domainSep, spendSk, cm]);
 }
 
-/** Seals a single `FSV\x01` ShieldedAssetVault note slot (1,236 bytes) to `viewingEk`. */
+/** Seals a single `FSV\x01` ShieldedAssetVault note slot (1,716 bytes) to `viewingEk`. */
 export function sealVaultNoteEnvelope(params: {
   viewingEk: Uint8Array;
   assetBytes: Uint8Array;
@@ -184,7 +184,7 @@ export function sealVaultNoteEnvelope(params: {
   value: bigint;
 }): Uint8Array {
   if (params.assetBytes.length !== 32) throw new Error("assetBytes must be 32 bytes");
-  const { cipherText, sharedSecret } = ml_kem768.encapsulate(params.viewingEk);
+  const { cipherText, sharedSecret } = ml_kem1024.encapsulate(params.viewingEk);
   const pt = new Uint8Array(VAULT_PT_LEN);
   let ks: Uint8Array | null = null;
   try {
@@ -239,7 +239,7 @@ export function tryOpenVaultNoteEnvelopes(
     let ks: Uint8Array | null = null;
     let pt: Uint8Array | null = null;
     try {
-      sharedSecret = ml_kem768.decapsulate(kemCt, viewingDk);
+      sharedSecret = ml_kem1024.decapsulate(kemCt, viewingDk);
       const expectedMac = sha3_256(concatBytes(VAULT_ENC_MAC_DOMAIN, sharedSecret, kemCt, ct));
       if (!constantTimeEqual(mac, expectedMac)) continue;
       ks = shake256(concatBytes(VAULT_ENC_KEYSTREAM_DOMAIN, sharedSecret, kemCt), {

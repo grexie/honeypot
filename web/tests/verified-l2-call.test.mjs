@@ -578,7 +578,7 @@ test("B2, B3 & B8: origin-namespaced claim commitments, FSV\\x01 vault note seal
   );
   assert.notEqual(libFort.bytesToHex(cA), libFort.bytesToHex(cB));
 
-  // B3: FSV\x01 Vault note 1,236-byte ML-KEM-768 seal & open round-trip
+  // B3: FSV\x01 Vault note 1,716-byte ML-KEM-1024 seal & open round-trip
   const fortAcct = fortitudeCrypto.deriveFortitudeFromMaster32(SPEND_KEY);
   const tweak = libFort.zkPoseidon2HashBytes(new TextEncoder().encode("v-tweak"));
   const blind = libFort.zkPoseidon2HashBytes(new TextEncoder().encode("v-blind"));
@@ -589,15 +589,15 @@ test("B2, B3 & B8: origin-namespaced claim commitments, FSV\\x01 vault note seal
     blinding: blind,
     value: 1234567890123456789n,
   });
-  assert.equal(env0.length, 1236);
+  assert.equal(env0.length, 1716);
   const opened = fortswapVault.tryOpenVaultNoteEnvelopes(fortAcct.viewingDk, env0);
   assert.equal(opened.length, 1);
   assert.equal(opened[0].value, 1234567890123456789n);
   assert.deepEqual(opened[0].assetBytes, libFort.decodeFortAddress(TOKEN_ADDR));
 
-  // B8 & B2: wcGuard validates derived_slots (32B) and payout_slots (1332B) bounds & rejects overlaps
+  // B8 & B2: wcGuard validates derived_slots (32B) and payout_slots (1813B) bounds & rejects overlaps
   const fort4314 = networks.DEFAULT_NETWORKS.find((n) => n.key === "fortitude-testnet");
-  const dummyCalldata = "0xdeadbeef" + "00".repeat(32 + 1332);
+  const dummyCalldata = "0xdeadbeef" + "00".repeat(32 + 1813);
   const okRes = wcGuard.validateFortSignTransactionRequest({
     reqChainId: "fortitude:4314",
     sessionChains: ["fortitude:4314"],
