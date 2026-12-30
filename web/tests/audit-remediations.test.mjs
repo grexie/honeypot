@@ -2132,4 +2132,118 @@ test("FortSwap v0.8.7 cross-repo sync: selectors, genesisHash domainSeparator, s
   );
 });
 
+test("Lagging RPC replica never poisons public nullifier cursor, and submitFortitudeTx tracks pending spends & resets on double-spend", async () => {
+  const lagNet = { ...FORT_TESTNET, genesisHash: "0x" + "dd".repeat(32) };
+  const nf31 = "31".repeat(32);
+  let block31Calls = 0;
+
+  // 1. Replica lags at height 30 on first call for range [31..31], then catches up on retry
+  await withMockFetch(
+    async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      const u = new URL("http://x" + body.path);
+      const fromH = Number(u.searchParams.get("from"));
+      const toH = Number(u.searchParams.get("to"));
+      if (toH >= 31) block31Calls++;
+      const availTip = block31Calls === 1 ? 30 : 31;
+      const blocks = [];
+      for (let h = fromH; h <= Math.min(toH, availTip); h++) {
+        blocks.push({
+          header: { height: h },
+          txs:
+            h === 31
+              ? [{ kind: { Shielded: { nullifiers: ["0x" + nf31] } } }]
+              : [],
+        });
+      }
+      return jsonResp({ from: fromH, to: toH, count: blocks.length, blocks });
+    },
+    async () => {
+      const nfs = await rpc.syncPublicSpentNullifiers(lagNet, 31);
+      assert.equal(nfs.has(nf31), true, "nullifier at block 31 MUST be synced after lagging replica recovers");
+      assert.ok(block31Calls >= 2, "must retry lagging block 31 instead of skipping it");
+    }
+  );
+
+  // 2. If replica stays lagged across retry, durable cursor stops at contiguous height 30 (never skips 31!)
+  const lagNet2 = { ...FORT_TESTNET, genesisHash: "0x" + "ee".repeat(32) };
+  let replicaHeight = 30;
+  const secondSyncFroms = [];
+  let recordingSecondSync = false;
+  await withMockFetch(
+    async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      const u = new URL("http://x" + body.path);
+      const fromH = Number(u.searchParams.get("from"));
+      const toH = Number(u.searchParams.get("to"));
+      if (recordingSecondSync) secondSyncFroms.push(fromH);
+      const blocks = [];
+      for (let h = fromH; h <= Math.min(toH, replicaHeight); h++) {
+        blocks.push({
+          header: { height: h },
+          txs: h === 31 ? [{ kind: { Shielded: { nullifiers: ["0x" + nf31] } } }] : [],
+        });
+      }
+      return jsonResp({ from: fromH, to: toH, count: blocks.length, blocks });
+    },
+    async () => {
+      const nfs1 = await rpc.syncPublicSpentNullifiers(lagNet2, 31);
+      assert.equal(nfs1.has(nf31), false);
+      // Once replica catches up to 31, the very next sync starts right at from=31 and picks up nf31!
+      replicaHeight = 31;
+      recordingSecondSync = true;
+      const nfs2 = await rpc.syncPublicSpentNullifiers(lagNet2, 31);
+      assert.deepEqual(secondSyncFroms, [31], "cursor must resume at block 31 without skipping it");
+      assert.equal(nfs2.has(nf31), true, "block 31 nullifier must be picked up on next sync");
+    }
+  );
+
+  // 3. noteSyncCache pending-submitted tracking + double-spend cache reset inside submitFortitudeTx
+  const spentNf = "44".repeat(32);
+  noteSyncCache.markSubmittedPublicNullifiers(lagNet.chainId, lagNet.genesisHash, ["0x" + spentNf]);
+  assert.equal(
+    noteSyncCache.getPendingSubmittedPublicNullifiers(lagNet.chainId, lagNet.genesisHash).has(spentNf),
+    true
+  );
+
+  await withMockFetch(
+    async () => jsonResp({ error: "shielded note double-spend (nullifier already spent)" }, 400),
+    async () => {
+      await assert.rejects(
+        () =>
+          rpc.submitFortitudeTx(lagNet, {
+            body: { kind: { Shielded: { nullifiers: ["0x" + spentNf] } } },
+          }),
+        /double-spend/
+      );
+    }
+  );
+
+  // After double-spend error reset, syncPublicSpentNullifiers must rescan cleanly starting from block 1!
+  const afterResetFroms = [];
+  await withMockFetch(
+    async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      const u = new URL("http://x" + body.path);
+      const fromH = Number(u.searchParams.get("from"));
+      const toH = Number(u.searchParams.get("to"));
+      afterResetFroms.push(fromH);
+      const blocks = [];
+      for (let h = fromH; h <= toH; h++) {
+        blocks.push({
+          header: { height: h },
+          txs: h === 31 ? [{ kind: { Shielded: { nullifiers: ["0x" + nf31] } } }] : [],
+        });
+      }
+      return jsonResp({ from: fromH, to: toH, count: blocks.length, blocks });
+    },
+    async () => {
+      const nfs = await rpc.syncPublicSpentNullifiers(lagNet, 31);
+      assert.equal(afterResetFroms[0], 1, "double-spend error must reset public nullifier cursor to block 1");
+      assert.equal(nfs.has(nf31), true);
+    }
+  );
+});
+
+
 

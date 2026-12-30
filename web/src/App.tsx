@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { sha256 } from "@noble/hashes/sha256";
 import {
   Activity as ActivityIcon,
   ArrowDownLeft,
@@ -1511,6 +1512,10 @@ export const App: React.FC = () => {
         }
       }
       let submittedTxHash = "";
+      const isDoubleSpendErr = (err: unknown): boolean =>
+        /double-spend|nullifier already spent/i.test(
+          String((err as any)?.message ?? err ?? "")
+        );
       if (patchedPayload.length > 0 && validation.sponsored && validation.sponsorUrl) {
         const attachedValue = validation.value;
         const liveHeight = Number((status as any)?.finalized_height ?? (status as any)?.height ?? 0);
@@ -1536,86 +1541,108 @@ export const App: React.FC = () => {
           submittedTxHash = submitted.tx_hash;
         } else {
           // Layer 1 FIP-103 Mode B: attached FORT value comes from user notes, 0 FORT network fee paid by sponsor.
-          const { notes, commitments, commitmentsByEpoch } = await getFortitudeUnspentNotes(validatedNet, activeAccount.fortitude);
-          const chosen = selectFortNotesForSpend(notes, attachedValue);
-          const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
-            validatedNet,
-            chosen,
-            finality,
-            commitments,
-            commitmentsByEpoch
-          );
-          const env = buildFortShieldedContractCall({
-            account: activeAccount.fortitude,
-            spends,
-            contractAddress: validation.to,
-            payload: patchedPayload,
-            fee: 0n,
-            attachedValue,
-            disclosedValue: attachedValue,
-            gasLimit: validation.gasLimit,
-            anchorRoot,
-            chainId: validation.chainId,
-            genesisHash: validation.genesisHash,
-          });
-          const feeSponsor = await requestFortFeeSponsor({
-            sponsorUrl: validation.sponsorUrl,
-            unsignedBody: env.body,
-            genesisHash: validation.genesisHash,
-            liveHeight,
-          });
-          env.body.kind.Shielded.fee_sponsor = feeSponsor;
-          const submitted = await submitFortitudeTx(validatedNet, env);
-          submittedTxHash = submitted.tx_hash;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const { notes, commitments, commitmentsByEpoch } = await getFortitudeUnspentNotes(validatedNet, activeAccount.fortitude);
+            const chosen = selectFortNotesForSpend(notes, attachedValue);
+            const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+              validatedNet,
+              chosen,
+              attempt === 0 ? finality : undefined,
+              commitments,
+              commitmentsByEpoch
+            );
+            const env = buildFortShieldedContractCall({
+              account: activeAccount.fortitude,
+              spends,
+              contractAddress: validation.to,
+              payload: patchedPayload,
+              fee: 0n,
+              attachedValue,
+              disclosedValue: attachedValue,
+              gasLimit: validation.gasLimit,
+              anchorRoot,
+              chainId: validation.chainId,
+              genesisHash: validation.genesisHash,
+            });
+            const feeSponsor = await requestFortFeeSponsor({
+              sponsorUrl: validation.sponsorUrl,
+              unsignedBody: env.body,
+              genesisHash: validation.genesisHash,
+              liveHeight,
+            });
+            env.body.kind.Shielded.fee_sponsor = feeSponsor;
+            try {
+              const submitted = await submitFortitudeTx(validatedNet, env);
+              submittedTxHash = submitted.tx_hash;
+              break;
+            } catch (err) {
+              if (attempt === 0 && isDoubleSpendErr(err)) continue;
+              throw err;
+            }
+          }
         }
       } else {
-        const { notes, commitments, commitmentsByEpoch } = await getFortitudeUnspentNotes(validatedNet, activeAccount.fortitude);
-        if (patchedPayload.length > 0) {
-          const attachedValue = validation.value;
-          const callFee = fortShieldedCallFee(validation.gasLimit);
-          const chosen = selectFortNotesForSpend(notes, callFee + attachedValue);
-          const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
-            validatedNet,
-            chosen,
-            finality,
-            commitments,
-            commitmentsByEpoch
-          );
-          const env = buildFortShieldedContractCall({
-            account: activeAccount.fortitude,
-            spends,
-            contractAddress: validation.to,
-            payload: patchedPayload,
-            attachedValue,
-            // FIP-115 (Protocol V11+) supports disclosed_value > 0 when attaching native FORT to custody contracts.
-            disclosedValue: attachedValue > 0n ? attachedValue : null,
-            gasLimit: validation.gasLimit,
-            anchorRoot,
-            chainId: validation.chainId,
-            genesisHash: validation.genesisHash,
-          });
-          const submitted = await submitFortitudeTx(validatedNet, env);
-          submittedTxHash = submitted.tx_hash;
-        } else {
-          const chosen = selectFortNotesForSpend(notes, validation.value + FORT_SHIELDED_TRANSFER_FEE);
-          const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
-            validatedNet,
-            chosen,
-            finality,
-            commitments,
-            commitmentsByEpoch
-          );
-          const env = buildFortShieldedTransfer({
-            account: activeAccount.fortitude,
-            spends,
-            recipientStr: validation.to,
-            amount: validation.value,
-            anchorRoot,
-            chainId: validation.chainId,
-            genesisHash: validation.genesisHash,
-          });
-          const submitted = await submitFortitudeTx(validatedNet, env);
-          submittedTxHash = submitted.tx_hash;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const { notes, commitments, commitmentsByEpoch } = await getFortitudeUnspentNotes(validatedNet, activeAccount.fortitude);
+          if (patchedPayload.length > 0) {
+            const attachedValue = validation.value;
+            const callFee = fortShieldedCallFee(validation.gasLimit);
+            const chosen = selectFortNotesForSpend(notes, callFee + attachedValue);
+            const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+              validatedNet,
+              chosen,
+              attempt === 0 ? finality : undefined,
+              commitments,
+              commitmentsByEpoch
+            );
+            const env = buildFortShieldedContractCall({
+              account: activeAccount.fortitude,
+              spends,
+              contractAddress: validation.to,
+              payload: patchedPayload,
+              attachedValue,
+              // FIP-115 (Protocol V11+) supports disclosed_value > 0 when attaching native FORT to custody contracts.
+              disclosedValue: attachedValue > 0n ? attachedValue : null,
+              gasLimit: validation.gasLimit,
+              anchorRoot,
+              chainId: validation.chainId,
+              genesisHash: validation.genesisHash,
+            });
+            try {
+              const submitted = await submitFortitudeTx(validatedNet, env);
+              submittedTxHash = submitted.tx_hash;
+              break;
+            } catch (err) {
+              if (attempt === 0 && isDoubleSpendErr(err)) continue;
+              throw err;
+            }
+          } else {
+            const chosen = selectFortNotesForSpend(notes, validation.value + FORT_SHIELDED_TRANSFER_FEE);
+            const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+              validatedNet,
+              chosen,
+              attempt === 0 ? finality : undefined,
+              commitments,
+              commitmentsByEpoch
+            );
+            const env = buildFortShieldedTransfer({
+              account: activeAccount.fortitude,
+              spends,
+              recipientStr: validation.to,
+              amount: validation.value,
+              anchorRoot,
+              chainId: validation.chainId,
+              genesisHash: validation.genesisHash,
+            });
+            try {
+              const submitted = await submitFortitudeTx(validatedNet, env);
+              submittedTxHash = submitted.tx_hash;
+              break;
+            } catch (err) {
+              if (attempt === 0 && isDoubleSpendErr(err)) continue;
+              throw err;
+            }
+          }
         }
       }
       result =
@@ -4054,6 +4081,10 @@ export const App: React.FC = () => {
         <WcProposalModal
           proposal={wcProposal}
           account={activeAccount}
+          accounts={derivedAccounts}
+          onSelectAccount={(accountId) => {
+            void persistPayload((prev) => ({ ...prev, activeAccountId: accountId }));
+          }}
           allNetworks={allNetworks}
           onApprove={async (approvedContractTagTargets) => {
             if (!wcRef.current) return;
@@ -4102,30 +4133,35 @@ export const App: React.FC = () => {
               approvedChains.some((c) => c.startsWith("fortitude:")) &&
               activeAccount.fortitude
             ) {
+              const fortAcct = activeAccount.fortitude;
+              fortitudeMeta = {
+                publicKeyHex: bytesToHex(fortAcct.publicKey),
+              };
               try {
                 await ensureFortZkReady();
-                const sh = await getFortShieldedAddress(activeAccount.fortitude);
+                const sh = await getFortShieldedAddress(fortAcct);
                 const payloadBytes = new Uint8Array(sh.spend_pk.length + sh.viewing_ek.length);
                 payloadBytes.set(sh.spend_pk, 0);
                 payloadBytes.set(sh.viewing_ek, sh.spend_pk.length);
-                const hashBuf = await crypto.subtle.digest("SHA-256", payloadBytes);
-                const shieldedRecipientHash = bytesToHex(new Uint8Array(hashBuf));
+                const shieldedRecipientHash = bytesToHex(sha256(payloadBytes));
+                fortitudeMeta.shieldedDisplayId = sh.display_id;
+                fortitudeMeta.shieldedRecipientHash = shieldedRecipientHash;
+              } catch (err) {
+                console.warn("[Honeypot] Failed to derive shielded WC metadata:", err);
+              }
+              if (approvedContractTagTargets.length > 0) {
                 const contractTags: Record<string, string> = {};
                 for (const target of approvedContractTagTargets) {
-                  const tagBytes = await getFortShieldedContractTag(
-                    activeAccount.fortitude,
-                    target
-                  );
-                  contractTags[target] = bytesToHex(tagBytes);
+                  try {
+                    const tagBytes = await getFortShieldedContractTag(fortAcct, target);
+                    contractTags[target] = bytesToHex(tagBytes);
+                  } catch (err) {
+                    console.warn(`[Honeypot] Failed to derive contractTag for ${target}:`, err);
+                  }
                 }
-                fortitudeMeta = {
-                  shieldedDisplayId: sh.display_id,
-                  shieldedRecipientHash,
-                  publicKeyHex: bytesToHex(activeAccount.fortitude.publicKey),
-                  ...(Object.keys(contractTags).length > 0 ? { contractTags } : {}),
-                };
-              } catch {
-                // Non-fatal: continue settling session with CAIP-10 account list
+                if (Object.keys(contractTags).length > 0) {
+                  fortitudeMeta.contractTags = contractTags;
+                }
               }
             }
             const s = await wcRef.current.approveProposal(

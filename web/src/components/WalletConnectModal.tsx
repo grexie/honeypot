@@ -154,6 +154,8 @@ export const WalletConnectModal: React.FC<WalletConnectModalProps> = ({
 interface WcProposalModalProps {
   proposal: WcSessionProposal;
   account: DerivedWalletAccount;
+  accounts?: DerivedWalletAccount[];
+  onSelectAccount?: (accountId: string) => void;
   allNetworks?: NetworkConfig[];
   onApprove: (approvedContractTagTargets: string[]) => Promise<void>;
   onReject: () => Promise<void>;
@@ -162,6 +164,8 @@ interface WcProposalModalProps {
 export const WcProposalModal: React.FC<WcProposalModalProps> = ({
   proposal,
   account,
+  accounts,
+  onSelectAccount,
   allNetworks,
   onApprove,
   onReject,
@@ -217,7 +221,32 @@ export const WcProposalModal: React.FC<WcProposalModalProps> = ({
           </div>
 
           <div className="hp-card-box" style={{ fontSize: "0.79rem" }}>
-            <div className="hp-label">Sharing Account ({account.label})</div>
+            <div className="hp-row" style={{ marginBottom: accounts && accounts.length > 1 && onSelectAccount ? 8 : 0 }}>
+              <div className="hp-label" style={{ marginBottom: 0 }}>
+                Sharing Account ({account.label})
+              </div>
+              {accounts && accounts.length > 1 && onSelectAccount && (
+                <select
+                  aria-label="Select account to connect"
+                  value={account.id}
+                  onChange={(e) => onSelectAccount(e.target.value)}
+                  className="hp-input"
+                  style={{
+                    width: "auto",
+                    maxWidth: 210,
+                    padding: "4px 8px",
+                    fontSize: "0.75rem",
+                    height: "auto",
+                  }}
+                >
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
             {account.evmAddress && (
               <div className="hp-mono" style={{ marginBottom: 4 }}>
                 EVM: {account.evmAddress}

@@ -36,11 +36,14 @@ import {
 import type { NetworkConfig } from "./networks";
 import { syncFrc34AccountState } from "./frc34";
 import {
+  getPendingSubmittedPublicNullifiers,
   getVolatileAccountNoteState,
   loadCachedCommitments,
   loadCachedPublicNullifiers,
+  markSubmittedPublicNullifiers,
   MAX_EPOCH_LEAVES,
   NOTE_SYNC_PAGE_LIMIT,
+  resetCachedPublicNullifiers,
   saveCachedCommitments,
   saveCachedPublicNullifiers,
 } from "./noteSyncCache";
@@ -446,12 +449,17 @@ export async function syncPublicSpentNullifiers(
   const WAVE_CONCURRENCY = 4;
   let batchesSinceSave = 0;
 
-  const ingestBlocksResp = (resp: any, rangeEnd: number) => {
+  // Parses block nullifiers and returns the contiguous upper height genuinely covered by `resp`.
+  // On real fort-node `/blocks` envelopes (`{ from, to, count, blocks }`), NEVER advance past
+  // missing heights when a lagging ALB RPC replica returns fewer blocks than requested — otherwise
+  // the durable cursor would permanently skip the missing block's spent nullifiers!
+  const ingestBlocksResp = (resp: any, rangeStart: number, rangeEnd: number): number => {
     const blocks: any[] = Array.isArray(resp)
       ? resp
       : Array.isArray(resp?.blocks)
         ? resp.blocks
         : [];
+    const seenHeights = new Set<number>();
     for (const blk of blocks) {
       const txs: any[] = Array.isArray(blk?.txs)
         ? blk.txs
@@ -469,10 +477,34 @@ export async function syncPublicSpentNullifiers(
           }
         }
       }
-      const bh = Number(blk?.height ?? blk?.header?.height ?? rangeEnd);
-      if (bh > syncedTo) syncedTo = bh;
+      const bh = Number(blk?.height ?? blk?.header?.height ?? 0);
+      if (Number.isSafeInteger(bh) && bh > 0) seenHeights.add(bh);
     }
-    if (rangeEnd > syncedTo) syncedTo = rangeEnd;
+
+    const isFullNodeEnvelope =
+      !Array.isArray(resp) &&
+      typeof resp?.count === "number" &&
+      typeof resp?.from === "number" &&
+      typeof resp?.to === "number";
+
+    if (isFullNodeEnvelope) {
+      let covered = rangeStart - 1;
+      while (covered < rangeEnd && seenHeights.has(covered + 1)) {
+        covered++;
+      }
+      return covered;
+    }
+
+    // Sparse mock or legacy array response without envelope metadata: if blocks were returned
+    // starting contiguously at rangeStart and stopped early, honor contiguous coverage.
+    if (seenHeights.size > 0 && seenHeights.has(rangeStart)) {
+      let covered = rangeStart - 1;
+      while (covered < rangeEnd && seenHeights.has(covered + 1)) {
+        covered++;
+      }
+      return covered;
+    }
+    return rangeEnd;
   };
 
   const isOversizeError = (err: any): boolean => {
@@ -482,8 +514,13 @@ export async function syncPublicSpentNullifiers(
     return msg.includes("too large") || msg.includes("502") || msg.includes("413");
   };
 
-  const fetchRangeAdaptive = async (startH: number, endH: number, initialStep?: number): Promise<void> => {
+  const fetchRangeAdaptive = async (
+    startH: number,
+    endH: number,
+    initialStep?: number
+  ): Promise<number> => {
     let cur = startH;
+    let coveredUpTo = startH - 1;
     let step = initialStep ?? (endH - startH + 1);
     while (cur <= endH) {
       const to = Math.min(cur + step - 1, endH);
@@ -492,9 +529,16 @@ export async function syncPublicSpentNullifiers(
           network,
           `/blocks?from=${cur}&to=${to}&witnesses=false`
         );
-        ingestBlocksResp(resp, to);
-        cur = to + 1;
+        const chunkCovered = ingestBlocksResp(resp, cur, to);
         batchesSinceSave++;
+        if (chunkCovered >= cur) {
+          coveredUpTo = chunkCovered;
+        }
+        if (chunkCovered < to) {
+          // Lagging replica did not have blocks past `chunkCovered` yet; do not skip the gap.
+          return coveredUpTo;
+        }
+        cur = to + 1;
       } catch (err) {
         if (step > 1 && isOversizeError(err)) {
           step = Math.max(1, Math.floor(step / 2));
@@ -503,9 +547,12 @@ export async function syncPublicSpentNullifiers(
         throw err;
       }
     }
+    return coveredUpTo;
   };
 
-  // Paginate until fully caught up to `tipHeight` with NO 50k-block truncation (`WALLET-014` M1).
+  // Paginate until fully caught up to `tipHeight` with NO 50k-block truncation (`WALLET-014` M1),
+  // advancing `syncedTo` strictly contiguously so a lagging RPC replica can never poison the cache.
+  let lagRetried = false;
   while (fromH <= tipHeight) {
     const waveRanges: Array<[number, number]> = [];
     let cursor = fromH;
@@ -515,9 +562,12 @@ export async function syncPublicSpentNullifiers(
       cursor = toH + 1;
     }
 
+    let waveStoppedShort = false;
     if (waveRanges.length === 1) {
       const [s, e] = waveRanges[0];
-      await fetchRangeAdaptive(s, e);
+      const covered = await fetchRangeAdaptive(s, e);
+      if (covered > syncedTo) syncedTo = covered;
+      if (covered < e) waveStoppedShort = true;
     } else {
       const settled = await Promise.all(
         waveRanges.map(([s, e]) =>
@@ -526,17 +576,40 @@ export async function syncPublicSpentNullifiers(
             .catch((err) => ({ ok: false as const, s, e, err }))
         )
       );
+      let gapFound = false;
       for (const item of settled) {
+        let covered: number;
         if (item.ok) {
-          ingestBlocksResp(item.resp, item.e);
+          covered = ingestBlocksResp(item.resp, item.s, item.e);
           batchesSinceSave++;
         } else if (item.e > item.s && isOversizeError(item.err)) {
           // Bisect just the oversized chunk down to smaller batches (down to 1 block)
-          await fetchRangeAdaptive(item.s, item.e, Math.max(1, Math.floor((item.e - item.s + 1) / 2)));
+          covered = await fetchRangeAdaptive(
+            item.s,
+            item.e,
+            Math.max(1, Math.floor((item.e - item.s + 1) / 2))
+          );
         } else {
           throw item.err;
         }
+        if (!gapFound) {
+          if (covered > syncedTo) syncedTo = covered;
+          if (covered < item.e) {
+            gapFound = true;
+            waveStoppedShort = true;
+          }
+        }
       }
+    }
+
+    if (waveStoppedShort) {
+      if (!lagRetried) {
+        lagRetried = true;
+        fromH = syncedTo + 1;
+        await new Promise((r) => setTimeout(r, 350));
+        continue;
+      }
+      break;
     }
 
     fromH = cursor;
@@ -746,6 +819,7 @@ export async function getFortitudeUnspentNotes(
 
   // Bulk public nullifier sync via `/blocks?from=...&to=...&witnesses=false` — ZERO `/nullifier/<nf>` probes (`WALLET-014`, `Grok WALLET-004`)!
   const publicSpentNullifiers = await syncPublicSpentNullifiers(network, tipHeight);
+  const pendingSubmitted = getPendingSubmittedPublicNullifiers(network.chainId, network.genesisHash);
 
   const unspent: Array<OwnedShieldedNote & { epoch?: number }> = [];
   let totalBalance = 0n;
@@ -754,7 +828,7 @@ export async function getFortitudeUnspentNotes(
     if (n.value <= 0n || acctState.spentNullifiers.has(nfNorm)) continue;
     if (publicSpentNullifiers.has(nfNorm)) {
       acctState.spentNullifiers.add(nfNorm);
-    } else {
+    } else if (!pendingSubmitted.has(nfNorm)) {
       unspent.push(n);
       totalBalance += n.value;
     }
@@ -1113,10 +1187,30 @@ export async function submitFortitudeTx(
   network: NetworkConfig,
   envelope: ShieldedTxEnvelope | FortTxEnvelope
 ): Promise<{ tx_hash: string }> {
-  return fortitudeApi<{ tx_hash: string }>(network, "/tx", {
-    method: "POST",
-    rawBody: stringifyFortJson(envelope),
-  });
+  const shieldedNfs: string[] = [];
+  const rawNfs = (envelope as any)?.body?.kind?.Shielded?.nullifiers;
+  if (Array.isArray(rawNfs)) {
+    for (const nf of rawNfs) {
+      const hex = normalizeNullifierEntry(nf);
+      if (hex) shieldedNfs.push(hex);
+    }
+  }
+  try {
+    const res = await fortitudeApi<{ tx_hash: string }>(network, "/tx", {
+      method: "POST",
+      rawBody: stringifyFortJson(envelope),
+    });
+    if (shieldedNfs.length > 0) {
+      markSubmittedPublicNullifiers(network.chainId, network.genesisHash, shieldedNfs);
+    }
+    return res;
+  } catch (err: any) {
+    const msg = String(err?.message ?? err ?? "");
+    if (/double-spend|nullifier already spent/i.test(msg)) {
+      await resetCachedPublicNullifiers(network.chainId, network.genesisHash).catch(() => {});
+    }
+    throw err;
+  }
 }
 
 export async function getFortitudeStatus(

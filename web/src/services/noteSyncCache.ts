@@ -18,7 +18,7 @@ import type { OwnedShieldedNote } from "../crypto/fortitude";
 export const NOTE_SYNC_PAGE_LIMIT = 200;
 export const MAX_EPOCH_LEAVES = 1_048_576;
 
-const IDB_NAME = "honeypot-fort-note-sync-v2";
+const IDB_NAME = "honeypot-fort-note-sync-v3";
 const IDB_STORE = "public_commitments";
 const IDB_NULLIFIERS_STORE = "public_nullifiers";
 
@@ -48,7 +48,10 @@ export interface VolatileAccountNoteState {
 
 const memoryCommitments = new Map<string, PersistedCommitmentsRecord>();
 const memoryNullifiers = new Map<string, { lastHeight: number; nullifiers: Set<string> }>();
+const pendingSubmittedNullifiers = new Map<string, Map<string, number>>();
 const volatileAccountState = new Map<string, VolatileAccountNoteState>();
+
+const DEFAULT_PENDING_NULLIFIER_TTL_MS = 90_000;
 
 export function chainCacheKey(chainId: number, genesisHash?: string): string {
   const g = (genesisHash ?? "").replace(/^0x/i, "").toLowerCase();
@@ -74,6 +77,72 @@ export function clearVolatileNoteSyncCache(): void {
     state.lastScannedCursorByEpoch.clear();
   }
   volatileAccountState.clear();
+  pendingSubmittedNullifiers.clear();
+}
+
+export function markSubmittedPublicNullifiers(
+  chainId: number,
+  genesisHash: string | undefined,
+  nullifiers: Iterable<string>,
+  ttlMs = DEFAULT_PENDING_NULLIFIER_TTL_MS
+): void {
+  const key = chainCacheKey(chainId, genesisHash);
+  let map = pendingSubmittedNullifiers.get(key);
+  if (!map) {
+    map = new Map();
+    pendingSubmittedNullifiers.set(key, map);
+  }
+  const expiresAt = Date.now() + ttlMs;
+  for (const raw of nullifiers) {
+    const clean = String(raw).trim().replace(/^0x/i, "").toLowerCase();
+    if (/^[0-9a-f]{64}$/.test(clean)) {
+      map.set(clean, expiresAt);
+    }
+  }
+}
+
+export function getPendingSubmittedPublicNullifiers(
+  chainId: number,
+  genesisHash: string | undefined
+): Set<string> {
+  const key = chainCacheKey(chainId, genesisHash);
+  const map = pendingSubmittedNullifiers.get(key);
+  const out = new Set<string>();
+  if (!map) return out;
+  const now = Date.now();
+  for (const [nf, exp] of map.entries()) {
+    if (exp > now) out.add(nf);
+    else map.delete(nf);
+  }
+  return out;
+}
+
+export async function resetCachedPublicNullifiers(
+  chainId: number,
+  genesisHash: string | undefined
+): Promise<void> {
+  const key = chainCacheKey(chainId, genesisHash);
+  memoryNullifiers.delete(key);
+  pendingSubmittedNullifiers.delete(key);
+  const acctPrefix = `${key}:`;
+  for (const [ak, state] of volatileAccountState.entries()) {
+    if (ak.startsWith(acctPrefix)) {
+      state.spentNullifiers.clear();
+    }
+  }
+  const db = await openIdb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_NULLIFIERS_STORE, "readwrite");
+      tx.objectStore(IDB_NULLIFIERS_STORE).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+  db.close();
 }
 
 export function clearAllNoteSyncCachesForTests(): void {
