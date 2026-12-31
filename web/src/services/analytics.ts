@@ -72,6 +72,7 @@ export interface GrexieSupportReplayBridge {
   readonly optOutSessionReplay: () => void;
   readonly isSessionReplayActive: () => boolean;
   readonly getSessionId: () => string | null;
+  readonly getReplayUrl: () => string | null;
 }
 
 declare global {
@@ -403,6 +404,7 @@ export function buildPosthogInitOptions(cfg: PosthogRuntimeConfig): Partial<Post
 let analyticsInitialized = false;
 
 export interface ReplayBridgeClient {
+  set_config?: (cfg: Record<string, unknown>) => void;
   startSessionRecording?: (override?: {
     sampling?: boolean;
     linked_flag?: boolean;
@@ -412,7 +414,7 @@ export interface ReplayBridgeClient {
   stopSessionRecording?: () => void;
   sessionRecordingStarted?: () => boolean;
   get_session_id?: () => string;
-  get_session_replay_url?: () => string;
+  get_session_replay_url?: (options?: { withTimestamp?: boolean }) => string;
 }
 
 export function createSupportReplayBridge(
@@ -430,6 +432,7 @@ export function createSupportReplayBridge(
         };
       }
       try {
+        client.set_config?.({ enable_recording_console_log: true });
         client.startSessionRecording?.({
           sampling: true,
           linked_flag: true,
@@ -465,6 +468,7 @@ export function createSupportReplayBridge(
     optOutSessionReplay(): void {
       if (!isSupported()) return;
       try {
+        client.set_config?.({ enable_recording_console_log: false });
         client.stopSessionRecording?.();
       } catch (err) {
         console.error("[honeypot:analytics] optOutSessionReplay failed", {
@@ -484,6 +488,21 @@ export function createSupportReplayBridge(
       if (!isSupported()) return null;
       try {
         return client.get_session_id?.() ?? null;
+      } catch {
+        return null;
+      }
+    },
+    getReplayUrl(): string | null {
+      if (!isSupported()) return null;
+      try {
+        const raw = client.get_session_replay_url?.({ withTimestamp: true }) ?? null;
+        if (raw && /^https:\/\//i.test(raw)) {
+          const u = new URL(raw);
+          u.hash = "";
+          return u.toString();
+        }
+        const sid = client.get_session_id?.() ?? null;
+        return sid ? `posthog-session:${sid}` : null;
       } catch {
         return null;
       }
@@ -513,6 +532,14 @@ export function installSupportReplayBridge(
 }
 
 export function initPosthogAnalytics(): boolean {
+  if (typeof window !== "undefined" && window.location?.pathname?.startsWith("/oracle-bridge")) {
+    const win = window as unknown as {
+      grexieSupportConfig?: { visible?: boolean };
+      GrexieSupport?: { hide?: () => void };
+    };
+    win.grexieSupportConfig = Object.assign({}, win.grexieSupportConfig, { visible: false });
+    win.GrexieSupport?.hide?.();
+  }
   if (typeof window !== "undefined" && !window.__grexieSupportReplay) {
     installSupportReplayBridge(window, () => analyticsInitialized, posthog as unknown as ReplayBridgeClient);
   }

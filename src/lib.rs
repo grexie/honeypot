@@ -3782,7 +3782,7 @@ fn push_u64_padded15(out: &mut String, n: u64) {
     }
 }
 
-pub(crate) const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://p.grexie.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://p.grexie.com wss://honeypot.grexie.com https://fortscan.grexie.com https://fortscan.solid.grexie.com https://grants.fortitude.grexie.com https://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+pub(crate) const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://p.grexie.com https://hello.grexie.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://hello.grexie.com; img-src 'self' data: blob:; connect-src 'self' https://p.grexie.com https://hello.grexie.com wss://hello.grexie.com wss://honeypot.grexie.com https://fortscan.grexie.com https://fortscan.solid.grexie.com https://grants.fortitude.grexie.com https://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 fn is_valid_posthog_meta_token(raw: &str) -> bool {
     !raw.is_empty()
@@ -3896,8 +3896,9 @@ pub(crate) fn coop_header_for_path(raw_path: &str) -> &'static str {
                 }
             }
         }
+        return "same-origin";
     }
-    "same-origin"
+    "same-origin-allow-popups"
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -4474,8 +4475,8 @@ mod tests {
 
     #[test]
     fn test_security_headers_coop_and_csp() {
-        assert_eq!(coop_header_for_path("/"), "same-origin");
-        assert_eq!(coop_header_for_path("/action"), "same-origin");
+        assert_eq!(coop_header_for_path("/"), "same-origin-allow-popups");
+        assert_eq!(coop_header_for_path("/action"), "same-origin-allow-popups");
         assert_eq!(coop_header_for_path("/oracle-bridge"), "same-origin");
         assert_eq!(coop_header_for_path("/oracle-bridge?origin=https://evil.example"), "same-origin");
         assert_eq!(coop_header_for_path("/oracle-bridge?origin=https://fortscan.grexie.com"), "unsafe-none");
@@ -4485,7 +4486,10 @@ mod tests {
         assert!(!DEFAULT_CSP.contains("us.i.posthog.com"));
         assert!(!DEFAULT_CSP.contains("us-assets.i.posthog.com"));
         assert!(DEFAULT_CSP.contains("https://p.grexie.com"));
-        assert!(DEFAULT_CSP.contains("script-src 'self' 'wasm-unsafe-eval' https://p.grexie.com;"));
+        assert!(DEFAULT_CSP.contains("https://hello.grexie.com"));
+        assert!(DEFAULT_CSP.contains("wss://hello.grexie.com"));
+        assert!(DEFAULT_CSP.contains("script-src 'self' 'wasm-unsafe-eval' https://p.grexie.com https://hello.grexie.com;"));
+        assert!(DEFAULT_CSP.contains("style-src 'self' 'unsafe-inline' https://hello.grexie.com;"));
         assert!(DEFAULT_CSP.contains("worker-src 'self' blob:;"));
         let connect_src = DEFAULT_CSP
             .split("connect-src ")
@@ -4493,6 +4497,8 @@ mod tests {
             .and_then(|s| s.split(';').next())
             .unwrap();
         assert!(connect_src.contains("https://p.grexie.com"));
+        assert!(connect_src.contains("https://hello.grexie.com"));
+        assert!(connect_src.contains("wss://hello.grexie.com"));
         assert!(!connect_src.contains("blob:"));
         assert!(!connect_src.contains("'unsafe-inline'"));
         assert!(DEFAULT_CSP.contains("https://fortscan.grexie.com"));
