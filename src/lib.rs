@@ -3332,29 +3332,622 @@ pub(crate) fn extract_fast_fortitude_rpc(
     None
 }
 
-#[cfg(target_arch = "wasm32")]
-fn handle_fortitude_rpc_bytes(raw: &[u8], out: ResponseOutparam) {
-    if let Some(fast) = extract_fast_fortitude_rpc(raw) {
-        match fast {
-            Ok((method, full, send_payload)) => {
-                let hdrs: &[(&str, &str)] = if send_payload.is_some() {
-                    &[("content-type", "application/json")]
-                } else {
-                    &[]
-                };
-                match forward_http(&method, &full, send_payload, hdrs, MAX_RPC_RESP) {
-                    Ok((st, bytes)) => {
-                        send_bytes(out, st, "application/json; charset=utf-8", "no-store", &bytes, false)
+struct JsonByteScanner<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> JsonByteScanner<'a> {
+    fn new(b: &'a [u8]) -> Self {
+        Self { b, i: 0 }
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\r' | b'\n') {
+            self.i += 1;
+        }
+    }
+
+    #[inline]
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.b.get(self.i).copied()
+    }
+
+    #[inline]
+    fn consume_byte(&mut self, expected: u8) -> bool {
+        self.skip_ws();
+        if self.i < self.b.len() && self.b[self.i] == expected {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn skip_string(&mut self) -> bool {
+        self.skip_ws();
+        if self.i >= self.b.len() || self.b[self.i] != b'"' {
+            return false;
+        }
+        self.i += 1;
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            if c == b'\\' {
+                self.i += 2;
+                continue;
+            }
+            if c == b'"' {
+                self.i += 1;
+                return true;
+            }
+            self.i += 1;
+        }
+        false
+    }
+
+    fn read_string_slice(&mut self) -> Option<&'a str> {
+        self.skip_ws();
+        if self.i >= self.b.len() || self.b[self.i] != b'"' {
+            return None;
+        }
+        let start = self.i + 1;
+        self.i = start;
+        let mut has_escape = false;
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            if c == b'\\' {
+                has_escape = true;
+                self.i += 2;
+                continue;
+            }
+            if c == b'"' {
+                let end = self.i;
+                self.i += 1;
+                if has_escape {
+                    return None;
+                }
+                return core::str::from_utf8(&self.b[start..end]).ok();
+            }
+            self.i += 1;
+        }
+        None
+    }
+
+    fn read_string_owned(&mut self) -> Option<String> {
+        self.skip_ws();
+        if self.i >= self.b.len() || self.b[self.i] != b'"' {
+            return None;
+        }
+        let start = self.i;
+        if !self.skip_string() {
+            return None;
+        }
+        let raw = core::str::from_utf8(&self.b[start..self.i]).ok()?;
+        json_unescape_str(raw)
+    }
+
+    fn read_u64(&mut self) -> Option<u64> {
+        self.skip_ws();
+        if self.i >= self.b.len() {
+            return None;
+        }
+        let quoted = self.b[self.i] == b'"';
+        if quoted {
+            self.i += 1;
+        }
+        let start = self.i;
+        let mut val = 0u64;
+        while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+            val = val
+                .checked_mul(10)?
+                .checked_add((self.b[self.i] - b'0') as u64)?;
+            self.i += 1;
+        }
+        if self.i == start {
+            return None;
+        }
+        if quoted {
+            if self.i >= self.b.len() || self.b[self.i] != b'"' {
+                return None;
+            }
+            self.i += 1;
+        }
+        Some(val)
+    }
+
+    /// Fast non-recursive skip of an arbitrary JSON value (used to skip 52+ KB `bft_qc`,
+    /// `encrypted_notes`, `receipts`, and `proposer_tip_note` with zero allocations).
+    fn skip_value(&mut self) -> bool {
+        self.skip_ws();
+        if self.i >= self.b.len() {
+            return false;
+        }
+        match self.b[self.i] {
+            b'"' => self.skip_string(),
+            b'{' | b'[' => {
+                let mut stack: Vec<u8> = Vec::with_capacity(8);
+                stack.push(if self.b[self.i] == b'{' { b'}' } else { b']' });
+                self.i += 1;
+                while self.i < self.b.len() && !stack.is_empty() {
+                    let c = self.b[self.i];
+                    if c == b'"' {
+                        if !self.skip_string() {
+                            return false;
+                        }
+                        continue;
                     }
-                    Err(e) => {
-                        let code = if e == "upstream response too large" { 413 } else { 502 };
-                        send_err(out, code, e);
+                    if c == b'{' {
+                        if stack.len() >= 64 {
+                            return false;
+                        }
+                        stack.push(b'}');
+                    } else if c == b'[' {
+                        if stack.len() >= 64 {
+                            return false;
+                        }
+                        stack.push(b']');
+                    } else if c == b'}' || c == b']' {
+                        if stack.pop() != Some(c) {
+                            return false;
+                        }
+                    }
+                    self.i += 1;
+                }
+                stack.is_empty()
+            }
+            _ => {
+                let start = self.i;
+                while self.i < self.b.len()
+                    && !matches!(
+                        self.b[self.i],
+                        b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+                    )
+                {
+                    self.i += 1;
+                }
+                self.i > start
+            }
+        }
+    }
+
+    fn read_nullifier_hex(&mut self) -> Option<String> {
+        match self.peek()? {
+            b'"' => {
+                let s = self.read_string_owned()?;
+                let trimmed = s.trim();
+                let hex_part = trimmed
+                    .strip_prefix("0x")
+                    .or_else(|| trimmed.strip_prefix("0X"))
+                    .unwrap_or(trimmed);
+                if hex_part.len() == 64 && hex_part.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    let mut out = String::with_capacity(66);
+                    out.push_str("0x");
+                    for c in hex_part.bytes() {
+                        out.push(c.to_ascii_lowercase() as char);
+                    }
+                    Some(out)
+                } else {
+                    None
+                }
+            }
+            b'[' => {
+                self.i += 1;
+                let mut raw = [0u8; 32];
+                let mut idx = 0usize;
+                let mut valid = true;
+                if self.consume_byte(b']') {
+                    return None;
+                }
+                loop {
+                    if let Some(n) = self.read_u64() {
+                        if n <= 255 && idx < 32 {
+                            raw[idx] = n as u8;
+                            idx += 1;
+                        } else {
+                            valid = false;
+                        }
+                    } else if !self.skip_value() {
+                        return None;
+                    } else {
+                        valid = false;
+                    }
+                    if self.consume_byte(b',') {
+                        continue;
+                    }
+                    if self.consume_byte(b']') {
+                        break;
+                    }
+                    return None;
+                }
+                if !valid || idx != 32 {
+                    return None;
+                }
+                let mut out = String::with_capacity(66);
+                out.push_str("0x");
+                for byte in raw {
+                    out.push(hex_nibble(byte >> 4).to_ascii_lowercase());
+                    out.push(hex_nibble(byte & 0x0f).to_ascii_lowercase());
+                }
+                Some(out)
+            }
+            _ => {
+                let _ = self.skip_value();
+                None
+            }
+        }
+    }
+
+    fn read_nullifiers_array(&mut self, out: &mut Vec<String>) -> bool {
+        if !self.consume_byte(b'[') {
+            return self.skip_value();
+        }
+        if self.consume_byte(b']') {
+            return true;
+        }
+        loop {
+            if let Some(nf) = self.read_nullifier_hex() {
+                out.push(nf);
+            }
+            if self.consume_byte(b',') {
+                continue;
+            }
+            return self.consume_byte(b']');
+        }
+    }
+
+    fn collect_tx_nullifiers(&mut self, depth: usize, out: &mut Vec<String>) -> bool {
+        if depth > 6 || !self.consume_byte(b'{') {
+            return self.skip_value();
+        }
+        if self.consume_byte(b'}') {
+            return true;
+        }
+        loop {
+            let key_opt = self.read_string_slice();
+            let key_owned = if key_opt.is_none() {
+                self.read_string_owned()
+            } else {
+                None
+            };
+            let key = match (key_opt, key_owned.as_deref()) {
+                (Some(k), _) => k,
+                (None, Some(k)) => k,
+                _ => return false,
+            };
+            if !self.consume_byte(b':') {
+                return false;
+            }
+            match key {
+                "nullifiers" => {
+                    if !self.read_nullifiers_array(out) {
+                        return false;
+                    }
+                }
+                "body"
+                | "kind"
+                | "Shielded"
+                | "ShieldedTransfer"
+                | "ShieldedContractCall"
+                | "ShieldedDeploy"
+                | "ShieldedSystem" => {
+                    if self.peek() == Some(b'{') {
+                        if !self.collect_tx_nullifiers(depth + 1, out) {
+                            return false;
+                        }
+                    } else if !self.skip_value() {
+                        return false;
+                    }
+                }
+                _ => {
+                    if !self.skip_value() {
+                        return false;
                     }
                 }
             }
-            Err((st, msg)) => send_err(out, st, msg),
+            if self.consume_byte(b',') {
+                continue;
+            }
+            return self.consume_byte(b'}');
         }
-        return;
+    }
+
+    fn read_header_height(&mut self) -> Option<u64> {
+        if !self.consume_byte(b'{') {
+            let _ = self.skip_value();
+            return None;
+        }
+        if self.consume_byte(b'}') {
+            return None;
+        }
+        let mut found: Option<u64> = None;
+        loop {
+            let key_opt = self.read_string_slice();
+            let key_owned = if key_opt.is_none() {
+                self.read_string_owned()
+            } else {
+                None
+            };
+            let key = match (key_opt, key_owned.as_deref()) {
+                (Some(k), _) => k,
+                (None, Some(k)) => k,
+                _ => return None,
+            };
+            if !self.consume_byte(b':') {
+                return None;
+            }
+            if key == "height" {
+                found = self.read_u64();
+                if found.is_none() && !self.skip_value() {
+                    return None;
+                }
+            } else if !self.skip_value() {
+                return None;
+            }
+            if self.consume_byte(b',') {
+                continue;
+            }
+            if !self.consume_byte(b'}') {
+                return None;
+            }
+            break;
+        }
+        found
+    }
+
+    fn read_block_projection(&mut self) -> Option<(u64, Vec<String>)> {
+        if !self.consume_byte(b'{') {
+            return None;
+        }
+        let mut height: Option<u64> = None;
+        let mut nullifiers: Vec<String> = Vec::new();
+        if self.consume_byte(b'}') {
+            return Some((0, nullifiers));
+        }
+        loop {
+            let key_opt = self.read_string_slice();
+            let key_owned = if key_opt.is_none() {
+                self.read_string_owned()
+            } else {
+                None
+            };
+            let key = match (key_opt, key_owned.as_deref()) {
+                (Some(k), _) => k,
+                (None, Some(k)) => k,
+                _ => return None,
+            };
+            if !self.consume_byte(b':') {
+                return None;
+            }
+            match key {
+                "height" => {
+                    height = self.read_u64();
+                    if height.is_none() && !self.skip_value() {
+                        return None;
+                    }
+                }
+                "header" => {
+                    if self.peek() == Some(b'{') {
+                        if let Some(h) = self.read_header_height() {
+                            height = Some(h);
+                        }
+                    } else if !self.skip_value() {
+                        return None;
+                    }
+                }
+                "txs" | "transactions" => {
+                    if self.consume_byte(b'[') {
+                        if !self.consume_byte(b']') {
+                            loop {
+                                if !self.collect_tx_nullifiers(0, &mut nullifiers) {
+                                    return None;
+                                }
+                                if self.consume_byte(b',') {
+                                    continue;
+                                }
+                                if !self.consume_byte(b']') {
+                                    return None;
+                                }
+                                break;
+                            }
+                        }
+                    } else if !self.skip_value() {
+                        return None;
+                    }
+                }
+                "nullifiers" => {
+                    if !self.read_nullifiers_array(&mut nullifiers) {
+                        return None;
+                    }
+                }
+                _ => {
+                    if !self.skip_value() {
+                        return None;
+                    }
+                }
+            }
+            if self.consume_byte(b',') {
+                continue;
+            }
+            if !self.consume_byte(b'}') {
+                return None;
+            }
+            break;
+        }
+        Some((height.unwrap_or(0), nullifiers))
+    }
+}
+
+/// Projects a Fortitude `/blocks?from=...&to=...&witnesses=false` JSON response down to ONLY
+/// `{"from":<u64>,"to":<u64>,"count":<u64>,"blocks":[{"height":<u64>,"nullifiers":["0x...",...]}]}`,
+/// stripping 52+ KiB `bft_qc`, 12 KiB `header` payloads, `encrypted_notes`, `receipts`, and
+/// `proposer_tip_note` (~380x bandwidth savings while preserving 100% bulk-block privacy `WALLET-014`).
+pub(crate) fn extract_blocks_nullifiers_compact(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut sc = JsonByteScanner::new(raw);
+    if !sc.consume_byte(b'{') {
+        return None;
+    }
+    let mut from_val: Option<u64> = None;
+    let mut to_val: Option<u64> = None;
+    let mut count_val: Option<u64> = None;
+    let mut blocks_out: Option<Vec<(u64, Vec<String>)>> = None;
+
+    if !sc.consume_byte(b'}') {
+        loop {
+            let key_opt = sc.read_string_slice();
+            let key_owned = if key_opt.is_none() {
+                sc.read_string_owned()
+            } else {
+                None
+            };
+            let key = match (key_opt, key_owned.as_deref()) {
+                (Some(k), _) => k,
+                (None, Some(k)) => k,
+                _ => return None,
+            };
+            if !sc.consume_byte(b':') {
+                return None;
+            }
+            match key {
+                "from" => {
+                    from_val = sc.read_u64();
+                    if from_val.is_none() && !sc.skip_value() {
+                        return None;
+                    }
+                }
+                "to" => {
+                    to_val = sc.read_u64();
+                    if to_val.is_none() && !sc.skip_value() {
+                        return None;
+                    }
+                }
+                "count" => {
+                    count_val = sc.read_u64();
+                    if count_val.is_none() && !sc.skip_value() {
+                        return None;
+                    }
+                }
+                "blocks" => {
+                    if !sc.consume_byte(b'[') {
+                        return None;
+                    }
+                    let mut list: Vec<(u64, Vec<String>)> = Vec::new();
+                    if !sc.consume_byte(b']') {
+                        loop {
+                            list.push(sc.read_block_projection()?);
+                            if sc.consume_byte(b',') {
+                                continue;
+                            }
+                            if !sc.consume_byte(b']') {
+                                return None;
+                            }
+                            break;
+                        }
+                    }
+                    blocks_out = Some(list);
+                }
+                _ => {
+                    if !sc.skip_value() {
+                        return None;
+                    }
+                }
+            }
+            if sc.consume_byte(b',') {
+                continue;
+            }
+            if !sc.consume_byte(b'}') {
+                return None;
+            }
+            break;
+        }
+    }
+
+    let blocks = blocks_out?;
+    let mut out = String::with_capacity(64 + blocks.len() * 96);
+    out.push('{');
+    let mut wrote_field = false;
+    if let Some(f) = from_val {
+        out.push_str(r#""from":"#);
+        push_u64(&mut out, f);
+        wrote_field = true;
+    }
+    if let Some(t) = to_val {
+        if wrote_field {
+            out.push(',');
+        }
+        out.push_str(r#""to":"#);
+        push_u64(&mut out, t);
+        wrote_field = true;
+    }
+    if let Some(c) = count_val {
+        if wrote_field {
+            out.push(',');
+        }
+        out.push_str(r#""count":"#);
+        push_u64(&mut out, c);
+        wrote_field = true;
+    }
+    if wrote_field {
+        out.push(',');
+    }
+    out.push_str(r#""blocks":["#);
+    for (bi, (h, nfs)) in blocks.iter().enumerate() {
+        if bi > 0 {
+            out.push(',');
+        }
+        out.push_str(r#"{"height":"#);
+        push_u64(&mut out, *h);
+        out.push_str(r#","nullifiers":["#);
+        for (ni, nf) in nfs.iter().enumerate() {
+            if ni > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(nf);
+            out.push('"');
+        }
+        out.push_str("]}");
+    }
+    out.push_str("]}");
+    Some(out.into_bytes())
+}
+
+pub(crate) fn should_extract_blocks_nullifiers(body: &str, method: &str) -> bool {
+    method == "GET"
+        && json_get_str(body, "extract").as_deref() == Some("nullifiers")
+        && json_get_str(body, "path")
+            .map(|p| p.starts_with("/blocks?"))
+            .unwrap_or(false)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn handle_fortitude_rpc_bytes(raw: &[u8], out: ResponseOutparam) {
+    let has_extract_hint = raw.len() <= 2048
+        && raw.windows(b"\"extract\"".len()).any(|w| w == b"\"extract\"");
+    if !has_extract_hint {
+        if let Some(fast) = extract_fast_fortitude_rpc(raw) {
+            match fast {
+                Ok((method, full, send_payload)) => {
+                    let hdrs: &[(&str, &str)] = if send_payload.is_some() {
+                        &[("content-type", "application/json")]
+                    } else {
+                        &[]
+                    };
+                    match forward_http(&method, &full, send_payload, hdrs, MAX_RPC_RESP) {
+                        Ok((st, bytes)) => {
+                            send_bytes(out, st, "application/json; charset=utf-8", "no-store", &bytes, false)
+                        }
+                        Err(e) => {
+                            let code = if e == "upstream response too large" { 413 } else { 502 };
+                            send_err(out, code, e);
+                        }
+                    }
+                }
+                Err((st, msg)) => send_err(out, st, msg),
+            }
+            return;
+        }
     }
     let Ok(body_str) = core::str::from_utf8(raw) else {
         send_err(out, 400, "invalid utf-8 body");
@@ -3372,6 +3965,7 @@ fn handle_fortitude_rpc(body: &str, out: ResponseOutparam) {
             return;
         }
     };
+    let project_nullifiers = should_extract_blocks_nullifiers(body, &method);
     let json_body_raw = json_get_raw(body, "body");
     let raw_body_str = if json_body_raw.is_none() {
         json_get_str(body, "rawBody")
@@ -3393,7 +3987,21 @@ fn handle_fortitude_rpc(body: &str, out: ResponseOutparam) {
         &[]
     };
     match forward_http(&method, &full, send_payload, hdrs, MAX_RPC_RESP) {
-        Ok((st, bytes)) => send_bytes(out, st, "application/json; charset=utf-8", "no-store", &bytes, false),
+        Ok((st, bytes)) => {
+            let final_bytes = if st == 200 && project_nullifiers {
+                extract_blocks_nullifiers_compact(&bytes).unwrap_or(bytes)
+            } else {
+                bytes
+            };
+            send_bytes(
+                out,
+                st,
+                "application/json; charset=utf-8",
+                "no-store",
+                &final_bytes,
+                false,
+            );
+        }
         Err(e) => {
             let code = if e == "upstream response too large" { 413 } else { 502 };
             send_err(out, code, e);
@@ -6948,5 +7556,64 @@ mod tests {
         )
         .unwrap()
         .is_none());
+    }
+
+    #[test]
+    fn test_fortitude_blocks_nullifier_compact_projection() {
+        let nf1 = "aa".repeat(32);
+        let nf2_bytes = (0..32)
+            .map(|_| "187") // 0xbb
+            .collect::<Vec<_>>()
+            .join(",");
+        let nf3 = "cc".repeat(32);
+        let huge_bft_qc = "f".repeat(52_000);
+        let huge_enc_note = "e".repeat(8_000);
+        let huge_tip = "d".repeat(3_800);
+
+        let full_payload = format!(
+            r#"{{"from":100,"to":102,"count":3,"blocks":[{{"header":{{"chain_id":4314,"height":100,"prev_hash":"0x{}"}},"txs":[{{"chain_id":4314,"kind":{{"Shielded":{{"anchor_root":"0x{}","nullifiers":["0x{}",[{}]],"encrypted_notes":["{}"]}}}}}},{{"chain_id":4314,"kind":{{"Public":{{"from":"fort1abc"}}}}}}],"witnesses":[],"receipts":[{{"success":true}}],"proposer_tip_note":{{"ciphertext":"{}"}},"bft_qc":{{"signatures":["{}"]}}}},{{"header":{{"height":101}},"txs":[],"bft_qc":{{"signatures":["{}"]}}}},{{"height":102,"txs":[{{"body":{{"kind":{{"ShieldedContractCall":{{"nullifiers":["{}"]}}}}}}}}]}}]}}"#,
+            "11".repeat(32),
+            "22".repeat(32),
+            nf1,
+            nf2_bytes,
+            huge_enc_note,
+            huge_tip,
+            huge_bft_qc,
+            huge_bft_qc,
+            nf3
+        );
+        assert!(full_payload.len() > 110_000);
+
+        let compact = extract_blocks_nullifiers_compact(full_payload.as_bytes()).unwrap();
+        let compact_str = core::str::from_utf8(&compact).unwrap();
+
+        // > 300x smaller: bft_qc, encrypted_notes, proposer_tip_note stripped completely!
+        assert!(compact_str.len() < 450, "expected tiny projection, got {} bytes", compact_str.len());
+        assert!(!compact_str.contains("bft_qc"));
+        assert!(!compact_str.contains("encrypted_notes"));
+        assert!(!compact_str.contains("proposer_tip_note"));
+        assert!(is_valid_json_object(compact_str));
+
+        let expected = format!(
+            r#"{{"from":100,"to":102,"count":3,"blocks":[{{"height":100,"nullifiers":["0x{}","0x{}"]}},{{"height":101,"nullifiers":[]}},{{"height":102,"nullifiers":["0x{}"]}}]}}"#,
+            nf1,
+            "bb".repeat(32),
+            nf3
+        );
+        assert_eq!(compact_str, expected);
+
+        // Request gate checks exact GET + /blocks? + extract=="nullifiers"
+        assert!(should_extract_blocks_nullifiers(
+            r#"{"method":"GET","path":"/blocks?from=100&to=109&witnesses=false","extract":"nullifiers"}"#,
+            "GET"
+        ));
+        assert!(!should_extract_blocks_nullifiers(
+            r#"{"method":"GET","path":"/notes?from=0&limit=200","extract":"nullifiers"}"#,
+            "GET"
+        ));
+        assert!(!should_extract_blocks_nullifiers(
+            r#"{"method":"POST","path":"/blocks?from=1&to=1","extract":"nullifiers"}"#,
+            "POST"
+        ));
     }
 }

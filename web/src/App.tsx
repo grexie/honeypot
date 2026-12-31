@@ -95,6 +95,7 @@ import {
   resolvePinnedFortFrc20Contract,
   selectFortNotesForSpend,
   submitFortitudeTx,
+  syncFortitudeWsDelta,
   waitForFortitudeTxReceipt,
 } from "./services/rpc";
 import {
@@ -151,7 +152,7 @@ import {
   revokeApiSession,
   saveSessionStorageRecord,
 } from "./services/vaultApi";
-import { SelfHealingFortitudeWs } from "./services/fortitudeWs";
+import { FortitudeWsDeltaPacer, SelfHealingFortitudeWs } from "./services/fortitudeWs";
 import {
   clearWcSessions,
   DEFAULT_WC_METHODS,
@@ -945,49 +946,57 @@ export const App: React.FC = () => {
     }
   }, [currentBalanceScope, balancesScope]);
 
+  const balancesScopeRef = useRef(balancesScope);
+  balancesScopeRef.current = balancesScope;
+
   // Fetch balances + USD prices when account or network changes (`[C2]` preserves last-known
   // balance for the SAME account/network on transient RPC 503 instead of silently overwriting with 0!)
-  const refreshBalances = useCallback(async () => {
-    if (!activeAccount) return;
-    const scope = `${activeAccount.id}:${activeNetwork.key}`;
-    const seq = ++balanceFetchSeqRef.current;
-    setLoadingBal(true);
-    try {
-      const [balRes, priceMap] = await Promise.all([
-        fetchAllTokenBalances(
-          activeNetwork,
-          activeTokens,
-          activeAccount.evmAddress,
-          activeAccount.fortitude
-        ),
-        fetchSpotUsdPrices(activeTokens.map((t) => t.llamaPriceKey ?? "")),
-      ]);
-      // Ignore stale responses if the user switched accounts or networks mid-flight
-      if (seq !== balanceFetchSeqRef.current) return;
-      setBalances((prev) => {
-        const sameScope = balancesScope === scope;
-        const next: Record<string, bigint> = {};
-        for (const tok of activeTokens) {
-          if (sameScope && balRes.errors[tok.address] && tok.address in prev) {
-            next[tok.address] = prev[tok.address];
-          } else {
-            next[tok.address] = balRes.balances[tok.address] ?? 0n;
+  const refreshBalances = useCallback(
+    async (options?: { silent?: boolean }) => {
+      if (!activeAccount) return;
+      const scope = `${activeAccount.id}:${activeNetwork.key}`;
+      const seq = ++balanceFetchSeqRef.current;
+      const silent = options?.silent === true;
+      if (!silent) setLoadingBal(true);
+      try {
+        const [balRes, priceMap] = await Promise.all([
+          fetchAllTokenBalances(
+            activeNetwork,
+            activeTokens,
+            activeAccount.evmAddress,
+            activeAccount.fortitude
+          ),
+          fetchSpotUsdPrices(activeTokens.map((t) => t.llamaPriceKey ?? "")),
+        ]);
+        // Ignore stale responses if the user switched accounts or networks mid-flight
+        if (seq !== balanceFetchSeqRef.current) return;
+        setBalances((prev) => {
+          const sameScope = balancesScopeRef.current === scope;
+          const next: Record<string, bigint> = {};
+          for (const tok of activeTokens) {
+            if (sameScope && balRes.errors[tok.address] && tok.address in prev) {
+              next[tok.address] = prev[tok.address];
+            } else {
+              next[tok.address] = balRes.balances[tok.address] ?? 0n;
+            }
           }
+          return next;
+        });
+        balancesScopeRef.current = scope;
+        setBalancesScope(scope);
+        const firstErr = Object.values(balRes.errors)[0];
+        if (firstErr && !silent) {
+          flash(`RPC temporarily unavailable (${firstErr}), showing last-known balance`);
         }
-        return next;
-      });
-      setBalancesScope(scope);
-      const firstErr = Object.values(balRes.errors)[0];
-      if (firstErr) {
-        flash(`RPC temporarily unavailable (${firstErr}), showing last-known balance`);
+        setPrices((prev) => ({ ...prev, ...priceMap }));
+      } finally {
+        if (!silent && seq === balanceFetchSeqRef.current) {
+          setLoadingBal(false);
+        }
       }
-      setPrices((prev) => ({ ...prev, ...priceMap }));
-    } finally {
-      if (seq === balanceFetchSeqRef.current) {
-        setLoadingBal(false);
-      }
-    }
-  }, [activeAccount, activeNetwork, activeTokens, balancesScope, flash]);
+    },
+    [activeAccount, activeNetwork, activeTokens, flash]
+  );
 
   const refreshBalancesRef = useRef(refreshBalances);
   refreshBalancesRef.current = refreshBalances;
@@ -996,41 +1005,65 @@ export const App: React.FC = () => {
     void refreshBalances();
   }, [refreshBalances]);
 
-  // Self-healing Fortitude RPC WebSocket head tracker (zero idle HTTP polling):
-  // refreshes balances/notes ONLY when `note_root` or `nullifier_root` actually changes.
-  const hasFortAccount = Boolean(activeAccount?.fortitude);
+  // Self-healing Fortitude RPC WebSocket head tracker with single-flight burst-paced delta sync:
+  // - Uses active JSON-RPC `fort_blockNumber` heartbeat (never spuriously disconnects on 60s empty blocks).
+  // - Pauses while tab is hidden and paces bursts (>= 4s cooldown, single-flight, compact nullifiers).
+  // - Skips full `refreshBalances()`, `/api/prices`, and contract `fort_call` queries on unrelated traffic!
+  const activeFortAccountId = activeAccount?.fortitude ? activeAccount.id : null;
   useEffect(() => {
     if (
       !session ||
-      !hasFortAccount ||
+      !activeFortAccountId ||
       activeNetwork.kind !== "fortitude" ||
       activeNetwork.isComingSoon
     ) {
       return;
     }
-    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+    const expectedScope = `${activeFortAccountId}:${activeNetwork.key}`;
+    const pacer = new FortitudeWsDeltaPacer({
+      initialDebounceMs: 400,
+      minIntervalMs: 4_000,
+      onSync: async (signal) => {
+        if (disposed) return;
+        const liveAcct = activeAccountRef.current;
+        if (!liveAcct?.fortitude || liveAcct.id !== activeFortAccountId) return;
+        const delta = await syncFortitudeWsDelta(activeNetwork, liveAcct.fortitude, {
+          noteRootChanged: signal.noteRootChanged,
+          nullifierRootChanged: signal.nullifierRootChanged,
+          tipHeight: signal.tipHeight > 0 ? signal.tipHeight : undefined,
+        });
+        if (disposed || !delta.fortChanged) return;
+        // Immediately reflect native FORT change without flashing the loading spinner,
+        // then quietly refresh any tracked Fortitude tokens (with 60s cached USD prices).
+        setBalances((prev) =>
+          balancesScopeRef.current === expectedScope
+            ? { ...prev, native: delta.totalBalance }
+            : prev
+        );
+        void refreshBalancesRef.current({ silent: true });
+      },
+    });
     const fortWs = new SelfHealingFortitudeWs({
       rpcUrl: activeNetwork.rpcUrl,
       expectedChainId: activeNetwork.chainId,
-      onStateRootsChanged: () => {
-        if (debounceTimer !== null) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => {
-          debounceTimer = null;
-          void refreshBalancesRef.current();
-        }, 400);
+      onStateRootsChanged: (ev, changes) => {
+        pacer.notify({
+          noteRootChanged: changes.noteRootChanged,
+          nullifierRootChanged: changes.nullifierRootChanged,
+          tipHeight: ev.finalized_height > 0 ? ev.finalized_height : ev.height,
+        });
       },
     });
     fortWs.start();
     return () => {
-      if (debounceTimer !== null) {
-        clearTimeout(debounceTimer);
-        debounceTimer = null;
-      }
+      disposed = true;
+      pacer.dispose();
       fortWs.close();
     };
   }, [
     session?.vaultId,
-    hasFortAccount,
+    activeFortAccountId,
     activeNetwork.key,
     activeNetwork.kind,
     activeNetwork.isComingSoon,

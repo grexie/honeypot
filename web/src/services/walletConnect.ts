@@ -214,7 +214,7 @@ export class SelfHealingRelaySocket {
     if (this.closed || !this.started) return;
     if (this.topics.size === 0 && !this.keepAliveWhenEmpty) return;
     if (this.ws && this.ws.readyState === WS_OPEN) {
-      this.sendPingWithWatchdog(Math.min(this.watchdogMs, 5_000));
+      this.sendPingWithWatchdog(Math.min(this.watchdogMs, 8_000));
     } else {
       this.reconnectAttempt = 0;
       this.forceReconnect();
@@ -226,8 +226,8 @@ export class SelfHealingRelaySocket {
     if (this.docTarget?.visibilityState && this.docTarget.visibilityState !== "visible") return;
     if (this.topics.size === 0 && !this.keepAliveWhenEmpty) return;
     if (this.ws && this.ws.readyState === WS_OPEN) {
-      // Probe immediately to heal silently dead Safari background sockets.
-      this.sendPingWithWatchdog(Math.min(this.watchdogMs, 5_000));
+      // Probe immediately to heal silently dead Safari background sockets (8s budget for cold Wasm wakeup).
+      this.sendPingWithWatchdog(Math.min(this.watchdogMs, 8_000));
     } else {
       this.reconnectAttempt = 0;
       this.forceReconnect();

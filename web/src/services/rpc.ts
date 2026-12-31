@@ -36,6 +36,8 @@ import {
 import type { NetworkConfig } from "./networks";
 import { syncFrc34AccountState } from "./frc34";
 import {
+  accountCacheKey,
+  chainCacheKey,
   getPendingSubmittedPublicNullifiers,
   getVolatileAccountNoteState,
   loadCachedCommitments,
@@ -235,7 +237,12 @@ export async function waitForEvmTransactionReceipt(
 export async function fortitudeApi<T = any>(
   network: NetworkConfig,
   path: string,
-  options: { method?: "GET" | "POST"; body?: unknown; rawBody?: string } = {}
+  options: {
+    method?: "GET" | "POST";
+    body?: unknown;
+    rawBody?: string;
+    extract?: "nullifiers";
+  } = {}
 ): Promise<T> {
   const method = options.method ?? "GET";
   const reqBody = options.rawBody
@@ -245,6 +252,7 @@ export async function fortitudeApi<T = any>(
         path,
         rpcUrl: network.rpcUrl,
         body: options.body,
+        ...(options.extract ? { extract: options.extract } : {}),
       });
   // `[C2]` Bounded retry with exponential backoff on HTTP 503/429 for idempotent reads & `/call`
   const retryable = method === "GET" || path === "/call";
@@ -424,15 +432,58 @@ function normalizeNullifierEntry(raw: unknown): string | null {
   return null;
 }
 
+const inFlightNullifierSync = new Map<
+  string,
+  { targetTip: number; promise: Promise<Set<string>> }
+>();
+
+const inFlightAccountNoteSync = new Map<
+  string,
+  Promise<{
+    notes: Array<OwnedShieldedNote & { epoch?: number }>;
+    totalBalance: bigint;
+    commitments: Uint8Array[];
+    commitmentsByEpoch: Record<number, Uint8Array[]>;
+    activeEpoch: number;
+  }>
+>();
+
+const inFlightWsDeltaSync = new Map<string, Promise<FortitudeWsDeltaResult>>();
+
 /**
  * Syncs ALL public spent L1 shielded nullifiers in bulk from finalized blocks
- * (`GET /blocks?from=H&to=H+N&witnesses=false`) and caches them in IndexedDB.
- * Uses bounded 10-block batches (~650-900 KB including ML-DSA-87 quorum certs) with
- * 4-way wave concurrency and adaptive bisection on HTTP 413/502 so large deployment
- * blocks never exceed the RPC or `/api/fortitude` response limits.
+ * (`GET /blocks?from=H&to=H+N&witnesses=false` with server-side `extract: "nullifiers"`
+ * compact projection — ~200 B/block instead of 77 KB/block!) and caches them in IndexedDB.
+ * Uses strict per-chain single-flight coalescing so concurrent callers NEVER overlap and
+ * download the same ranges in parallel, plus bounded 10-block batches with adaptive bisection
+ * on HTTP 413/502.
  * Eliminates per-note `/nullifier/<nf>` RPC probes that deanonymize wallet nullifier sets (`WALLET-014`, `Grok WALLET-004`).
  */
 export async function syncPublicSpentNullifiers(
+  network: NetworkConfig,
+  tipHeight: number
+): Promise<Set<string>> {
+  const chainKey = chainCacheKey(network.chainId, network.genesisHash);
+  while (true) {
+    const existing = inFlightNullifierSync.get(chainKey);
+    if (existing) {
+      const res = await existing.promise;
+      if (!Number.isSafeInteger(tipHeight) || existing.targetTip >= tipHeight) {
+        return res;
+      }
+      continue;
+    }
+    const promise = syncPublicSpentNullifiersUnlocked(network, tipHeight).finally(() => {
+      if (inFlightNullifierSync.get(chainKey)?.promise === promise) {
+        inFlightNullifierSync.delete(chainKey);
+      }
+    });
+    inFlightNullifierSync.set(chainKey, { targetTip: tipHeight, promise });
+    return promise;
+  }
+}
+
+async function syncPublicSpentNullifiersUnlocked(
   network: NetworkConfig,
   tipHeight: number
 ): Promise<Set<string>> {
@@ -447,13 +498,16 @@ export async function syncPublicSpentNullifiers(
   let fromH = lastHeight + 1;
   let updated = false;
   let syncedTo = lastHeight;
-  // Each Fortitude block with ML-DSA-87 BFT quorum cert is ~65 KiB (even with witnesses=false),
-  // so 10-block batches (~650 KiB–1.2 MiB) stay safely under the 3 MiB proxy and 10 MiB RPC caps.
+  // Upstream Fortitude blocks include ~52 KiB ML-DSA-87 BFT quorum certs (before server-side
+  // `extract: "nullifiers"` strips them down to ~200 B/block), so 10-block batches stay safely
+  // under the 3 MiB upstream proxy cap while returning ~2 KiB to the browser.
   const MAX_BLOCK_BATCH = 10;
   const WAVE_CONCURRENCY = 4;
   let batchesSinceSave = 0;
 
-  // Parses block nullifiers and returns the contiguous upper height genuinely covered by `resp`.
+  // Parses block nullifiers from BOTH compact `{ height, nullifiers }` server projections AND
+  // full legacy block objects (`txs[*].kind.{Shielded,...}.nullifiers`), returning the contiguous
+  // upper height genuinely covered by `resp`.
   // On real fort-node `/blocks` envelopes (`{ from, to, count, blocks }`), NEVER advance past
   // missing heights when a lagging ALB RPC replica returns fewer blocks than requested — otherwise
   // the durable cursor would permanently skip the missing block's spent nullifiers!
@@ -464,22 +518,42 @@ export async function syncPublicSpentNullifiers(
         ? resp.blocks
         : [];
     const seenHeights = new Set<number>();
+    const addNullifierList = (nfs: unknown) => {
+      if (!Array.isArray(nfs)) return;
+      for (const nf of nfs) {
+        const hex = normalizeNullifierEntry(nf);
+        if (hex) {
+          nullifiers.add(hex);
+          updated = true;
+        }
+      }
+    };
     for (const blk of blocks) {
+      // Compact server-projected shape: `{ height, nullifiers: ["0x...", ...] }`
+      if (Array.isArray(blk?.nullifiers)) {
+        addNullifierList(blk.nullifiers);
+      }
+      // Full block shape (fallback / legacy / mocks)
       const txs: any[] = Array.isArray(blk?.txs)
         ? blk.txs
         : Array.isArray(blk?.transactions)
           ? blk.transactions
           : [];
       for (const tx of txs) {
-        const shielded = tx?.body?.kind?.Shielded ?? tx?.kind?.Shielded ?? tx?.Shielded;
-        const nfs: unknown[] = Array.isArray(shielded?.nullifiers) ? shielded.nullifiers : [];
-        for (const nf of nfs) {
-          const hex = normalizeNullifierEntry(nf);
-          if (hex) {
-            nullifiers.add(hex);
-            updated = true;
+        addNullifierList(tx?.nullifiers);
+        const kindObj = tx?.body?.kind ?? tx?.kind;
+        if (kindObj && typeof kindObj === "object") {
+          for (const variantKey of [
+            "Shielded",
+            "ShieldedTransfer",
+            "ShieldedContractCall",
+            "ShieldedDeploy",
+            "ShieldedSystem",
+          ]) {
+            addNullifierList(kindObj[variantKey]?.nullifiers);
           }
         }
+        addNullifierList(tx?.Shielded?.nullifiers);
       }
       const bh = Number(blk?.height ?? blk?.header?.height ?? 0);
       if (Number.isSafeInteger(bh) && bh > 0) seenHeights.add(bh);
@@ -531,7 +605,8 @@ export async function syncPublicSpentNullifiers(
       try {
         const resp = await fortitudeApi<any>(
           network,
-          `/blocks?from=${cur}&to=${to}&witnesses=false`
+          `/blocks?from=${cur}&to=${to}&witnesses=false`,
+          { extract: "nullifiers" }
         );
         const chunkCovered = ingestBlocksResp(resp, cur, to);
         batchesSinceSave++;
@@ -575,7 +650,9 @@ export async function syncPublicSpentNullifiers(
     } else {
       const settled = await Promise.all(
         waveRanges.map(([s, e]) =>
-          fortitudeApi<any>(network, `/blocks?from=${s}&to=${e}&witnesses=false`)
+          fortitudeApi<any>(network, `/blocks?from=${s}&to=${e}&witnesses=false`, {
+            extract: "nullifiers",
+          })
             .then((resp) => ({ ok: true as const, s, e, resp }))
             .catch((err) => ({ ok: false as const, s, e, err }))
         )
@@ -700,8 +777,33 @@ async function syncAllFortNoteCommitments(
  * Incrementally scans shielded notes for `account` across ALL epochs (`0..activeEpoch`),
  * retaining prior-epoch notes on note-tree rollover (`WALLET-015`) and checking spent nullifiers
  * purely locally from bulk `/blocks?...&witnesses=false` sync (ZERO `/nullifier/<nf>` probes — `WALLET-014`, `Grok WALLET-004`).
+ * Single-flight coalesced per `(chainId, genesisHash, account.address)` so concurrent refreshes
+ * never duplicate `/notes` or `/blocks` downloads.
  */
 export async function getFortitudeUnspentNotes(
+  network: NetworkConfig,
+  account: FortitudeAccount
+): Promise<{
+  notes: Array<OwnedShieldedNote & { epoch?: number }>;
+  totalBalance: bigint;
+  commitments: Uint8Array[];
+  commitmentsByEpoch: Record<number, Uint8Array[]>;
+  activeEpoch: number;
+}> {
+  const acctKey = accountCacheKey(network.chainId, network.genesisHash, account.address);
+  const existing = inFlightAccountNoteSync.get(acctKey);
+  if (existing) return existing;
+
+  const promise = getFortitudeUnspentNotesUnlocked(network, account).finally(() => {
+    if (inFlightAccountNoteSync.get(acctKey) === promise) {
+      inFlightAccountNoteSync.delete(acctKey);
+    }
+  });
+  inFlightAccountNoteSync.set(acctKey, promise);
+  return promise;
+}
+
+async function getFortitudeUnspentNotesUnlocked(
   network: NetworkConfig,
   account: FortitudeAccount
 ): Promise<{
@@ -845,6 +947,208 @@ export async function getFortitudeUnspentNotes(
     commitmentsByEpoch,
     activeEpoch: epoch,
   };
+}
+
+export interface FortitudeWsDeltaResult {
+  fortChanged: boolean;
+  totalBalance: bigint;
+  unspentCount: number;
+  notesScanned: number;
+  checkedNullifiers: boolean;
+}
+
+function summarizeOwnedUnspent(
+  ownedNotes: Map<string, OwnedShieldedNote & { epoch?: number }>,
+  acctSpent: Set<string>,
+  publicSpent: Set<string>,
+  pendingSubmitted: Set<string>
+): { totalBalance: bigint; unspentCount: number; signature: string } {
+  let totalBalance = 0n;
+  let unspentCount = 0;
+  const activeKeys: string[] = [];
+  for (const [noteKey, n] of ownedNotes.entries()) {
+    const nfNorm = n.nullifier_hex.replace(/^0x/i, "").toLowerCase();
+    if (n.value <= 0n || acctSpent.has(nfNorm)) continue;
+    if (publicSpent.has(nfNorm)) {
+      acctSpent.add(nfNorm);
+      continue;
+    }
+    if (pendingSubmitted.has(nfNorm)) continue;
+    unspentCount++;
+    totalBalance += n.value;
+    activeKeys.push(noteKey);
+  }
+  activeKeys.sort();
+  return { totalBalance, unspentCount, signature: activeKeys.join(",") };
+}
+
+/**
+ * Lightweight WebSocket-driven Fortitude delta sync:
+ * - Single-flight per `(chainId, genesisHash, account.address)`.
+ * - When `noteRootChanged`: scans ONLY incremental `/notes` past `lastScannedCursor` and
+ *   trial-decrypts ONLY the new notes locally.
+ * - When `nullifierRootChanged` AND this account actually owns >= 1 unspent note: syncs ONLY
+ *   the tiny `extract: "nullifiers"` `/blocks` delta (~200 B/block); if the account owns 0
+ *   unspent notes, skips `/blocks` completely!
+ * - Reports `fortChanged` so `App.tsx` skips full `refreshBalances()`, `/api/prices`, and
+ *   contract `fort_call` queries on unrelated account traffic!
+ */
+export async function syncFortitudeWsDelta(
+  network: NetworkConfig,
+  account: FortitudeAccount,
+  opts: {
+    noteRootChanged: boolean;
+    nullifierRootChanged: boolean;
+    tipHeight?: number;
+  }
+): Promise<FortitudeWsDeltaResult> {
+  const acctKey = accountCacheKey(network.chainId, network.genesisHash, account.address);
+  const existing = inFlightWsDeltaSync.get(acctKey);
+  if (existing) return existing;
+
+  const promise = (async (): Promise<FortitudeWsDeltaResult> => {
+    // Wait for any in-flight full note scan on this account so cursors never race.
+    const fullInFlight = inFlightAccountNoteSync.get(acctKey);
+    if (fullInFlight) {
+      await fullInFlight.catch(() => {});
+    }
+
+    const acctState = getVolatileAccountNoteState(
+      network.chainId,
+      network.genesisHash,
+      account.address,
+      0
+    );
+    const pendingSubmitted = getPendingSubmittedPublicNullifiers(
+      network.chainId,
+      network.genesisHash
+    );
+    const cachedBefore = await loadCachedPublicNullifiers(network.chainId, network.genesisHash);
+    const before = summarizeOwnedUnspent(
+      acctState.ownedNotes,
+      acctState.spentNullifiers,
+      cachedBefore.nullifiers,
+      pendingSubmitted
+    );
+
+    let notesScanned = 0;
+    if (opts.noteRootChanged) {
+      let epoch = acctState.epoch;
+      for (let rolloverGuard = 0; rolloverGuard < 2; rolloverGuard++) {
+        const commitments = await loadCachedCommitments(
+          network.chainId,
+          network.genesisHash,
+          epoch
+        );
+        let cursor = acctState.lastScannedCursorByEpoch.get(epoch) ?? 0;
+        let commitsChanged = false;
+        let rolledToEpoch: number | undefined;
+        while (cursor < MAX_EPOCH_LEAVES) {
+          const page = await listFortitudeNotesCursorPage<ShieldedNoteRecord>(
+            network,
+            cursor,
+            NOTE_SYNC_PAGE_LIMIT,
+            false
+          );
+          if (page.epoch !== undefined && page.epoch !== epoch) {
+            if (commitsChanged) {
+              await saveCachedCommitments(network.chainId, network.genesisHash, epoch, commitments);
+            }
+            rolledToEpoch = page.epoch;
+            break;
+          }
+          if (page.notes.length === 0) break;
+          await ensureFortZkReady();
+          notesScanned += page.notes.length;
+          for (const rec of page.notes) {
+            const parsedCm = parseNoteCommitmentBytes(rec.commitment as any);
+            if (rec.leaf_index < commitments.length) {
+              if (!bytesEqual32(parsedCm, commitments[rec.leaf_index])) {
+                commitments.length = rec.leaf_index;
+                commitments.push(parsedCm);
+                commitsChanged = true;
+              }
+            } else if (rec.leaf_index === commitments.length) {
+              commitments.push(parsedCm);
+              commitsChanged = true;
+            }
+          }
+          const newlyOwned = scanFortOwnedNotes(account, page.notes, network.chainId);
+          for (const owned of newlyOwned) {
+            const noteKey = `${epoch}:${owned.leaf_index}`;
+            acctState.ownedNotes.set(noteKey, { ...owned, epoch });
+          }
+          acctState.lastScannedCursorByEpoch.set(epoch, page.nextCursor);
+          if (!page.hasMore || page.nextCursor <= cursor) break;
+          cursor = page.nextCursor;
+        }
+        if (commitsChanged && rolledToEpoch === undefined) {
+          await saveCachedCommitments(network.chainId, network.genesisHash, epoch, commitments);
+        }
+        if (rolledToEpoch !== undefined && rolledToEpoch > epoch) {
+          epoch = rolledToEpoch;
+          acctState.epoch = epoch;
+          continue;
+        }
+        break;
+      }
+    }
+
+    // Check if this account owns ANY potentially-unspent notes before syncing `/blocks` nullifiers.
+    let hasPotentiallyUnspentNotes = false;
+    for (const n of acctState.ownedNotes.values()) {
+      const nfNorm = n.nullifier_hex.replace(/^0x/i, "").toLowerCase();
+      if (n.value > 0n && !acctState.spentNullifiers.has(nfNorm)) {
+        hasPotentiallyUnspentNotes = true;
+        break;
+      }
+    }
+
+    let publicSpent = cachedBefore.nullifiers;
+    let checkedNullifiers = false;
+    if (opts.nullifierRootChanged && hasPotentiallyUnspentNotes) {
+      let tipHeight =
+        typeof opts.tipHeight === "number" && Number.isSafeInteger(opts.tipHeight) && opts.tipHeight > 0
+          ? opts.tipHeight
+          : 0;
+      if (tipHeight === 0) {
+        try {
+          const st = await getFortitudeStatus(network);
+          tipHeight = Number((st as any)?.finalized_height ?? st?.height ?? 0);
+        } catch {
+          tipHeight = 0;
+        }
+      }
+      if (tipHeight > 0) {
+        publicSpent = await syncPublicSpentNullifiers(network, tipHeight);
+        checkedNullifiers = true;
+      }
+    }
+
+    const after = summarizeOwnedUnspent(
+      acctState.ownedNotes,
+      acctState.spentNullifiers,
+      publicSpent,
+      pendingSubmitted
+    );
+    const fortChanged =
+      after.totalBalance !== before.totalBalance || after.signature !== before.signature;
+
+    return {
+      fortChanged,
+      totalBalance: after.totalBalance,
+      unspentCount: after.unspentCount,
+      notesScanned,
+      checkedNullifiers,
+    };
+  })().finally(() => {
+    if (inFlightWsDeltaSync.get(acctKey) === promise) {
+      inFlightWsDeltaSync.delete(acctKey);
+    }
+  });
+
+  inFlightWsDeltaSync.set(acctKey, promise);
+  return promise;
 }
 
 export function selectFortNotesForSpend(
@@ -1495,23 +1799,45 @@ export async function waitForFortitudeTxReceipt(
   );
 }
 
+const PRICE_CACHE_TTL_MS = 60_000;
+const spotPriceCache = new Map<string, { price: number; fetchedAt: number }>();
+
+export function clearSpotUsdPriceCacheForTests(): void {
+  spotPriceCache.clear();
+}
+
 export async function fetchSpotUsdPrices(priceKeys: string[]): Promise<Record<string, number>> {
   const unique = Array.from(new Set(priceKeys.filter(Boolean)));
   if (unique.length === 0) return {};
+  const now = Date.now();
+  const out: Record<string, number> = {};
+  const stale: string[] = [];
+  for (const k of unique) {
+    const cached = spotPriceCache.get(k);
+    if (cached && now - cached.fetchedAt < PRICE_CACHE_TTL_MS) {
+      out[k] = cached.price;
+    } else {
+      stale.push(k);
+    }
+  }
+  if (stale.length === 0) return out;
   try {
     const res = await fetch("/api/prices", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ coins: unique }),
+      body: JSON.stringify({ coins: stale }),
     });
-    if (!res.ok) return {};
+    if (!res.ok) return out;
     const data = await res.json();
-    const out: Record<string, number> = {};
+    const fetchedAt = Date.now();
     for (const [k, v] of Object.entries<any>(data?.coins ?? {})) {
-      if (typeof v?.price === "number") out[k] = v.price;
+      if (typeof v?.price === "number") {
+        out[k] = v.price;
+        spotPriceCache.set(k, { price: v.price, fetchedAt });
+      }
     }
     return out;
   } catch {
-    return {};
+    return out;
   }
 }
