@@ -23,6 +23,7 @@ export interface VerifiedContractCircuits {
   bytecode: Uint8Array | null;
   contractName: string | null;
   forcVersion: string | null;
+  forcDigest?: string | null;
   abi: Fip4ContractAbi | null;
   circuits: CompiledForlicaCircuitJson[];
   fetchedAtMs: number;
@@ -39,37 +40,101 @@ export interface ResolvedCircuit {
 }
 
 /**
- * Strictly pinned canonical verifier IDs (`forc 0.8.7`+ / Protocol V15 `FTL2ST02`) for typed wallet
- * actions that touch the wallet's global `spendSk` or wallet-derived claim secrets (`Grok WALLET-001`).
- * Typed actions MUST NEVER run against arbitrary untrusted remote circuit verifier IDs.
+ * Strictly pinned canonical verifier IDs (`libfortitude v0.9.0` / Protocol V17 `FTL2ST02`) for typed wallet
+ * actions that touch the wallet's global `spendSk` or wallet-derived claim secrets (`Codex WALLET-01`, `Grok WALLET-001`).
+ * Typed actions MUST NEVER run against arbitrary untrusted remote circuit verifier IDs or unscoped legacy IDs.
  */
 export const PINNED_TYPED_ACTION_VERIFIER_IDS: Readonly<Record<string, ReadonlySet<string>>> =
   Object.freeze({
     consumeScopedPermitAndCall: new Set([
-      "8cf64c3b1ad09df90ac7e55e9cb7eca5d10cf1e3f406c3c333348000d7e1c46e",
+      "df8b8b20cd59446f06ddcae64b9bac1f2b1ff9162fff806e93aab2b2b63c03c0",
     ]),
     shieldedTransfer: new Set([
-      "87ed3c145e8e458452229549b846f34f585fdec211dddc4d011df247b5cd3bcb",
+      "af2785cf7818af538b0f6ae4e92ed4fb3acdcb84b3327af3d9a94ff5b90cbb53",
     ]),
     shieldedMint: new Set([
-      "a11d0570203455369ca94e288b3672a473ef3e6f9023eaac2b90022a07327455",
+      "0488b8356f361c41e3aeaab5c44ea69298f1513f63d46f517a26e5c6e2c8a6c9",
+    ]),
+    shieldedBurn: new Set([
+      "ef739cba03a7527ebbf64ac42ab1a4a0edc202e172cf0a1c7b5ac558ca97ad7e",
     ]),
     shieldedFaucet: new Set([
-      "5b9d453d9467f88d6c50a1ded0aaf0db75b35f59bd569791ccfc0ffb0e8d7fe3",
+      "5e4fb6dec2f80986f04ae1a612034f07bb4150e12389651cde57e2586ca49331",
     ]),
     shieldedDepositToEscrow: new Set([
-      "e30a07f3326124dc3f3fb3ba23b523270378d2e6d236691ee9998abdda32a652",
+      "8995527e1d9f32093504f7ffbd968665ce10841ceffc850b8c848535ae8bec62",
     ]),
     shieldedClaimFromEscrow: new Set([
-      "177473f99e7ed831cf4ea4d5c3d39f1b6b056ed79f5b0cffe2e25f03582ecdb3",
+      "75a658b6c002dfced1a5cd642c15e63b0babbf3809ac2db8ef349493aceecb75",
     ]),
     shieldedClaimToNote: new Set([
-      "8284a617be9a36f29e1f9791c61e663a2a7aa57ac336af71b691f4f74fe55acf",
+      "b1d761985e28afd8413d76f2e4395ccfbffd2cf7cb23a577e5cd40a2c20a6f82",
     ]),
     shieldedWithdraw: new Set([
-      "f05077ef6c3b340f1406e35ee7ec2c4c6ba53cf48830886e783f90dab930a0f3",
+      "410068eb61259ebb40d6942c2a72ce7439cff659a916faedfc4f046801982289",
     ]),
   });
+
+export interface LegacyScopedCircuitTuple {
+  readonly functionName: string;
+  readonly chainId: number;
+  readonly genesisHash: string;
+  readonly codeHash: string;
+  readonly forcDigest: string;
+  readonly statementVersion: 2;
+  readonly verifierId: string;
+}
+
+/**
+ * Explicit registry for legacy circuit tuples, scoped unconditionally by the full 6-tuple
+ * `(chainId, genesisHash, codeHash, forcDigest, statementVersion, verifierId)` (`Codex WALLET-01`).
+ * Empty by default for v0.9.0 so unscoped legacy verifier IDs are cleanly rejected.
+ */
+export const LEGACY_SCOPED_CIRCUIT_TUPLES: readonly LegacyScopedCircuitTuple[] = Object.freeze([]);
+
+const LEGACY_V0811_VERIFIER_IDS: ReadonlySet<string> = new Set([
+  "8cf64c3b1ad09df90ac7e55e9cb7eca5d10cf1e3f406c3c333348000d7e1c46e",
+  "87ed3c145e8e458452229549b846f34f585fdec211dddc4d011df247b5cd3bcb",
+  "a11d0570203455369ca94e288b3672a473ef3e6f9023eaac2b90022a07327455",
+  "5b9d453d9467f88d6c50a1ded0aaf0db75b35f59bd569791ccfc0ffb0e8d7fe3",
+  "e30a07f3326124dc3f3fb3ba23b523270378d2e6d236691ee9998abdda32a652",
+  "177473f99e7ed831cf4ea4d5c3d39f1b6b056ed79f5b0cffe2e25f03582ecdb3",
+  "8284a617be9a36f29e1f9791c61e663a2a7aa57ac336af71b691f4f74fe55acf",
+  "f05077ef6c3b340f1406e35ee7ec2c4c6ba53cf48830886e783f90dab930a0f3",
+]);
+
+export function matchesLegacyScopedCircuitTuple(
+  tuple: LegacyScopedCircuitTuple,
+  candidate: {
+    functionName: string;
+    chainId: number;
+    genesisHash?: string | null;
+    codeHash?: string | null;
+    forcDigest?: string | null;
+    statementVersion: 2;
+    verifierId: string;
+  }
+): boolean {
+  const normGenesis = normalizeHex64(candidate.genesisHash);
+  const normCode = normalizeHex64(candidate.codeHash);
+  const normForc = normalizeHex64(candidate.forcDigest);
+  const normVid = normalizeHex64(candidate.verifierId);
+  const tupleGenesis = normalizeHex64(tuple.genesisHash);
+  const tupleCode = normalizeHex64(tuple.codeHash);
+  const tupleForc = normalizeHex64(tuple.forcDigest);
+  const tupleVid = normalizeHex64(tuple.verifierId);
+  if (!normGenesis || !normCode || !normForc || !normVid) return false;
+  if (!tupleGenesis || !tupleCode || !tupleForc || !tupleVid) return false;
+  return (
+    tuple.functionName === candidate.functionName &&
+    tuple.chainId === candidate.chainId &&
+    tupleGenesis === normGenesis &&
+    tupleCode === normCode &&
+    tupleForc === normForc &&
+    tuple.statementVersion === candidate.statementVersion &&
+    tupleVid === normVid
+  );
+}
 
 const ASCII_FTL2ST02 = new TextEncoder().encode("FTL2ST02");
 const ASCII_FTL2ST01 = new TextEncoder().encode("FTL2ST01");
@@ -307,6 +372,8 @@ export async function fetchVerifiedContractCircuits(
           ? data.abi.contract
           : null,
     forcVersion: typeof data.forc_version === "string" ? data.forc_version : null,
+    forcDigest:
+      normalizeHex64(data.forc_digest) ?? normalizeHex64(data.forc_digest_hex) ?? null,
     abi: parsedAbi,
     circuits,
     fetchedAtMs: Date.now(),
@@ -334,7 +401,10 @@ export async function resolveVerifiedCircuit(
   functionName: string,
   bundledFallback?: readonly CompiledForlicaCircuitJson[],
   requireVerified = false,
-  opts?: { allowedVerifierIds?: ReadonlySet<string> | readonly string[] }
+  opts?: {
+    allowedVerifierIds?: ReadonlySet<string> | readonly string[];
+    legacyTuples?: readonly LegacyScopedCircuitTuple[];
+  }
 ): Promise<ResolvedCircuit> {
   const verified = await fetchVerifiedContractCircuits(network, contractAddr);
   const bundledMatch = bundledFallback?.find(
@@ -351,15 +421,45 @@ export async function resolveVerifiedCircuit(
           .filter((id): id is string => Boolean(id))
       )
     : null;
+  const legacyTuples = opts?.legacyTuples ?? LEGACY_SCOPED_CIRCUIT_TUPLES;
 
-  const assertVerifierAllowed = (verifierIdHex: string, sourceLabel: string) => {
+  const assertVerifierAllowed = (
+    circuit: CompiledForlicaCircuitJson,
+    sourceLabel: string
+  ) => {
     if (!allowedSet) return;
+    const verifierIdHex = circuit.verifier_id_hex;
     const norm = normalizeHex64(verifierIdHex);
-    if (!norm || !allowedSet.has(norm)) {
+    if (norm && allowedSet.has(norm)) return;
+
+    if (norm && legacyTuples.length > 0 && verified) {
+      const circuitForcDigest =
+        normalizeHex64((circuit as any).forc_digest_hex ?? (circuit as any).forc_digest) ??
+        verified.forcDigest ??
+        null;
+      const matchedLegacy = legacyTuples.some((t) =>
+        matchesLegacyScopedCircuitTuple(t, {
+          functionName,
+          chainId: network.chainId,
+          genesisHash: network.genesisHash,
+          codeHash: verified.codeHash,
+          forcDigest: circuitForcDigest,
+          statementVersion,
+          verifierId: norm,
+        })
+      );
+      if (matchedLegacy) return;
+    }
+
+    if (norm && LEGACY_V0811_VERIFIER_IDS.has(norm)) {
       throw new Error(
-        `Security block: ${sourceLabel} circuit verifier_id (${verifierIdHex}) for ${contractAddr}::${functionName} is not in Honeypot's pinned allowlist for this typed action.`
+        `Compatibility error: ${sourceLabel} circuit verifier_id (${verifierIdHex}) for ${contractAddr}::${functionName} is a legacy v0.8.11 verifier ID incompatible with v0.9.0 and lacks an explicit scoped (chain, genesis, codeHash, forcDigest, statementVersion, verifierId) exception.`
       );
     }
+
+    throw new Error(
+      `Security block / compatibility error: ${sourceLabel} circuit verifier_id (${verifierIdHex}) for ${contractAddr}::${functionName} is not in Honeypot's pinned allowlist for this v0.9.0 typed action.`
+    );
   };
 
   // 1. Prefer bundled pinned circuit whenever its verifier_id is directly committed in live bytecode!
@@ -368,7 +468,7 @@ export async function resolveVerifiedCircuit(
     verified?.bytecode &&
     isVerifierIdCommittedInBytecode(verified.bytecode, bundledMatch.verifier_id_hex)
   ) {
-    assertVerifierAllowed(bundledMatch.verifier_id_hex, "bundled");
+    assertVerifierAllowed(bundledMatch, "bundled");
     return {
       circuit: bundledMatch,
       source: "bundled",
@@ -385,7 +485,7 @@ export async function resolveVerifiedCircuit(
       (c) => c.function_name === functionName || c.selector === functionName
     );
     if (match) {
-      assertVerifierAllowed(match.verifier_id_hex, "remote");
+      assertVerifierAllowed(match, "remote");
       return {
         circuit: match,
         source: "fortscan-verified",
@@ -399,7 +499,7 @@ export async function resolveVerifiedCircuit(
 
   // 3. Offline / unverified standard bundled fallback (only when `!requireVerified`)
   if (!requireVerified && bundledMatch) {
-    assertVerifierAllowed(bundledMatch.verifier_id_hex, "bundled");
+    assertVerifierAllowed(bundledMatch, "bundled");
     return {
       circuit: bundledMatch,
       source: "bundled",

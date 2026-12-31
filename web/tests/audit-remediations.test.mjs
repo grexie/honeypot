@@ -77,11 +77,17 @@ function jsonResp(obj, status = 200) {
   });
 }
 
-function buildEncryptedL1Note(account, valueBigInt, assetIdBytes, blindingBytes, memoText = "") {
+function buildEncryptedL1Note(
+  account,
+  valueBigInt,
+  assetIdBytes,
+  blindingBytes,
+  memoText = "",
+  chainId = undefined
+) {
   const { cipherText: kemCt, sharedSecret } = ml_kem1024.encapsulate(account.viewingEk);
   const te = new TextEncoder();
   const algByte = Uint8Array.of(2);
-  const etag = sha3_256(Buffer.concat([te.encode("fort:etag:v3:"), algByte, sharedSecret, kemCt])).subarray(0, 4);
   const pt = new Uint8Array(144);
   let v = valueBigInt;
   for (let i = 0; i < 16; i++) {
@@ -93,14 +99,36 @@ function buildEncryptedL1Note(account, valueBigInt, assetIdBytes, blindingBytes,
   const memoBytes = te.encode(memoText).subarray(0, 64);
   pt.set(memoBytes, 80);
 
-  const ks = shake256(Buffer.concat([te.encode("fort:enc:v3:"), algByte, sharedSecret, kemCt]), { dkLen: 144 });
-  const ct = new Uint8Array(144);
-  for (let i = 0; i < 144; i++) ct[i] = pt[i] ^ ks[i];
-  const mac = sha3_256(Buffer.concat([te.encode("fort:mac:v3:"), algByte, sharedSecret, kemCt, ct]));
-
   const spendPk = libFort.zkDeriveSpendPk(account.spendKey);
   const stealthPkHash = libFort.zkDeriveStealthPkHash(spendPk, sharedSecret, blindingBytes);
   const commitment = libFort.zkNoteCommitment(valueBigInt, stealthPkHash, assetIdBytes, blindingBytes);
+
+  let etag;
+  let ks;
+  let mac;
+  let ct;
+  if (chainId !== undefined) {
+    const cid = new Uint8Array(8);
+    new DataView(cid.buffer).setBigUint64(0, BigInt(chainId), true);
+    etag = sha3_256(
+      Buffer.concat([te.encode("fort:etag:v4:"), algByte, sharedSecret, cid, commitment, kemCt])
+    ).subarray(0, 4);
+    ks = shake256(
+      Buffer.concat([te.encode("fort:enc:v4:"), algByte, sharedSecret, cid, commitment, kemCt]),
+      { dkLen: 144 }
+    );
+    ct = new Uint8Array(144);
+    for (let i = 0; i < 144; i++) ct[i] = pt[i] ^ ks[i];
+    mac = sha3_256(
+      Buffer.concat([te.encode("fort:mac:v4:"), algByte, sharedSecret, cid, commitment, kemCt, ct])
+    );
+  } else {
+    etag = sha3_256(Buffer.concat([te.encode("fort:etag:v3:"), algByte, sharedSecret, kemCt])).subarray(0, 4);
+    ks = shake256(Buffer.concat([te.encode("fort:enc:v3:"), algByte, sharedSecret, kemCt]), { dkLen: 144 });
+    ct = new Uint8Array(144);
+    for (let i = 0; i < 144; i++) ct[i] = pt[i] ^ ks[i];
+    mac = sha3_256(Buffer.concat([te.encode("fort:mac:v3:"), algByte, sharedSecret, kemCt, ct]));
+  }
 
   return {
     commitment,
@@ -756,12 +784,12 @@ test("WALLET-014 / WALLET-017: syncFrc34AccountState issues ZERO isNullified cal
 });
 
 // =========================================================================
-// WALLET-016: Hybrid Post-Quantum X25519 + ML-KEM-768 WalletConnect E2E
+// WALLET-016 / PQ-008: Hybrid Post-Quantum X25519 + ML-KEM-1024 WalletConnect E2E
 // =========================================================================
-test("WALLET-016: Hybrid X25519 + ML-KEM-768 handshake derives identical session keys and mixes PQ secret", async () => {
+test("WALLET-016 / PQ-008: Hybrid X25519 + ML-KEM-1024 handshake derives identical session keys and binds transcript", async () => {
   const dappX = wcCrypto.generateX25519Keypair();
   const walletX = wcCrypto.generateX25519Keypair();
-  const dappPq = wcCrypto.generateMlKem768Keypair();
+  const dappPq = wcCrypto.generateMlKem1024Keypair();
 
   const walletRes = await wcCrypto.deriveHybridSessionKeyAsWallet(
     walletX.privateKeyHex,
@@ -772,11 +800,12 @@ test("WALLET-016: Hybrid X25519 + ML-KEM-768 handshake derives identical session
     dappX.privateKeyHex,
     walletX.publicKeyHex,
     dappPq.secretKeyHex,
-    walletRes.mlKemCiphertextHex
+    walletRes.mlKemCiphertextHex,
+    dappPq.publicKeyHex
   );
 
-  assert.equal(walletRes.e2eSuite, "x25519-mlkem768");
-  assert.equal(dappRes.e2eSuite, "x25519-mlkem768");
+  assert.equal(walletRes.e2eSuite, "x25519-mlkem1024");
+  assert.equal(dappRes.e2eSuite, "x25519-mlkem1024");
   assert.equal(walletRes.sessionKeyHex, dappRes.sessionKeyHex);
   assert.equal(walletRes.sessionTopic, dappRes.sessionTopic);
   assert.equal(walletRes.safetyCode, dappRes.safetyCode);
@@ -801,7 +830,8 @@ test("WALLET-016: Hybrid X25519 + ML-KEM-768 handshake derives identical session
     dappX.privateKeyHex,
     walletX.publicKeyHex,
     dappPq.secretKeyHex,
-    tamperedCt
+    tamperedCt,
+    dappPq.publicKeyHex
   );
   assert.notEqual(tamperedRes.sessionKeyHex, walletRes.sessionKeyHex);
 });
@@ -975,7 +1005,14 @@ test("INTERCHAIN-001: validateLifiDiamondCalldata accepts matching swap/bridge a
 // =========================================================================
 test("INTERCHAIN-002: verifyAndBuildAuditReceipt verifies commitment & Merkle root and rejects tampering", async () => {
   const blind = libFort.zkPoseidon2HashBytes(new TextEncoder().encode("audit-blind-1"));
-  const note = buildEncryptedL1Note(FORT_ACCT, 7_777_000n, new Uint8Array(32), blind, "audit-memo");
+  const note = buildEncryptedL1Note(
+    FORT_ACCT,
+    7_777_000n,
+    new Uint8Array(32),
+    blind,
+    "audit-memo",
+    FORT_TESTNET.chainId
+  );
   const merkle = libFort.computeLocalNoteMerklePath([note.commitment], 0);
 
   const bundle = await oracleBridge.verifyAndBuildAuditReceipt({
@@ -1006,7 +1043,7 @@ test("INTERCHAIN-002: verifyAndBuildAuditReceipt verifies commitment & Merkle ro
         commitments: [note.commitment],
         verifiedNoteRoot: merkle.noteRoot,
       }),
-    /does not match wire commitment/i
+    /does not match wire commitment|does not belong to the active Fortitude account/i
   );
 
   // Tampered verifiedNoteRoot MUST be rejected!
@@ -2046,17 +2083,17 @@ test("FortSwap v0.8.7 cross-repo sync: selectors, genesisHash domainSeparator, s
   assert.equal(ds1.length, 32);
   assert.notDeepEqual(ds1, ds2, "domainSeparator must fold genesisHash");
 
-  // 3. Mode 4 & Mode 5 1439-byte callback previews
-  const make1439 = (mode) => {
-    const b = new Uint8Array(1439);
+  // 3. Mode 4 & Mode 5 1918-byte callback previews (105B header + 1813B ML-KEM-1024 FIP-115 envelope)
+  const make1918 = (mode) => {
+    const b = new Uint8Array(1918);
     b[0] = mode;
     b.fill(0xab, 1, 33);
     b[33] = 100; // minOut
     b[65] = 90;  // payout
     return "0x" + libFort.bytesToHex(b);
   };
-  const p4 = l2Prover.decodePermitCallbackPreview(make1439(4), "FortSwapV2Router");
-  const p5 = l2Prover.decodePermitCallbackPreview(make1439(5), "FortSwapV2Router");
+  const p4 = l2Prover.decodePermitCallbackPreview(make1918(4), "FortSwapV2Router");
+  const p5 = l2Prover.decodePermitCallbackPreview(make1918(5), "FortSwapV2Router");
   assert.equal(p4.kind, "v2_swap_for_fort");
   assert.match(p4.summary, /credit tag/i);
   assert.equal(p5.kind, "v2_swap_for_fort");

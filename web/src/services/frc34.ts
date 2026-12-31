@@ -1060,6 +1060,8 @@ export async function buildFrc34ClaimFromEscrowEnvelope(args: {
   claimLabel?: string;
   /** Optional dApp origin for claim_label namespacing (matches B2 `fort_getClaimCommitment`). */
   origin?: string | null;
+  /** Optional WalletConnect session topic binding (`WALLET-002`). */
+  sessionTopic?: string | null;
   /** Internal-only opt-in for redeeming pre-scoped saved claims from the encrypted vault (`WALLET-005` B2). */
   allowInternalPreScoped?: boolean;
   /** Optional 32-byte claim nonce hex; defaults to deterministic seed-recoverable nonce when `claimLabel` is used. */
@@ -1106,12 +1108,17 @@ export async function buildFrc34ClaimFromEscrowEnvelope(args: {
   let claimSecret: Uint8Array | null = null;
   try {
     const domainSep = state.domainSeparator;
+    const claimScope = {
+      chainId: args.chainId,
+      targetContractAddress: args.tokenAddress,
+      sessionTopic: args.sessionTopic ?? null,
+    };
     let scopedLabel: string | null = null;
     if (args.claimLabel && args.claimLabel.trim()) {
       scopedLabel = namespaceClaimLabel(args.claimLabel.trim(), args.origin, {
         allowInternalPreScoped: args.allowInternalPreScoped,
       });
-      claimSecret = deriveWalletClaimSecret(spendSk, scopedLabel);
+      claimSecret = deriveWalletClaimSecret(spendSk, scopedLabel, claimScope);
     } else if (args.claimSecretHex && args.claimSecretHex.trim()) {
       claimSecret = hexToBytes(args.claimSecretHex);
     } else {
@@ -1121,7 +1128,7 @@ export async function buildFrc34ClaimFromEscrowEnvelope(args: {
       args.claimNonceHex && args.claimNonceHex.trim()
         ? hexToBytes(args.claimNonceHex)
         : scopedLabel
-          ? deriveDeterministicClaimNonce(spendSk, domainSep, scopedLabel)
+          ? deriveDeterministicClaimNonce(spendSk, domainSep, scopedLabel, claimScope)
           : (() => {
               throw new Error("claim_nonce_hex is required when using raw claim_secret_hex.");
             })();

@@ -141,10 +141,20 @@ export function buildFortShieldedDeploy(args: {
 
 export type { NoteMerklePath, OwnedShieldedNote, ShieldedNoteRecord, ShieldedTxEnvelope };
 
+export const EXPECTED_FORT_ZK_WASM_SHA256 =
+  "c3e8e5c0ae340cf99ea366555541f94696f9d63b49a30450edbe1288ef3e394b";
+
 let fortZkPromise: Promise<void> | null = null;
 export function ensureFortZkReady(): Promise<void> {
   if (!fortZkPromise) {
-    fortZkPromise = initFortZk(`/fort_zk.wasm?v=${FORT_ZK_WASM_SHA256.slice(0, 12)}`).catch((err) => {
+    if (FORT_ZK_WASM_SHA256.toLowerCase() !== EXPECTED_FORT_ZK_WASM_SHA256) {
+      return Promise.reject(
+        new Error(
+          `libfortitude fort_zk.wasm SHA-256 mismatch: expected ${EXPECTED_FORT_ZK_WASM_SHA256}, got ${FORT_ZK_WASM_SHA256}`
+        )
+      );
+    }
+    fortZkPromise = initFortZk(`/fort_zk.wasm?v=${EXPECTED_FORT_ZK_WASM_SHA256.slice(0, 12)}`).catch((err) => {
       fortZkPromise = null;
       throw err;
     });

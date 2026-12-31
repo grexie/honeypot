@@ -182,7 +182,7 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
 
   return (
     <div className="hp-modal-backdrop" onClick={onClose}>
-      <div className="hp-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+      <div className="hp-modal ph-no-capture" data-pii="true" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="hp-modal-header">
           <div className="hp-modal-title">
             <QrCode size={18} color="var(--honey)" />
@@ -255,6 +255,9 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
 
           {qrUrl && (
             <div
+              className="ph-no-capture"
+              data-pii="true"
+              data-qr="true"
               style={{
                 display: "inline-block",
                 padding: 12,
@@ -267,6 +270,9 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
               <img
                 src={qrUrl}
                 alt="Address QR"
+                className="ph-no-capture"
+                data-pii="true"
+                data-qr="true"
                 width={addrTab === "shielded" ? 240 : 196}
                 height={addrTab === "shielded" ? 240 : 196}
                 style={{ display: "block" }}

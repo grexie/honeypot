@@ -340,7 +340,7 @@ export const SendModal: React.FC<SendModalProps> = ({
 
   return (
     <div className="hp-modal-backdrop" onClick={onClose}>
-      <div className="hp-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="hp-modal ph-no-capture" data-pii="true" onClick={(e) => e.stopPropagation()}>
         <div className="hp-modal-header">
           <div className="hp-modal-title">
             <ArrowUpRight size={18} color="#f5a623" />
@@ -483,6 +483,14 @@ export const SendModal: React.FC<SendModalProps> = ({
                 {network.kind === "fortitude" ? account.fortPath : account.evmPath}
               </span>
             </div>
+          </div>
+
+          <div className="hp-alert" style={{ fontSize: "0.73rem", marginBottom: 10 }}>
+            <strong>RPC Privacy Notice:</strong> RPC requests to{" "}
+            <span className="hp-mono">{network.rpcUrl}</span> reveal network-level request timing
+            and (for public FRC-20 / EVM tokens) your sender address or scoped contract tag to the
+            RPC operator. Shielded FORT and FRC-34 ZK proofs keep transaction amounts, senders, and
+            recipients hidden on-chain.
           </div>
 
           <button className="hp-btn-primary" type="submit" disabled={busy}>

@@ -110,7 +110,7 @@ export const DappPlayground: React.FC = () => {
 
   return (
     <div className="hp-shell">
-      <div className="hp-wallet-card" style={{ maxWidth: 560, padding: 24 }}>
+      <div className="hp-wallet-card ph-no-capture" data-pii="true" style={{ maxWidth: 560, padding: 24 }}>
         <div className="hp-row" style={{ marginBottom: 16 }}>
           <div className="hp-brand">
             <img src="/logo.png" alt="Honeypot" />

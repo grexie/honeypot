@@ -15,6 +15,8 @@ try {
 
   const entryPoints = [
     "src/services/actionIntentParser.ts",
+    "src/services/analytics.ts",
+    "src/services/consoleSanitizer.ts",
     "src/services/l2Prover.ts",
     "src/services/fortswapVault.ts",
     "src/services/frc34.ts",

@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
+import { zkDeriveSpendPk } from "libfortitude";
 import { bytesToHex, hexToBytes, type DerivedWalletAccount } from "../crypto/bip";
 import {
   buildFortShieldedContractCall,
@@ -82,6 +83,7 @@ type PendingConsent =
     }
   | {
       kind: "write_call";
+      accountId: string;
       req: WalletBridgeRequest;
       call: WriteCallRequest;
       assembled: ValidatedWriteCall;
@@ -93,6 +95,7 @@ type PendingConsent =
     }
   | {
       kind: "audit_receipt";
+      accountId: string;
       req: WalletBridgeRequest;
       txHash: string;
       blockHeight: number;
@@ -413,6 +416,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
             ...q,
             {
               kind: "audit_receipt",
+              accountId: acct.id,
               req,
               txHash: String(params.txHash || ""),
               blockHeight: h,
@@ -515,6 +519,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
             ...q,
             {
               kind: "write_call",
+              accountId: acct.id,
               req,
               call,
               assembled,
@@ -568,6 +573,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
 
     let initialized = false;
     const onMessage = (ev: MessageEvent) => {
+      if (initialized || ev.source !== window.opener) return;
       if (ev.origin !== parentOrigin) return;
       if (
         ev.data?.protocol !== FORTSCAN_BRIDGE_PROTOCOL ||
@@ -704,21 +710,28 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
       }
 
       if (currentConsent.kind === "audit_receipt") {
+        const boundAccount = derivedAccounts.find((a) => a.id === currentConsent.accountId);
+        if (!boundAccount?.fortitude || boundAccount.id !== activeAccount.id) {
+          throw new Error(
+            "Security block: active Fortitude account changed since audit receipt request was queued."
+          );
+        }
+        const leafIdx = currentConsent.merklePath?.leafIndex;
+        if (typeof leafIdx !== "number" || !Number.isInteger(leafIdx) || leafIdx < 0) {
+          throw new Error(
+            "Security block: merklePath.leafIndex must be an explicit non-negative integer (outputIndex fallback disabled)."
+          );
+        }
         await onAuthorizeAction("Export shielded audit receipt");
         const net = findFortNetwork(viewSession?.grant.chainId ?? 4314);
         if (!net) {
           throw new Error("Active Fortitude network not configured for audit receipt verification.");
         }
-        // Independently verify note commitment + local Merkle path against quorum-finalized note_root
-        // (supporting both active epoch and retained historical epochs — `INTERCHAIN-002`, `WALLET-015` M2)!
+        await ensureFortZkReady();
         const [{ commitments, commitmentsByEpoch, activeEpoch }, finality] = await Promise.all([
-          getFortitudeUnspentNotes(net, activeAccount.fortitude),
+          getFortitudeUnspentNotes(net, boundAccount.fortitude),
           getFortitudeFinalityLatest(net),
         ]);
-        const leafIdx =
-          typeof currentConsent.merklePath?.leafIndex === "number"
-            ? currentConsent.merklePath.leafIndex
-            : currentConsent.outputIndex;
         const reqRootHex = (currentConsent.merklePath?.rootHex || "").replace(/^0x/i, "").toLowerCase();
         let targetCommitments = commitments;
         let verifiedNoteRoot =
@@ -741,16 +754,23 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
             }
           }
         }
-        const bundle = await verifyAndBuildAuditReceipt({
-          account: activeAccount.fortitude,
-          chainId: net.chainId,
-          txHash: currentConsent.txHash,
-          blockHeight: currentConsent.blockHeight,
-          leafIndex: leafIdx,
-          note: currentConsent.note,
-          commitments: targetCommitments,
-          verifiedNoteRoot,
-        });
+        const spendPk = zkDeriveSpendPk(boundAccount.fortitude.spendKey);
+        let bundle;
+        try {
+          bundle = await verifyAndBuildAuditReceipt({
+            account: { viewingDk: boundAccount.fortitude.viewingDk },
+            spendPk,
+            chainId: net.chainId,
+            txHash: currentConsent.txHash,
+            blockHeight: currentConsent.blockHeight,
+            leafIndex: leafIdx,
+            note: currentConsent.note,
+            commitments: targetCommitments,
+            verifiedNoteRoot,
+          });
+        } finally {
+          spendPk.fill(0);
+        }
         // EXPLORER-006: Download the sensitive single-note audit receipt JSON strictly inside
         // Honeypot's wallet origin so `blindingHex`, `valueBaseUnits`, and `memoUtf8` never
         // cross MessageChannel into explorer JS!
@@ -781,6 +801,12 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
       }
 
       if (currentConsent.kind === "write_call") {
+        const boundAccount = derivedAccounts.find((a) => a.id === currentConsent.accountId);
+        if (!boundAccount?.fortitude || boundAccount.id !== activeAccount.id) {
+          throw new Error(
+            "Security block: active Fortitude account changed since contract write request was queued."
+          );
+        }
         if (currentConsent.simResult && !currentConsent.simResult.ok && !simFailAck) {
           throw new Error("Check the acknowledgement box to proceed despite dry-run simulation failure.");
         }
@@ -803,7 +829,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
         const effectiveGenesis = pinnedGen || statusGen;
         const { notes, commitments, commitmentsByEpoch } = await getFortitudeUnspentNotes(
           net,
-          activeAccount.fortitude
+          boundAccount.fortitude
         );
         const gasLimit = FORT_FRC20_GAS_LIMIT;
         const totalNeeded = currentConsent.feeBaseUnits + currentConsent.attachedBaseUnits;
@@ -817,7 +843,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
         );
         // Sign the COMPLETE verified selector + args calldata (`WALLET-003`)!
         const env = buildFortShieldedContractCall({
-          account: activeAccount.fortitude,
+          account: boundAccount.fortitude,
           spends,
           contractAddress: currentConsent.assembled.contractAddress,
           payload: currentConsent.assembled.fullCalldataBytes,
@@ -849,7 +875,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
               ? formatFortUnits(currentConsent.attachedBaseUnits, 4)
               : "",
           symbol: net.symbol,
-          from: activeAccount.fortitude.address,
+          from: boundAccount.fortitude.address,
           txHash: txHashClean,
         });
         setLastLog(`Submitted shielded contract call (${txHashClean.slice(0, 12)}…).`);
@@ -981,7 +1007,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
         </div>
       </header>
 
-      <main className="hp-main" style={{ padding: "18px 16px 28px" }}>
+      <main className="hp-main ph-no-capture" data-pii="true" style={{ padding: "18px 16px 28px" }}>
         <div style={{ width: "100%", maxWidth: 460, display: "flex", flexDirection: "column", gap: 12 }}>
           {/* Persistent Active Session Revoke Banner */}
           {(viewSession || writeSession) && (

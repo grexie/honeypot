@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { AlertTriangle, Check, ExternalLink, Link2, Lock, ShieldCheck, Trash2, X } from "lucide-react";
 import { bytesToHex, hexToBytes, type DerivedWalletAccount } from "../crypto/bip";
 import { formatTokenBalance } from "../crypto/evm";
@@ -10,6 +10,7 @@ import {
   type NormalizedScopedPermitRequest,
 } from "../services/actionIntentParser";
 import { decodePermitCallbackPreview } from "../services/l2Prover";
+import { fetchVerifiedContractCircuits } from "../services/verifiedCircuits";
 import {
   normalizeShieldedBalanceRequests,
   shieldedBalanceConsentKey,
@@ -59,7 +60,7 @@ export const WalletConnectModal: React.FC<WalletConnectModalProps> = ({
 
   return (
     <div className="hp-modal-backdrop" onClick={onClose}>
-      <div className="hp-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="hp-modal ph-no-capture" data-pii="true" onClick={(e) => e.stopPropagation()}>
         <div className="hp-modal-header">
           <div className="hp-modal-title">
             <Link2 size={18} color="#f5a623" />
@@ -76,9 +77,8 @@ export const WalletConnectModal: React.FC<WalletConnectModalProps> = ({
           <div className="hp-alert" style={{ fontSize: "0.79rem" }}>
             <Lock size={13} style={{ verticalAlign: "middle", marginRight: 6 }} />
             Every WalletConnect session upgrades via{" "}
-            <strong>Hybrid X25519 + ML-KEM-768 (Post-Quantum) + AES-256-GCM</strong> (falling back
-            to X25519 for legacy peers). dApps route transaction confirmations E2E-encrypted
-            directly here.
+            <strong>Hybrid X25519 + ML-KEM-1024 (Post-Quantum) + AES-256-GCM</strong>. dApps route
+            transaction confirmations E2E-encrypted directly here.
           </div>
 
           <form onSubmit={handlePair} style={{ marginBottom: 18 }}>
@@ -138,7 +138,7 @@ export const WalletConnectModal: React.FC<WalletConnectModalProps> = ({
                     <ShieldCheck size={11} /> E2E Code: {s.safetyCode}
                   </span>
                   <span className="hp-badge">
-                    {s.e2eSuite === "x25519-mlkem768" ? "PQ X25519+ML-KEM-768" : "X25519"}
+                    {s.e2eSuite === "x25519-mlkem1024" ? "PQ X25519+ML-KEM-1024" : "X25519"}
                   </span>
                   <span className="hp-muted">{s.chains.length} chains</span>
                 </div>
@@ -192,7 +192,7 @@ export const WcProposalModal: React.FC<WcProposalModalProps> = ({
 
   return (
     <div className="hp-modal-backdrop">
-      <div className="hp-modal">
+      <div className="hp-modal ph-no-capture" data-pii="true">
         <div className="hp-modal-header">
           <div className="hp-modal-title">
             <Link2 size={18} color="#f5a623" />
@@ -500,6 +500,22 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
   const parsedPermit = isFortScopedPermit
     ? tryParseScopedPermitRequest(request.params[0], { defaultSubmit: false })
     : null;
+  const [verifiedPermitSpenderName, setVerifiedPermitSpenderName] = useState<string | null>(null);
+  useEffect(() => {
+    setVerifiedPermitSpenderName(null);
+    if (!isFortScopedPermit || !parsedPermit?.ok || !activeNetwork || activeNetwork.kind !== "fortitude") {
+      return;
+    }
+    let cancelled = false;
+    void fetchVerifiedContractCircuits(activeNetwork, parsedPermit.value.spenderAddress)
+      .then((v) => {
+        if (!cancelled && v?.contractName) setVerifiedPermitSpenderName(v.contractName);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isFortScopedPermit, parsedPermit?.ok, parsedPermit?.ok ? parsedPermit.value.spenderAddress : "", activeNetwork]);
   const parsedL2Action = isFortProveL2
     ? tryParseShieldedL2ActionRequest(request.params[0])
     : null;
@@ -575,7 +591,7 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
 
   return (
     <div className="hp-modal-backdrop">
-      <div className="hp-modal">
+      <div className="hp-modal ph-no-capture" data-pii="true">
         <div className="hp-modal-header">
           <div className="hp-modal-title">
             <ShieldCheck size={18} color="#f5a623" />
@@ -606,9 +622,9 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
           {isEvmSendTx && evmTxObj && (
             <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
               <div className="hp-label">Decoded EVM Transaction Summary</div>
-              <div className="hp-row" style={{ marginBottom: 4 }}>
-                <span className="hp-muted">To</span>
-                <span className="hp-mono" style={{ maxWidth: 230, overflow: "hidden", textOverflow: "ellipsis" }}>
+              <div className="hp-row" style={{ marginBottom: 4, alignItems: "flex-start", gap: 8 }}>
+                <span className="hp-muted" style={{ flexShrink: 0 }}>To</span>
+                <span className="hp-mono" style={{ wordBreak: "break-all", textAlign: "right" }}>
                   {typeof evmTxObj.to === "string" ? evmTxObj.to : "Contract Deployment"}
                 </span>
               </div>
@@ -768,7 +784,7 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
           {isFortScopedPermit && parsedPermit && parsedPermit.ok && (() => {
             const p = parsedPermit.value;
             const cbPreview = p.callbackDataHex
-              ? decodePermitCallbackPreview(p.callbackDataHex)
+              ? decodePermitCallbackPreview(p.callbackDataHex, verifiedPermitSpenderName)
               : null;
             return (
               <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
@@ -778,15 +794,15 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                     {p.description}
                   </div>
                 )}
-                <div className="hp-row" style={{ marginBottom: 4 }}>
-                  <span className="hp-muted">Token</span>
-                  <span className="hp-mono" style={{ maxWidth: 230, overflow: "hidden", textOverflow: "ellipsis" }}>
+                <div className="hp-row" style={{ marginBottom: 4, alignItems: "flex-start", gap: 8 }}>
+                  <span className="hp-muted" style={{ flexShrink: 0 }}>Token</span>
+                  <span className="hp-mono" style={{ wordBreak: "break-all", textAlign: "right" }}>
                     {p.tokenAddress}
                   </span>
                 </div>
-                <div className="hp-row" style={{ marginBottom: 4 }}>
-                  <span className="hp-muted">Spender</span>
-                  <span className="hp-mono" style={{ maxWidth: 230, overflow: "hidden", textOverflow: "ellipsis" }}>
+                <div className="hp-row" style={{ marginBottom: 4, alignItems: "flex-start", gap: 8 }}>
+                  <span className="hp-muted" style={{ flexShrink: 0 }}>Spender</span>
+                  <span className="hp-mono" style={{ wordBreak: "break-all", textAlign: "right" }}>
                     {p.spenderAddress}
                   </span>
                 </div>
@@ -1028,19 +1044,19 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                 ? [
                     ...Object.entries(act.args ?? {}).map(([k, v]): [string, string] => [
                       `arg.${k}`,
-                      String(v),
+                      typeof v === "object" && v !== null ? JSON.stringify(v) : String(v),
                     ]),
                     ...Object.entries(act.publicU128s ?? {}).map(([k, v]): [string, string] => [
                       k,
-                      String(v),
+                      typeof v === "object" && v !== null ? JSON.stringify(v) : String(v),
                     ]),
                     ...Object.entries(act.publicU64s ?? {}).map(([k, v]): [string, string] => [
                       k,
-                      String(v),
+                      typeof v === "object" && v !== null ? JSON.stringify(v) : String(v),
                     ]),
                     ...Object.entries(act.publicBytes32 ?? {}).map(([k, v]): [string, string] => [
                       k,
-                      String(v),
+                      typeof v === "object" && v !== null ? JSON.stringify(v) : String(v),
                     ]),
                   ]
                 : [];
@@ -1324,9 +1340,9 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                 </span>
               </div>
               {activeNetwork && (
-                <div className="hp-row" style={{ marginBottom: 4 }}>
-                  <span className="hp-muted">Active RPC</span>
-                  <span className="hp-mono" style={{ maxWidth: 230, overflow: "hidden", textOverflow: "ellipsis" }}>
+                <div className="hp-row" style={{ marginBottom: 4, alignItems: "flex-start", gap: 8 }}>
+                  <span className="hp-muted" style={{ flexShrink: 0 }}>Active RPC</span>
+                  <span className="hp-mono" style={{ wordBreak: "break-all", textAlign: "right" }}>
                     {activeNetwork.rpcUrl}
                   </span>
                 </div>
@@ -1341,9 +1357,9 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
               </div>
               {txObj && (
                 <>
-                  <div className="hp-row" style={{ marginBottom: 4 }}>
-                    <span className="hp-muted">Target (to)</span>
-                    <span className="hp-mono" style={{ maxWidth: 230, overflow: "hidden", textOverflow: "ellipsis" }}>
+                  <div className="hp-row" style={{ marginBottom: 4, alignItems: "flex-start", gap: 8 }}>
+                    <span className="hp-muted" style={{ flexShrink: 0 }}>Target (to)</span>
+                    <span className="hp-mono" style={{ wordBreak: "break-all", textAlign: "right" }}>
                       {typeof txObj.to === "string" && txObj.to.trim() ? txObj.to : "missing"}
                     </span>
                   </div>
@@ -1543,7 +1559,11 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
             </button>
             <button
               className="hp-btn-primary"
-              disabled={busy || invalidCanonicalRequest}
+              disabled={
+                busy ||
+                invalidCanonicalRequest ||
+                Boolean(isTypedData && (!typedDataSummary || typedDataSummary.missingChainId))
+              }
               onClick={async () => {
                 setBusy(true);
                 setErr(null);

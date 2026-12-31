@@ -33,6 +33,7 @@ import {
 } from "../crypto/fortitude";
 import {
   createRevealPassphraseVerifier,
+  encryptExportBundleWithPassword,
   MIN_NEW_PASSPHRASE_LEN,
   verifyRevealPassphrase,
   type VaultPayload,
@@ -70,53 +71,6 @@ interface SeedVaultModalProps {
   onUpdatePayload: (next: VaultPayload | ((prev: VaultPayload) => VaultPayload)) => Promise<void>;
   onRebindPasskey: (passkeyName?: string) => Promise<void>;
   onClose: () => void;
-}
-
-async function encryptExportBundleWithPassword(
-  bundleObj: Record<string, unknown>,
-  password: string
-): Promise<string> {
-  const te = new TextEncoder();
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const baseKey = await crypto.subtle.importKey(
-    "raw",
-    te.encode(password),
-    "PBKDF2",
-    false,
-    ["deriveKey"]
-  );
-  const aesKey = await crypto.subtle.deriveKey(
-    { name: "PBKDF2", salt, iterations: 600_000, hash: "SHA-256" },
-    baseKey,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt"]
-  );
-  const plaintext = te.encode(JSON.stringify(bundleObj));
-  const ct = new Uint8Array(
-    await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, plaintext)
-  );
-  plaintext.fill(0);
-  const toB64 = (b: Uint8Array) => {
-    let s = "";
-    for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
-    return btoa(s);
-  };
-  return JSON.stringify(
-    {
-      format: "honeypot-encrypted-private-key-v1",
-      kdf: "PBKDF2-SHA256",
-      iterations: 600_000,
-      cipher: "AES-256-GCM",
-      salt: toB64(salt),
-      iv: toB64(iv),
-      ciphertext: toB64(ct),
-      createdAt: new Date().toISOString(),
-    },
-    null,
-    2
-  );
 }
 
 function constantTimeStringEqual(a: string, b: string): boolean {
@@ -353,7 +307,7 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
       setEncryptedExportJson(jsonStr);
       setExportEncryptPass("");
       setExportEncryptConfirm("");
-      setMessage("Created PBKDF2-SHA256 (600k rounds) + AES-256-GCM password-encrypted keystore bundle.");
+      setMessage("Created Argon2id (t=2, 19 MiB) + AES-256-GCM (AAD-bound) password-encrypted keystore bundle.");
     } catch (err: any) {
       setError(err?.message || "Failed to encrypt key bundle.");
     } finally {
@@ -725,7 +679,7 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
 
   return (
     <div className="hp-modal-backdrop" onClick={handleClose}>
-      <div className="hp-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="hp-modal ph-no-capture" data-pii="true" onClick={(e) => e.stopPropagation()}>
         <div className="hp-modal-header">
           <div className="hp-modal-title">
             <KeyRound size={18} color="#f5a623" />
@@ -946,8 +900,8 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                       1. Password-Encrypted Backup (Recommended)
                     </div>
                     <div className="hp-muted" style={{ fontSize: "0.74rem", marginBottom: 8 }}>
-                      Encrypts this account&apos;s private key(s) with PBKDF2-SHA256 (600k rounds) +
-                      AES-256-GCM using an export password.
+                      Encrypts this account&apos;s private key(s) with Argon2id (19 MiB) +
+                      AES-256-GCM (AAD-bound) using an export password.
                     </div>
                     <input
                       className="hp-input"

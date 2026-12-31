@@ -32,6 +32,8 @@ import {
   waitForFortitudeTxReceipt,
 } from "../services/rpc";
 import { normalizeGenesisHash, resolveLiveFortitudeIdentity } from "../services/wcGuard";
+import { decodeFrc20Calldata } from "../services/calldataDecoders";
+import { simulateFortitudeWriteCall } from "../services/oracleBridge";
 import {
   buildDeployCallbackHeaders,
   consumeCallbackSecretFromLocation,
@@ -544,6 +546,23 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
         const gasLimit = Math.min(Math.max(c.gas_limit || 5_000_000, 100_000), 10_000_000);
         const callFee = fortShieldedCallFee(gasLimit);
         setStepMsg(
+          `[Call ${cidx + 1}/${bundle.calls.length}] Dry-run simulating "${c.label}"...`
+        );
+        if (attached === 0n) {
+          const callerTag = await getFortShieldedContractTag(activeAccount.fortitude, targetAddr);
+          const sim = await simulateFortitudeWriteCall({
+            network: targetNetwork,
+            contractAddress: targetAddr,
+            calldataHex: bytesToHex(callPayload),
+            callerTagHex: bytesToHex(callerTag),
+          });
+          if (!sim.ok) {
+            throw new Error(
+              `Follow-up call "${c.label}" dry-run reverted (${sim.error || "failed"}). Aborting before signing.`
+            );
+          }
+        }
+        setStepMsg(
           `[Call ${cidx + 1}/${bundle.calls.length}] Proving "${c.label}"...`
         );
         const { anchorRoot, spends } = await fetchSpends(callFee + attached);
@@ -848,7 +867,7 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
       </header>
 
       <main className="hp-main">
-        <div className="hp-wallet-card" style={{ padding: 22 }}>
+        <div className="hp-wallet-card ph-no-capture" data-pii="true" style={{ padding: 22 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: "1.05rem" }}>
               <Rocket size={18} color="#9340ff" />
@@ -981,21 +1000,34 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
                           Scoped Tag Slots: {c.scoped_tag_slots.map((t) => `@${t.byte_offset}:${t.ref || t.contract_address}`).join(", ")}
                         </div>
                       )}
-                      {c.calldata_hex && (
-                        <div
-                          className="hp-mono"
-                          style={{
-                            fontSize: "0.66rem",
-                            wordBreak: "break-all",
-                            marginTop: 3,
-                            maxHeight: 60,
-                            overflowY: "auto",
-                            opacity: 0.85,
-                          }}
-                        >
-                          Calldata: 0x{c.calldata_hex.replace(/^0x/i, "")}
-                        </div>
-                      )}
+                      {c.calldata_hex && (() => {
+                        const decoded = decodeFrc20Calldata(c.calldata_hex);
+                        return (
+                          <>
+                            {decoded && (
+                              <div className="hp-mono" style={{ fontSize: "0.67rem", marginTop: 3, color: decoded.isUnlimited ? "#f87171" : "var(--honey-bright)" }}>
+                                Decoded: {decoded.action}
+                                {decoded.rawAmount !== undefined
+                                  ? ` · amount=${decoded.isUnlimited ? "UNLIMITED" : decoded.rawAmount.toString()}`
+                                  : ""}
+                              </div>
+                            )}
+                            <div
+                              className="hp-mono"
+                              style={{
+                                fontSize: "0.66rem",
+                                wordBreak: "break-all",
+                                marginTop: 3,
+                                maxHeight: 60,
+                                overflowY: "auto",
+                                opacity: 0.85,
+                              }}
+                            >
+                              Calldata: 0x{c.calldata_hex.replace(/^0x/i, "")}
+                            </div>
+                          </>
+                        );
+                      })()}
                     </div>
                   ))}
                   {(() => {
@@ -1225,9 +1257,16 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
                   </span>
                 </div>
                 <div className="hp-row">
-                  <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Estimated Deploy Fee</span>
+                  <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Deploy Fee (Local Calculation)</span>
                   <span className="hp-mono" style={{ fontSize: "0.82rem" }}>
-                    {formatTokenBalance(BigInt(intent.estimated_fee_base_units || "0"), 18, 6)} FORT
+                    {formatTokenBalance(
+                      fortShieldedDeployFee(
+                        (bytecode?.length ?? intent.code_size) + (intent.creator_only_init ? 40 : 0)
+                      ),
+                      18,
+                      6
+                    )}{" "}
+                    FORT
                   </span>
                 </div>
                 <div>

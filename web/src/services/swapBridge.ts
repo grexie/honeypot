@@ -222,6 +222,7 @@ export function validateLifiDiamondCalldata(args: {
   expectedToAmountMin: bigint;
   expectedToChainId: number;
   expectedFromChainId?: number;
+  expectedSlippagePct?: number;
 }): { functionName: string; receiver: string; minAmount: bigint } {
   let decoded: { functionName: string; args: readonly unknown[] };
   try {
@@ -265,10 +266,26 @@ export function validateLifiDiamondCalldata(args: {
     const lastLeg = swapList[swapList.length - 1];
     const sendingAsset = String(firstLeg?.sendingAssetId ?? "").trim().toLowerCase();
     const receivingAsset = String(lastLeg?.receivingAssetId ?? "").trim().toLowerCase();
-    const totalFromAmt = swapList.reduce((acc, s) => {
+    let totalFromAmt = 0n;
+    for (let i = 0; i < swapList.length; i++) {
+      const s = swapList[i];
       const sa = String(s?.sendingAssetId ?? "").trim().toLowerCase();
-      return sa === expectedFromToken ? acc + BigInt(String(s?.fromAmount ?? "0")) : acc;
-    }, 0n);
+      const prevRec =
+        i > 0 ? String(swapList[i - 1]?.receivingAssetId ?? "").trim().toLowerCase() : expectedFromToken;
+      if (Boolean(s?.requiresDeposit) && sa !== expectedFromToken) {
+        throw new Error(
+          `Security block: swap leg #${i} sets requiresDeposit=true for non-input asset (${sa}).`
+        );
+      }
+      if (i > 0 && sa !== expectedFromToken && sa !== prevRec) {
+        throw new Error(
+          `Security block: swap leg #${i} sendingAssetId (${sa}) is not chained from previous leg receivingAssetId (${prevRec}).`
+        );
+      }
+      if (sa === expectedFromToken) {
+        totalFromAmt += BigInt(String(s?.fromAmount ?? "0"));
+      }
+    }
     if (sendingAsset !== expectedFromToken) {
       throw new Error(
         `Security block: swap calldata sendingAssetId (${sendingAsset}) does not match selected input token (${expectedFromToken}).`
@@ -316,19 +333,36 @@ export function validateLifiDiamondCalldata(args: {
   }
   const srcTokenInfo = resolveCanonicalAssetInfo(args.expectedFromChainId, bridgeSendingAsset);
   const dstTokenInfo = resolveCanonicalAssetInfo(args.expectedToChainId, expectedToToken);
-  const expectedMinInSrcUnits =
-    srcTokenInfo &&
-    dstTokenInfo &&
-    srcTokenInfo.family === dstTokenInfo.family &&
-    srcTokenInfo.decimals !== dstTokenInfo.decimals
-      ? scaleExpectedMinToSrcDecimals(
-          args.expectedToAmountMin,
-          srcTokenInfo.decimals,
-          dstTokenInfo.decimals
-        )
-      : args.expectedToAmountMin;
+  const isSameFamily = Boolean(
+    srcTokenInfo && dstTokenInfo && srcTokenInfo.family === dstTokenInfo.family
+  );
+  if (
+    !isSameFamily &&
+    bridgeSendingAsset !== expectedToToken &&
+    args.expectedFromChainId !== undefined &&
+    !fn.endsWith("ViaDeBridgeDln") &&
+    !fn.endsWith("ViaAcrossV3") &&
+    !fn.endsWith("ViaStargate") &&
+    !fn.endsWith("ViaHop") &&
+    !fn.endsWith("ViaCBridge") &&
+    !fn.endsWith("ViaCctp")
+  ) {
+    throw new Error(
+      `Security block: cross-family bridge unit mismatch between ${bridgeSendingAsset} (${srcTokenInfo?.family ?? "unknown"}) and destination ${expectedToToken} (${dstTokenInfo?.family ?? "unknown"}).`
+    );
+  }
+  const expectedMinInSrcUnits = isSameFamily
+    ? scaleExpectedMinToSrcDecimals(
+        args.expectedToAmountMin,
+        srcTokenInfo!.decimals,
+        dstTokenInfo!.decimals
+      )
+    : args.expectedToAmountMin;
 
-  if (minAmount <= 0n || minAmount < expectedMinInSrcUnits) {
+  if (minAmount <= 0n) {
+    throw new Error("Security block: bridge calldata minAmount must be positive.");
+  }
+  if ((isSameFamily || bridgeSendingAsset === expectedToToken || args.expectedFromChainId === undefined) && minAmount < expectedMinInSrcUnits) {
     throw new Error(
       `Security block: bridge calldata minAmount (${minAmount.toString()}) is below quoted minimum output in source units (${expectedMinInSrcUnits.toString()}).`
     );
@@ -351,10 +385,26 @@ export function validateLifiDiamondCalldata(args: {
         `Security block: bridge source-swap receivingAssetId (${lastReceiving}) does not match bridgeData.sendingAssetId (${bridgeSendingAsset}).`
       );
     }
-    const totalFromAmt = swapList.reduce((acc, s) => {
+    let totalFromAmt = 0n;
+    for (let i = 0; i < swapList.length; i++) {
+      const s = swapList[i];
       const sa = String(s?.sendingAssetId ?? "").trim().toLowerCase();
-      return sa === expectedFromToken ? acc + BigInt(String(s?.fromAmount ?? "0")) : acc;
-    }, 0n);
+      const prevRec =
+        i > 0 ? String(swapList[i - 1]?.receivingAssetId ?? "").trim().toLowerCase() : expectedFromToken;
+      if (Boolean(s?.requiresDeposit) && sa !== expectedFromToken) {
+        throw new Error(
+          `Security block: bridge source-swap leg #${i} sets requiresDeposit=true for non-input asset (${sa}).`
+        );
+      }
+      if (i > 0 && sa !== expectedFromToken && sa !== prevRec) {
+        throw new Error(
+          `Security block: bridge source-swap leg #${i} sendingAssetId (${sa}) is not chained from previous leg receivingAssetId (${prevRec}).`
+        );
+      }
+      if (sa === expectedFromToken) {
+        totalFromAmt += BigInt(String(s?.fromAmount ?? "0"));
+      }
+    }
     if (totalFromAmt !== args.expectedFromAmount) {
       throw new Error(
         `Security block: bridge source-swap fromAmount (${totalFromAmt.toString()}) does not match requested input (${args.expectedFromAmount.toString()}).`
@@ -414,6 +464,11 @@ export function validateLifiDiamondCalldata(args: {
       );
     }
     if (hasSourceSwap) {
+      if (!isSameFamily && bridgeSendingAsset !== expectedToToken) {
+        throw new Error(
+          `Security block: AcrossV3 cross-family source-swap unit mismatch between ${bridgeSendingAsset} and ${expectedToToken}.`
+        );
+      }
       const outPct = BigInt(String(facetData.outputAmountPercent ?? "0"));
       if (outPct <= 0n || outPct > ONE_E18 || outPct < MIN_ACROSS_OUTPUT_PERCENT) {
         throw new Error(
@@ -507,16 +562,9 @@ export function validateLifiDiamondCalldata(args: {
       );
     }
   } else if (fn.endsWith("ViaRelay")) {
-    const nonEvm = String(facetData.nonEVMReceiver ?? "").trim().toLowerCase();
-    const relayAsset = String(facetData.receivingAssetId ?? "").trim().toLowerCase();
-    if (nonEvm !== NATIVE_ZERO) {
-      throw new Error(`Security block: unexpected non-zero Relay nonEVMReceiver (${nonEvm}).`);
-    }
-    if (relayAsset !== expectedToToken) {
-      throw new Error(
-        `Security block: Relay receivingAssetId (${relayAsset}) does not match selected output token (${expectedToToken}).`
-      );
-    }
+    throw new Error(
+      "Security block: ViaRelay bridge calldata cannot verify destination minimum output on-chain (unverified min-output rejected)."
+    );
   } else if (fn.endsWith("ViaCctp")) {
     const expectedDstDomain = CCTP_DOMAIN_BY_CHAIN_ID[args.expectedToChainId];
     const cctpDstDomain = Number(facetData.dstDomain ?? -1);
@@ -556,8 +604,14 @@ export function validateLifiDiamondCalldata(args: {
   } else if (fn.endsWith("ViaCBridge")) {
     assertSameAssetFamily("cBridge");
     const maxSlippage = Number(facetData.maxSlippage ?? 0);
-    if (!Number.isSafeInteger(maxSlippage) || maxSlippage < 0 || maxSlippage > 100_000) {
-      throw new Error(`Security block: cBridge maxSlippage (${maxSlippage}) exceeds safe bound.`);
+    const maxAllowedSlippage =
+      args.expectedSlippagePct !== undefined && Number.isFinite(args.expectedSlippagePct)
+        ? Math.min(50_000, Math.max(100, Math.ceil(args.expectedSlippagePct * 10_000)))
+        : 50_000;
+    if (!Number.isSafeInteger(maxSlippage) || maxSlippage < 0 || maxSlippage > maxAllowedSlippage) {
+      throw new Error(
+        `Security block: cBridge maxSlippage (${maxSlippage}) exceeds user slippage ceiling (${maxAllowedSlippage}).`
+      );
     }
   } else {
     throw new Error(`Security block: bridge facet ${fn} cannot be statically verified.`);
@@ -753,6 +807,7 @@ export async function fetchSwapOrBridgeQuote(params: {
     expectedToAmountMin: BigInt(toAmountMinStr),
     expectedToChainId: params.toNetwork.chainId,
     expectedFromChainId: params.fromNetwork.chainId,
+    expectedSlippagePct: params.slippagePct,
   });
 
   const maxGas = isSwap ? MAX_SWAP_GAS_LIMIT : MAX_BRIDGE_GAS_LIMIT;

@@ -2,8 +2,8 @@
  * Honeypot — Multi-Chain Network Registry (Mainnets & Testnets + Fortitude Maranaia Testnet v0.8.11 / Protocol V16)
  */
 
-export const FORTITUDE_PROTOCOL_VERSION = "v0.8.11";
-export const FORTITUDE_PROTOCOL_LABEL = "v0.8.11 / Protocol V16";
+export const FORTITUDE_PROTOCOL_VERSION = "v0.9.0";
+export const FORTITUDE_PROTOCOL_LABEL = "v0.9.0 / Protocol V17";
 
 export interface NetworkConfig {
   key: string;

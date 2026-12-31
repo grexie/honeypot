@@ -714,6 +714,7 @@ export async function buildVaultClaimToNoteEnvelope(args: {
   fromPool: string;
   claimLabel?: string;
   origin?: string;
+  sessionTopic?: string | null;
   allowInternalPreScoped?: boolean;
   claimSecretHex?: string;
   claimNonceHex?: string;
@@ -747,16 +748,21 @@ export async function buildVaultClaimToNoteEnvelope(args: {
   const ownerPk = deriveFrcOwnerPk(spendSk);
   let claimSecret: Uint8Array | null = null;
   try {
+    const claimScope = {
+      chainId: args.chainId,
+      targetContractAddress: args.vaultAddress,
+      sessionTopic: args.sessionTopic ?? null,
+    };
     let claimNonce: Uint8Array;
     if (args.claimLabel && args.claimLabel.trim()) {
       const scoped = namespaceClaimLabel(args.claimLabel, args.origin, {
         allowInternalPreScoped: args.allowInternalPreScoped,
       });
-      claimSecret = deriveWalletClaimSecret(spendSk, scoped);
+      claimSecret = deriveWalletClaimSecret(spendSk, scoped, claimScope);
       claimNonce =
         args.claimNonceHex && args.claimNonceHex.trim()
           ? hexToBytes(args.claimNonceHex)
-          : deriveDeterministicClaimNonce(spendSk, domainSep, scoped);
+          : deriveDeterministicClaimNonce(spendSk, domainSep, scoped, claimScope);
     } else if (args.claimSecretHex && args.claimSecretHex.trim() && args.claimNonceHex) {
       claimSecret = hexToBytes(args.claimSecretHex);
       claimNonce = hexToBytes(args.claimNonceHex);

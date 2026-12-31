@@ -21,6 +21,7 @@ export const MAX_EPOCH_LEAVES = 1_048_576;
 const IDB_NAME = "honeypot-fort-note-sync-v3";
 const IDB_STORE = "public_commitments";
 const IDB_NULLIFIERS_STORE = "public_nullifiers";
+export const NULLIFIER_IDB_CHUNK_SIZE = 4096;
 
 interface PersistedCommitmentsRecord {
   key: string;
@@ -33,7 +34,9 @@ interface PersistedCommitmentsRecord {
 interface PersistedNullifiersRecord {
   key: string;
   lastHeight: number;
-  nullifiers: string[];
+  nullifiers?: string[];
+  chunkCount?: number;
+  totalCount?: number;
   updatedAt: number;
 }
 
@@ -135,7 +138,16 @@ export async function resetCachedPublicNullifiers(
   await new Promise<void>((resolve) => {
     try {
       const tx = db.transaction(IDB_NULLIFIERS_STORE, "readwrite");
-      tx.objectStore(IDB_NULLIFIERS_STORE).delete(key);
+      const store = tx.objectStore(IDB_NULLIFIERS_STORE);
+      store.delete(key);
+      store.delete(`${key}:meta`);
+      const range =
+        typeof IDBKeyRange !== "undefined"
+          ? IDBKeyRange.bound(`${key}:c`, `${key}:c\uffff`)
+          : null;
+      if (range) {
+        store.delete(range);
+      }
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     } catch {
@@ -261,7 +273,7 @@ export async function saveCachedCommitments(
 }
 
 /**
- * Loads public spent L1 nullifiers synced in bulk from blocks (ZERO private data stored — `WALLET-014`, `Grok WALLET-004`).
+ * Loads public spent L1 nullifiers synced in bulk from blocks (chunked in IndexedDB, ZERO private data — `PRIVACY-004`, `WALLET-014`).
  */
 export async function loadCachedPublicNullifiers(
   chainId: number,
@@ -274,23 +286,59 @@ export async function loadCachedPublicNullifiers(
   }
   const db = await openIdb();
   if (!db) return { lastHeight: 0, nullifiers: new Set() };
-  const rec = await new Promise<PersistedNullifiersRecord | null>((resolve) => {
-    try {
-      const tx = db.transaction(IDB_NULLIFIERS_STORE, "readonly");
-      const req = tx.objectStore(IDB_NULLIFIERS_STORE).get(key);
-      req.onsuccess = () => resolve((req.result as PersistedNullifiersRecord) ?? null);
-      req.onerror = () => resolve(null);
-    } catch {
-      resolve(null);
+  const set = new Set<string>();
+  let lastHeight = 0;
+  try {
+    const metaRec = await new Promise<PersistedNullifiersRecord | null>((resolve) => {
+      try {
+        const tx = db.transaction(IDB_NULLIFIERS_STORE, "readonly");
+        const req = tx.objectStore(IDB_NULLIFIERS_STORE).get(`${key}:meta`);
+        req.onsuccess = () => resolve((req.result as PersistedNullifiersRecord) ?? null);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    if (metaRec && typeof metaRec.chunkCount === "number" && metaRec.chunkCount >= 0) {
+      lastHeight = Number(metaRec.lastHeight) || 0;
+      for (let c = 0; c < metaRec.chunkCount; c++) {
+        const chunkRec = await new Promise<PersistedNullifiersRecord | null>((resolve) => {
+          try {
+            const tx = db.transaction(IDB_NULLIFIERS_STORE, "readonly");
+            const req = tx.objectStore(IDB_NULLIFIERS_STORE).get(`${key}:c${c}`);
+            req.onsuccess = () => resolve((req.result as PersistedNullifiersRecord) ?? null);
+            req.onerror = () => resolve(null);
+          } catch {
+            resolve(null);
+          }
+        });
+        if (chunkRec && Array.isArray(chunkRec.nullifiers)) {
+          for (const nf of chunkRec.nullifiers) set.add(nf);
+        }
+      }
+    } else {
+      // Legacy unchunked record fallback
+      const legacyRec = await new Promise<PersistedNullifiersRecord | null>((resolve) => {
+        try {
+          const tx = db.transaction(IDB_NULLIFIERS_STORE, "readonly");
+          const req = tx.objectStore(IDB_NULLIFIERS_STORE).get(key);
+          req.onsuccess = () => resolve((req.result as PersistedNullifiersRecord) ?? null);
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+      if (legacyRec && Array.isArray(legacyRec.nullifiers)) {
+        lastHeight = Number(legacyRec.lastHeight) || 0;
+        for (const nf of legacyRec.nullifiers) set.add(nf);
+      }
     }
-  });
-  db.close();
-  if (!rec || !Array.isArray(rec.nullifiers)) {
-    return { lastHeight: 0, nullifiers: new Set() };
+  } finally {
+    db.close();
   }
-  const set = new Set<string>(rec.nullifiers);
-  const lastHeight = Number(rec.lastHeight) || 0;
-  memoryNullifiers.set(key, { lastHeight, nullifiers: set });
+  if (set.size > 0 || lastHeight > 0) {
+    memoryNullifiers.set(key, { lastHeight, nullifiers: set });
+  }
   return { lastHeight, nullifiers: new Set(set) };
 }
 
@@ -304,16 +352,30 @@ export async function saveCachedPublicNullifiers(
   memoryNullifiers.set(key, { lastHeight, nullifiers: new Set(nullifiers) });
   const db = await openIdb();
   if (!db) return;
-  const rec: PersistedNullifiersRecord = {
-    key,
-    lastHeight,
-    nullifiers: Array.from(nullifiers),
-    updatedAt: Date.now(),
-  };
+  const all = Array.from(nullifiers);
+  const chunkCount = Math.ceil(all.length / NULLIFIER_IDB_CHUNK_SIZE);
+  const now = Date.now();
   await new Promise<void>((resolve) => {
     try {
       const tx = db.transaction(IDB_NULLIFIERS_STORE, "readwrite");
-      tx.objectStore(IDB_NULLIFIERS_STORE).put(rec);
+      const store = tx.objectStore(IDB_NULLIFIERS_STORE);
+      store.delete(key);
+      for (let c = 0; c < chunkCount; c++) {
+        const slice = all.slice(c * NULLIFIER_IDB_CHUNK_SIZE, (c + 1) * NULLIFIER_IDB_CHUNK_SIZE);
+        store.put({
+          key: `${key}:c${c}`,
+          lastHeight,
+          nullifiers: slice,
+          updatedAt: now,
+        });
+      }
+      store.put({
+        key: `${key}:meta`,
+        lastHeight,
+        chunkCount,
+        totalCount: all.length,
+        updatedAt: now,
+      });
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     } catch {

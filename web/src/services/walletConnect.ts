@@ -18,17 +18,17 @@ import {
   deriveHybridSessionKeyAsDapp,
   deriveHybridSessionKeyAsWallet,
   deriveRelayAuthHex,
-  deriveSessionKeyHex,
   deriveTopicFromKeyHex,
   e2eDecrypt,
   e2eEncrypt,
   generateCsprngId,
-  generateMlKem768Keypair,
+  generateMlKem1024Keypair,
   generateSymKeyHex,
   generateX25519Keypair,
   parseWcUri,
   type WcE2eSuite,
 } from "../crypto/wcCrypto";
+import { fromBase64Url, toBase64Url } from "../crypto/passkey";
 
 export interface WcPeerMeta {
   name: string;
@@ -49,8 +49,8 @@ export interface WcSessionProposal {
   pairingTopic: string;
   pairingSymKey: string;
   proposerPublicKey: string;
-  /** Optional 1,184-byte ML-KEM-768 encapsulation key hex for hybrid PQ E2E handshake (`WALLET-016`). */
-  proposerMlKemEk?: string;
+  /** Required 1,568-byte ML-KEM-1024 encapsulation key hex for hybrid PQ E2E handshake (`PQ-008`, `WALLET-016`). */
+  proposerMlKemEk: string;
   proposer: WcPeerMeta;
   requiredChains: string[]; // e.g. ["eip155:1", "eip155:8453", "fortitude:4314"]
   methods: string[];
@@ -90,10 +90,69 @@ interface RelayEnvelope {
   sk?: string;
 }
 
-const SESSIONS_STORAGE_KEY = "honeypot:wc_sessions:v1";
+const LEGACY_SESSIONS_STORAGE_KEY = "honeypot:wc_sessions:v1";
+const SESSIONS_STORAGE_KEY = "honeypot:wc_sessions:v2";
+const WC_KEYSTORE_DB = "honeypot-wc-keystore";
+const WC_KEYSTORE_STORE = "keys";
+const WC_SESSION_SEAL_KEY_ID = "wc-session-seal-v2";
+const WC_SESSIONS_AAD = new TextEncoder().encode("honeypot:wc_sessions:v2");
 const SEEN_IDS_STORAGE_KEY = "honeypot:wc_seen_ids:v1";
 const WC_MAX_SKEW_MS = 5 * 60 * 1000;
 const WC_REPLAY_TTL_MS = WC_MAX_SKEW_MS * 2;
+
+let cachedWcSealKey: Promise<CryptoKey> | null = null;
+
+async function getWcSessionSealKey(): Promise<CryptoKey> {
+  if (cachedWcSealKey) return cachedWcSealKey;
+  cachedWcSealKey = (async () => {
+    // Prefer a non-extractable AES-256-GCM CryptoKey stored in IndexedDB so sessionStorage
+    // never holds plaintext `sessionKeyHex` or raw wrapping key bytes (`WALLET-005`).
+    if (typeof indexedDB !== "undefined") {
+      try {
+        const db = await new Promise<IDBDatabase>((resolve, reject) => {
+          const req = indexedDB.open(WC_KEYSTORE_DB, 1);
+          req.onupgradeneeded = () => {
+            if (!req.result.objectStoreNames.contains(WC_KEYSTORE_STORE)) {
+              req.result.createObjectStore(WC_KEYSTORE_STORE);
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        const existing = await new Promise<CryptoKey | undefined>((resolve) => {
+          const tx = db.transaction(WC_KEYSTORE_STORE, "readonly");
+          const getReq = tx.objectStore(WC_KEYSTORE_STORE).get(WC_SESSION_SEAL_KEY_ID);
+          getReq.onsuccess = () => resolve(getReq.result as CryptoKey | undefined);
+          getReq.onerror = () => resolve(undefined);
+        });
+        if (existing) {
+          db.close();
+          return existing;
+        }
+        const created = await crypto.subtle.generateKey(
+          { name: "AES-GCM", length: 256 },
+          false,
+          ["encrypt", "decrypt"]
+        );
+        await new Promise<void>((resolve) => {
+          const tx = db.transaction(WC_KEYSTORE_STORE, "readwrite");
+          tx.objectStore(WC_KEYSTORE_STORE).put(created, WC_SESSION_SEAL_KEY_ID);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        });
+        db.close();
+        return created;
+      } catch {
+        // Fallback to in-memory non-extractable key below
+      }
+    }
+    return crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, [
+      "encrypt",
+      "decrypt",
+    ]);
+  })();
+  return cachedWcSealKey;
+}
 
 export const DEFAULT_WC_METHODS = [
   "eth_sendTransaction",
@@ -117,15 +176,29 @@ function wcAad(topic: string, sender: string): string {
   return `${topic}:${sender}`;
 }
 
-export function loadSavedWcSessions(): WcActiveSession[] {
+export async function loadSavedWcSessions(): Promise<WcActiveSession[]> {
   try {
-    // Scrub any legacy plaintext localStorage sessions
     try {
+      localStorage.removeItem(LEGACY_SESSIONS_STORAGE_KEY);
       localStorage.removeItem(SESSIONS_STORAGE_KEY);
+      sessionStorage.removeItem(LEGACY_SESSIONS_STORAGE_KEY);
     } catch {}
     const raw = sessionStorage.getItem(SESSIONS_STORAGE_KEY);
     if (!raw) return [];
-    const parsed = JSON.parse(raw) as WcActiveSession[];
+    const env = JSON.parse(raw) as { v?: number; iv?: string; ct?: string };
+    if (env?.v !== 2 || typeof env.iv !== "string" || typeof env.ct !== "string") {
+      sessionStorage.removeItem(SESSIONS_STORAGE_KEY);
+      return [];
+    }
+    const key = await getWcSessionSealKey();
+    const iv = fromBase64Url(env.iv);
+    const ct = fromBase64Url(env.ct);
+    const pt = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: iv as BufferSource, additionalData: WC_SESSIONS_AAD as BufferSource },
+      key,
+      ct as BufferSource
+    );
+    const parsed = JSON.parse(new TextDecoder().decode(pt)) as WcActiveSession[];
     return parsed.map((s) => ({
       ...s,
       methods: Array.isArray(s.methods) ? s.methods : [],
@@ -135,21 +208,45 @@ export function loadSavedWcSessions(): WcActiveSession[] {
   }
 }
 
-export function saveWcSessions(sessions: WcActiveSession[]): void {
+export async function saveWcSessions(sessions: WcActiveSession[]): Promise<void> {
   try {
+    localStorage.removeItem(LEGACY_SESSIONS_STORAGE_KEY);
     localStorage.removeItem(SESSIONS_STORAGE_KEY);
+    sessionStorage.removeItem(LEGACY_SESSIONS_STORAGE_KEY);
   } catch {}
   try {
-    sessionStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify(sessions));
+    if (sessions.length === 0) {
+      sessionStorage.removeItem(SESSIONS_STORAGE_KEY);
+      return;
+    }
+    const key = await getWcSessionSealKey();
+    const iv = new Uint8Array(12);
+    crypto.getRandomValues(iv);
+    const pt = new TextEncoder().encode(JSON.stringify(sessions));
+    try {
+      const ct = await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv: iv as BufferSource, additionalData: WC_SESSIONS_AAD as BufferSource },
+        key,
+        pt as BufferSource
+      );
+      sessionStorage.setItem(
+        SESSIONS_STORAGE_KEY,
+        JSON.stringify({ v: 2, iv: toBase64Url(iv), ct: toBase64Url(new Uint8Array(ct)) })
+      );
+    } finally {
+      pt.fill(0);
+    }
   } catch {}
 }
 
 export function clearWcSessions(): void {
   try {
+    sessionStorage.removeItem(LEGACY_SESSIONS_STORAGE_KEY);
     sessionStorage.removeItem(SESSIONS_STORAGE_KEY);
     sessionStorage.removeItem(SEEN_IDS_STORAGE_KEY);
   } catch {}
   try {
+    localStorage.removeItem(LEGACY_SESSIONS_STORAGE_KEY);
     localStorage.removeItem(SESSIONS_STORAGE_KEY);
   } catch {}
 }
@@ -323,12 +420,23 @@ export class HoneypotWcWalletEngine {
   }
 
   constructor() {
-    for (const s of loadSavedWcSessions()) {
-      this.sessions.set(s.sessionTopic, s);
-    }
+    try {
+      localStorage.removeItem(LEGACY_SESSIONS_STORAGE_KEY);
+      sessionStorage.removeItem(LEGACY_SESSIONS_STORAGE_KEY);
+    } catch {}
   }
 
   start(): void {
+    void loadSavedWcSessions().then((saved) => {
+      if (saved.length > 0) {
+        for (const s of saved) {
+          if (!this.sessions.has(s.sessionTopic)) {
+            this.sessions.set(s.sessionTopic, s);
+          }
+        }
+        this.onSessionsChanged?.(this.getSessions());
+      }
+    });
     if (typeof BroadcastChannel !== "undefined") {
       this.bc = new BroadcastChannel("honeypot:wc:e2e:v2");
       this.bc.onmessage = (ev) => {
@@ -437,16 +545,18 @@ export class HoneypotWcWalletEngine {
               typeof dec.proposerMlKemEk === "string"
                 ? dec.proposerMlKemEk.trim().replace(/^0x/i, "").toLowerCase()
                 : "";
-            const proposerMlKemEk =
-              rawKemEk.length === 1184 * 2 && /^[0-9a-f]+$/.test(rawKemEk)
-                ? rawKemEk
-                : undefined;
+            if (rawKemEk.length !== 1568 * 2 || !/^[0-9a-f]+$/.test(rawKemEk)) {
+              throw new Error(
+                "Security block (PQ-008): dApp session proposal must include a valid 1,568-byte ML-KEM-1024 encapsulation key (no classical X25519-only fallback)."
+              );
+            }
+            const proposerMlKemEk = rawKemEk;
             const proposal: WcSessionProposal = {
               id: propId,
               pairingTopic: parsed.topic,
               pairingSymKey: parsed.symKey,
               proposerPublicKey: dec.proposerPublicKey,
-              ...(proposerMlKemEk ? { proposerMlKemEk } : {}),
+              proposerMlKemEk,
               proposer,
               requiredChains: Array.isArray(dec.requiredChains)
                 ? dec.requiredChains
@@ -458,14 +568,16 @@ export class HoneypotWcWalletEngine {
             this.onProposal?.(proposal);
             return proposal;
           }
-        } catch {}
+        } catch (err) {
+          if (err instanceof Error && err.message.includes("PQ-008")) throw err;
+        }
       }
       await new Promise((r) => setTimeout(r, 450));
     }
     throw new Error("Timed out waiting for dApp session proposal on this WalletConnect URI.");
   }
 
-  /** Approves a dApp session proposal, completing Hybrid X25519 + ML-KEM-768 (or legacy X25519) E2E handshake (`WALLET-016`). */
+  /** Approves a dApp session proposal using Hybrid X25519 + ML-KEM-1024 with transcript binding (`PQ-008`, `WALLET-016`). */
   async approveProposal(
     proposal: WcSessionProposal,
     accounts: string[],
@@ -473,33 +585,26 @@ export class HoneypotWcWalletEngine {
     approvedMethods?: string[],
     fortitudeMeta?: WcFortitudeMeta
   ): Promise<WcActiveSession> {
-    const walletKp = generateX25519Keypair();
-    let sessionKeyHex: string;
-    let sessionTopic: string;
-    let safetyCode: string;
-    let mlKemCiphertext: string | undefined;
-    let e2eSuite: WcE2eSuite = "x25519-legacy";
-
-    if (proposal.proposerMlKemEk) {
-      const hybrid = await deriveHybridSessionKeyAsWallet(
-        walletKp.privateKeyHex,
-        proposal.proposerPublicKey,
-        proposal.proposerMlKemEk
-      );
-      sessionKeyHex = hybrid.sessionKeyHex;
-      sessionTopic = hybrid.sessionTopic;
-      safetyCode = hybrid.safetyCode;
-      mlKemCiphertext = hybrid.mlKemCiphertextHex;
-      e2eSuite = hybrid.e2eSuite;
-    } else {
-      const classical = await deriveSessionKeyHex(
-        walletKp.privateKeyHex,
-        proposal.proposerPublicKey
-      );
-      sessionKeyHex = classical.sessionKeyHex;
-      sessionTopic = classical.sessionTopic;
-      safetyCode = classical.safetyCode;
+    if (!proposal.proposerMlKemEk || proposal.proposerMlKemEk.length !== 1568 * 2) {
+      console.error("[honeypot:wc] approveProposal failed", {
+        code: "PQ_008_MISSING_KEM",
+        status: 0,
+        reason: "missing valid ML-KEM-1024 proposerMlKemEk",
+      });
+      throw new Error("Security block (PQ-008): missing valid ML-KEM-1024 proposerMlKemEk.");
     }
+    const walletKp = generateX25519Keypair();
+    const hybrid = await deriveHybridSessionKeyAsWallet(
+      walletKp.privateKeyHex,
+      proposal.proposerPublicKey,
+      proposal.proposerMlKemEk,
+      { pairingTopic: proposal.pairingTopic, proposalId: proposal.id }
+    );
+    const sessionKeyHex = hybrid.sessionKeyHex;
+    const sessionTopic = hybrid.sessionTopic;
+    const safetyCode = hybrid.safetyCode;
+    const mlKemCiphertext = hybrid.mlKemCiphertextHex;
+    const e2eSuite: WcE2eSuite = hybrid.e2eSuite;
 
     const chainsFromAccounts = Array.from(
       new Set(
@@ -533,7 +638,7 @@ export class HoneypotWcWalletEngine {
     };
 
     this.sessions.set(sessionTopic, session);
-    saveWcSessions(this.getSessions());
+    void saveWcSessions(this.getSessions());
     this.onSessionsChanged?.(this.getSessions());
 
     // Send encrypted session settlement back to dApp on pairing topic
@@ -545,7 +650,8 @@ export class HoneypotWcWalletEngine {
         type: "wc_session_settle",
         proposalId: proposal.id,
         responderPublicKey: walletKp.publicKeyHex,
-        ...(mlKemCiphertext ? { mlKemCiphertext, e2eSuite } : { e2eSuite }),
+        mlKemCiphertext,
+        e2eSuite,
         accounts,
         chains,
         methods,
@@ -615,7 +721,7 @@ export class HoneypotWcWalletEngine {
       ).catch(() => {});
     }
     this.sessions.delete(sessionTopic);
-    saveWcSessions(this.getSessions());
+    void saveWcSessions(this.getSessions());
     this.onSessionsChanged?.(this.getSessions());
   }
 
@@ -696,7 +802,7 @@ export class HoneypotWcWalletEngine {
         });
       } else if (dec?.type === "wc_session_delete") {
         this.sessions.delete(session.sessionTopic);
-        saveWcSessions(this.getSessions());
+        void saveWcSessions(this.getSessions());
         this.onSessionsChanged?.(this.getSessions());
       }
       return true;
@@ -747,10 +853,10 @@ export class HoneypotWcDappClient {
     const pairingTopic = deriveTopicFromKeyHex(symKey);
     const uri = buildWcUri(symKey);
     const proposerKp = generateX25519Keypair();
-    const proposerKem = generateMlKem768Keypair();
+    const proposerKem = generateMlKem1024Keypair();
     const proposalId = generateCsprngId("prop", 12);
 
-    // Publish encrypted session proposal with Hybrid X25519 + ML-KEM-768 keys (`WALLET-016`)
+    // Publish encrypted session proposal with Hybrid X25519 + ML-KEM-1024 keys (`PQ-008`, `WALLET-016`)
     await publishEncrypted(
       pairingTopic,
       symKey,
@@ -776,7 +882,7 @@ export class HoneypotWcDappClient {
     // Open Honeypot Wallet in its own dedicated tab
     this.walletWindow = window.open(walletUrl, "honeypot-wallet-tab");
 
-    // Wait for encrypted wc_session_settle (Hybrid X25519 + ML-KEM-768 or legacy X25519 response)
+    // Wait for encrypted wc_session_settle (fail closed on missing mlKemCiphertext or mismatched proposalId — `PQ-008`)
     const deadline = Date.now() + 120_000;
     while (Date.now() < deadline) {
       const msgs = await pollTopic(pairingTopic, symKey, undefined, this.relayOrigin);
@@ -788,23 +894,27 @@ export class HoneypotWcDappClient {
           if (dec?.type === "wc_session_reject" && dec?.proposalId === proposalId) {
             throw new Error(dec.reason || "Connection rejected in Honeypot Wallet");
           }
-          if (dec?.type === "wc_session_settle" && dec?.responderPublicKey) {
+          if (dec?.type === "wc_session_settle") {
+            if (dec?.proposalId !== proposalId) {
+              continue;
+            }
+            if (typeof dec.mlKemCiphertext !== "string" || !dec.mlKemCiphertext.trim()) {
+              throw new Error(
+                "Security block (PQ-008): wc_session_settle missing mandatory ML-KEM-1024 mlKemCiphertext."
+              );
+            }
+            if (typeof dec?.responderPublicKey !== "string" || !dec.responderPublicKey.trim()) {
+              throw new Error("wc_session_settle missing responderPublicKey.");
+            }
             if (m.sk) void ackTopic(pairingTopic, symKey, [m.sk], this.relayOrigin);
-            const derived =
-              typeof dec.mlKemCiphertext === "string" && dec.mlKemCiphertext.trim()
-                ? await deriveHybridSessionKeyAsDapp(
-                    proposerKp.privateKeyHex,
-                    dec.responderPublicKey,
-                    proposerKem.secretKeyHex,
-                    dec.mlKemCiphertext
-                  )
-                : {
-                    ...(await deriveSessionKeyHex(
-                      proposerKp.privateKeyHex,
-                      dec.responderPublicKey
-                    )),
-                    e2eSuite: "x25519-legacy" as WcE2eSuite,
-                  };
+            const derived = await deriveHybridSessionKeyAsDapp(
+              proposerKp.privateKeyHex,
+              dec.responderPublicKey,
+              proposerKem.secretKeyHex,
+              dec.mlKemCiphertext,
+              proposerKem.publicKeyHex,
+              { pairingTopic, proposalId }
+            );
             this.session = {
               sessionTopic: derived.sessionTopic,
               sessionKeyHex: derived.sessionKeyHex,
@@ -823,7 +933,12 @@ export class HoneypotWcDappClient {
             return this.session;
           }
         } catch (err) {
-          if (err instanceof Error && err.message.includes("rejected")) throw err;
+          if (
+            err instanceof Error &&
+            (err.message.includes("rejected") || err.message.includes("PQ-008"))
+          ) {
+            throw err;
+          }
         }
       }
       await new Promise((r) => setTimeout(r, 500));

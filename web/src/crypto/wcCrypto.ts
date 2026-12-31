@@ -12,27 +12,36 @@
 
 import { x25519 } from "@noble/curves/ed25519";
 import { sha256 } from "@noble/hashes/sha256";
-import { ml_kem768 } from "@noble/post-quantum/ml-kem";
+import { ml_kem1024 } from "@noble/post-quantum/ml-kem";
 import { bytesToHex, hexToBytes } from "./bip";
 import { fromBase64Url, toBase64Url } from "./passkey";
 
 const te = new TextEncoder();
 const td = new TextDecoder();
 
-export type WcE2eSuite = "x25519-mlkem768" | "x25519-legacy";
+export type WcE2eSuite = "x25519-mlkem1024";
+
+export interface WcHandshakeTranscript {
+  pairingTopic?: string;
+  proposalId?: string;
+  proposerX25519PubHex: string;
+  proposerMlKemEkHex: string;
+  responderX25519PubHex: string;
+  mlKemCiphertextHex: string;
+}
 
 export interface X25519Keypair {
   privateKeyHex: string;
   publicKeyHex: string;
 }
 
-export interface MlKem768Keypair {
+export interface MlKem1024Keypair {
   publicKeyHex: string;
   secretKeyHex: string;
 }
 
-export function generateMlKem768Keypair(): MlKem768Keypair {
-  const kp = ml_kem768.keygen();
+export function generateMlKem1024Keypair(): MlKem1024Keypair {
+  const kp = ml_kem1024.keygen();
   try {
     return {
       publicKeyHex: bytesToHex(kp.publicKey),
@@ -149,15 +158,30 @@ export async function deriveSessionKeyHex(
   }
 }
 
+function buildTranscriptSalt(t: WcHandshakeTranscript): Uint8Array {
+  const canonical = [
+    "honeypot:wc:e2e:pq-v3-salt:v1",
+    (t.pairingTopic ?? "").trim().toLowerCase(),
+    (t.proposalId ?? "").trim(),
+    t.proposerX25519PubHex.trim().replace(/^0x/i, "").toLowerCase(),
+    t.proposerMlKemEkHex.trim().replace(/^0x/i, "").toLowerCase(),
+    t.responderX25519PubHex.trim().replace(/^0x/i, "").toLowerCase(),
+    t.mlKemCiphertextHex.trim().replace(/^0x/i, "").toLowerCase(),
+  ].join("\n");
+  return sha256(te.encode(canonical));
+}
+
 /**
- * Post-quantum Hybrid X25519 + ML-KEM-768 WalletConnect session key derivation (Wallet responder side — `WALLET-016`).
- * Combines X25519 ECDH shared secret with ML-KEM-768 encapsulation against the dApp's `proposerMlKemEk`:
- *   `sessionKey = HKDF-SHA256(ikm = x25519Shared || mlKemShared, salt = 0[32], info = "honeypot:wc:e2e:pq-v3", 32)`
+ * Post-quantum Hybrid X25519 + ML-KEM-1024 WalletConnect session key derivation (Wallet responder side — `PQ-008`, `WALLET-016`).
+ * Combines X25519 ECDH shared secret with ML-KEM-1024 encapsulation against the dApp's `proposerMlKemEk`,
+ * binding full handshake transcript keys into the HKDF salt:
+ *   `sessionKey = HKDF-SHA256(ikm = x25519Shared || mlKemShared, salt = SHA256(transcript), info = "honeypot:wc:e2e:pq-v3", 32)`
  */
 export async function deriveHybridSessionKeyAsWallet(
   myX25519PrivateKeyHex: string,
   peerX25519PublicKeyHex: string,
-  peerMlKemEkHex: string
+  peerMlKemEkHex: string,
+  transcriptMeta?: { pairingTopic?: string; proposalId?: string }
 ): Promise<{
   sessionKeyHex: string;
   sessionTopic: string;
@@ -169,8 +193,8 @@ export async function deriveHybridSessionKeyAsWallet(
     throw new Error("Invalid peer X25519 public key (expected 64 hex characters)");
   }
   const cleanEk = peerMlKemEkHex.trim().replace(/^0x/i, "");
-  if (cleanEk.length !== 1184 * 2 || !/^[0-9a-fA-F]+$/.test(cleanEk)) {
-    throw new Error("Invalid peer ML-KEM-768 encapsulation key (expected 1184 bytes hex)");
+  if (cleanEk.length !== 1568 * 2 || !/^[0-9a-fA-F]+$/.test(cleanEk)) {
+    throw new Error("Invalid peer ML-KEM-1024 encapsulation key (expected 1568 bytes hex)");
   }
   const privBytes = hexToBytes(myX25519PrivateKeyHex);
   const peerPubBytes = hexToBytes(peerX25519PublicKeyHex);
@@ -180,18 +204,28 @@ export async function deriveHybridSessionKeyAsWallet(
   let combinedIkm: Uint8Array | null = null;
   let sessionKey: Uint8Array | null = null;
   try {
+    const myPubHex = bytesToHex(x25519.getPublicKey(privBytes));
     xShared = x25519.getSharedSecret(privBytes, peerPubBytes);
     let nonzero = 0;
     for (let i = 0; i < xShared.length; i++) nonzero |= xShared[i];
     if (nonzero === 0) {
       throw new Error("Rejected low-order X25519 peer public key");
     }
-    const encap = ml_kem768.encapsulate(ekBytes);
+    const encap = ml_kem1024.encapsulate(ekBytes);
     kemShared = encap.sharedSecret;
     const mlKemCiphertextHex = bytesToHex(encap.cipherText);
     combinedIkm = new Uint8Array(xShared.length + kemShared.length);
     combinedIkm.set(xShared, 0);
     combinedIkm.set(kemShared, xShared.length);
+
+    const salt = buildTranscriptSalt({
+      pairingTopic: transcriptMeta?.pairingTopic,
+      proposalId: transcriptMeta?.proposalId,
+      proposerX25519PubHex: peerX25519PublicKeyHex,
+      proposerMlKemEkHex: cleanEk,
+      responderX25519PubHex: myPubHex,
+      mlKemCiphertextHex,
+    });
 
     const hkdfKey = await crypto.subtle.importKey(
       "raw",
@@ -204,7 +238,7 @@ export async function deriveHybridSessionKeyAsWallet(
       {
         name: "HKDF",
         hash: "SHA-256",
-        salt: new Uint8Array(32),
+        salt: salt as BufferSource,
         info: te.encode("honeypot:wc:e2e:pq-v3"),
       },
       hkdfKey,
@@ -220,7 +254,7 @@ export async function deriveHybridSessionKeyAsWallet(
       sessionTopic,
       safetyCode,
       mlKemCiphertextHex,
-      e2eSuite: "x25519-mlkem768",
+      e2eSuite: "x25519-mlkem1024",
     };
   } finally {
     privBytes.fill(0);
@@ -232,13 +266,15 @@ export async function deriveHybridSessionKeyAsWallet(
 }
 
 /**
- * Post-quantum Hybrid X25519 + ML-KEM-768 WalletConnect session key derivation (dApp proposer side — `WALLET-016`).
+ * Post-quantum Hybrid X25519 + ML-KEM-1024 WalletConnect session key derivation (dApp proposer side — `PQ-008`, `WALLET-016`).
  */
 export async function deriveHybridSessionKeyAsDapp(
   myX25519PrivateKeyHex: string,
   peerX25519PublicKeyHex: string,
   myMlKemSecretKeyHex: string,
-  mlKemCiphertextHex: string
+  mlKemCiphertextHex: string,
+  myMlKemEkHex = "",
+  transcriptMeta?: { pairingTopic?: string; proposalId?: string }
 ): Promise<{
   sessionKeyHex: string;
   sessionTopic: string;
@@ -249,8 +285,8 @@ export async function deriveHybridSessionKeyAsDapp(
     throw new Error("Invalid peer X25519 public key (expected 64 hex characters)");
   }
   const cleanCt = mlKemCiphertextHex.trim().replace(/^0x/i, "");
-  if (cleanCt.length !== 1088 * 2 || !/^[0-9a-fA-F]+$/.test(cleanCt)) {
-    throw new Error("Invalid ML-KEM-768 ciphertext (expected 1088 bytes hex)");
+  if (cleanCt.length !== 1568 * 2 || !/^[0-9a-fA-F]+$/.test(cleanCt)) {
+    throw new Error("Invalid ML-KEM-1024 ciphertext (expected 1568 bytes hex)");
   }
   const privBytes = hexToBytes(myX25519PrivateKeyHex);
   const peerPubBytes = hexToBytes(peerX25519PublicKeyHex);
@@ -261,16 +297,26 @@ export async function deriveHybridSessionKeyAsDapp(
   let combinedIkm: Uint8Array | null = null;
   let sessionKey: Uint8Array | null = null;
   try {
+    const myPubHex = bytesToHex(x25519.getPublicKey(privBytes));
     xShared = x25519.getSharedSecret(privBytes, peerPubBytes);
     let nonzero = 0;
     for (let i = 0; i < xShared.length; i++) nonzero |= xShared[i];
     if (nonzero === 0) {
       throw new Error("Rejected low-order X25519 peer public key");
     }
-    kemShared = ml_kem768.decapsulate(ctBytes, dkBytes);
+    kemShared = ml_kem1024.decapsulate(ctBytes, dkBytes);
     combinedIkm = new Uint8Array(xShared.length + kemShared.length);
     combinedIkm.set(xShared, 0);
     combinedIkm.set(kemShared, xShared.length);
+
+    const salt = buildTranscriptSalt({
+      pairingTopic: transcriptMeta?.pairingTopic,
+      proposalId: transcriptMeta?.proposalId,
+      proposerX25519PubHex: myPubHex,
+      proposerMlKemEkHex: myMlKemEkHex,
+      responderX25519PubHex: peerX25519PublicKeyHex,
+      mlKemCiphertextHex: cleanCt,
+    });
 
     const hkdfKey = await crypto.subtle.importKey(
       "raw",
@@ -283,7 +329,7 @@ export async function deriveHybridSessionKeyAsDapp(
       {
         name: "HKDF",
         hash: "SHA-256",
-        salt: new Uint8Array(32),
+        salt: salt as BufferSource,
         info: te.encode("honeypot:wc:e2e:pq-v3"),
       },
       hkdfKey,
@@ -298,7 +344,7 @@ export async function deriveHybridSessionKeyAsDapp(
       sessionKeyHex,
       sessionTopic,
       safetyCode,
-      e2eSuite: "x25519-mlkem768",
+      e2eSuite: "x25519-mlkem1024",
     };
   } finally {
     privBytes.fill(0);

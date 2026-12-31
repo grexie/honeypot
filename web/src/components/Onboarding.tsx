@@ -519,7 +519,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
       </header>
 
       <main className="hp-main">
-      <div className="hp-wallet-card hp-onboard">
+      <div className="hp-wallet-card hp-onboard ph-no-capture" data-pii="true">
         <img src="/logo.png" alt="Honeypot logo" className="hp-onboard-logo" />
         <h1>Honeypot Wallet</h1>
         <p className="tagline">Self-custodial passkey wallet for Fortitude and EVM networks.</p>

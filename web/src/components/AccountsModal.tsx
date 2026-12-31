@@ -237,7 +237,7 @@ export const AccountsModal: React.FC<AccountsModalProps> = ({
 
   return (
     <div className="hp-modal-backdrop" onClick={onClose}>
-      <div className="hp-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="hp-modal ph-no-capture" data-pii="true" onClick={(e) => e.stopPropagation()}>
         <div className="hp-modal-header">
           <div className="hp-modal-title">
             <Users size={18} color="var(--honey)" />
@@ -264,7 +264,8 @@ export const AccountsModal: React.FC<AccountsModalProps> = ({
                     onSelect(acct.id);
                     onClose();
                   }}
-                  className="hp-card-box"
+                  className="hp-card-box ph-no-capture"
+                  data-pii="true"
                   style={{
                     marginBottom: 0,
                     cursor: confirming || editing || deleting ? "default" : "pointer",
@@ -556,6 +557,8 @@ export const AccountsModal: React.FC<AccountsModalProps> = ({
                     ref={fortFileInputRef}
                     type="file"
                     accept="application/json,.json,.txt"
+                    className="ph-no-capture"
+                    data-pii="true"
                     style={{ display: "none" }}
                     onChange={(e) => void handleLoadFortKeyFile(e)}
                   />

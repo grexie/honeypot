@@ -464,8 +464,7 @@ export const App: React.FC = () => {
     });
     if (!created) return;
     const secrets: SessionSecretsPlaintext = {
-      ...(unlocked.prfSecret ? { prfSecretB64: toBase64Url(unlocked.prfSecret) } : {}),
-      ...(unlocked.passphrase ? { passphrase: unlocked.passphrase } : {}),
+      ephemeralPayload: unlocked.payload,
       ...(unlocked.passphraseSaltB64 ? { passphraseSaltB64: unlocked.passphraseSaltB64 } : {}),
       ...(unlocked.passphraseScheme ? { passphraseScheme: unlocked.passphraseScheme } : {}),
       ...(unlocked.passphraseKdfParams ? { passphraseKdfParams: unlocked.passphraseKdfParams } : {}),
@@ -476,7 +475,8 @@ export const App: React.FC = () => {
       secrets,
       created.wrapSecret,
       created.sessionToken,
-      created.sessionId
+      created.sessionId,
+      unlocked.vaultId
     );
     saveSessionStorageRecord({
       version: 1,
@@ -534,7 +534,8 @@ export const App: React.FC = () => {
           stored.wrappedSession,
           resumed.wrapSecret,
           stored.sessionToken,
-          stored.sessionId
+          stored.sessionId,
+          stored.vaultId
         );
         const cloudRec = await fetchEncryptedVaultFromCloud({
           vaultId: stored.vaultId,
@@ -564,7 +565,7 @@ export const App: React.FC = () => {
         if (prfSecret) {
           payload = await decryptVaultWithPrf(rec.envelope, prfSecret);
           if (needsCloudPush) {
-            const reEnvelope = await encryptVaultWithPrf(payload, prfSecret);
+            const reEnvelope = await encryptVaultWithPrf(payload, prfSecret, { vaultId: rec.vaultId });
             const pushed = await pushEncryptedVaultToCloud({
               vaultId: rec.vaultId,
               credentialId: stored.credentialId,
@@ -572,7 +573,7 @@ export const App: React.FC = () => {
               authHash: resolvedAuthHash,
               authToken: resolvedAuthToken,
               envelope: reEnvelope,
-              updatedAt: Math.max(Date.now(), rec.updatedAt || payload.updatedAt || 0),
+              updatedAt: Math.max(Date.now(), (rec.updatedAt || 0) + 1, (payload.updatedAt || 0) + 1),
             });
             cloudSynced = pushed.synced;
           }
@@ -596,6 +597,7 @@ export const App: React.FC = () => {
                     scheme: "passphrase-argon2id-hkdf-aes256gcm",
                     kdfParams: upgraded.kdfParams,
                     enforceMinLength: false,
+                    vaultId: rec.vaultId,
                   }
                 );
             const pushed = await pushEncryptedVaultToCloud({
@@ -608,7 +610,7 @@ export const App: React.FC = () => {
                 ? { previousAuthToken: upgraded.previousAuthToken }
                 : {}),
               envelope: envelopeToPush,
-              updatedAt: Math.max(Date.now(), rec.updatedAt || payload.updatedAt || 0),
+              updatedAt: Math.max(Date.now(), (rec.updatedAt || 0) + 1, (payload.updatedAt || 0) + 1),
             });
             cloudSynced = pushed.synced;
             if (!pushed.synced && upgraded.previousAuthToken) {
@@ -617,6 +619,10 @@ export const App: React.FC = () => {
               pendingLegacyAuthToken = upgraded.previousAuthToken;
             }
           }
+        } else if (secrets.ephemeralPayload) {
+          // WALLET-005: Ephemeral session-copy resume without storing permanent PRF/passphrase in sessionStorage.
+          payload = secrets.ephemeralPayload;
+          cloudSynced = (rec.updatedAt ?? 0) <= (payload.updatedAt ?? 0);
         } else {
           clearSessionStorageRecord();
           return;
@@ -654,10 +660,10 @@ export const App: React.FC = () => {
             expiresAt: resumed.expiresAt,
           });
           void establishBrowserSession(restored);
-        } else if (!authHashRotated && (resolvedAuthToken !== secrets.authToken || kdfMetadataChanged)) {
+        } else if (!authHashRotated && (resolvedAuthToken !== secrets.authToken || kdfMetadataChanged || secrets.prfSecretB64 || secrets.passphrase)) {
           const updatedWrappedSession = await wrapSessionSecrets(
             {
-              ...secrets,
+              ephemeralPayload: payload,
               ...(resolvedScheme ? { passphraseScheme: resolvedScheme } : {}),
               ...(resolvedKdfParams ? { passphraseKdfParams: resolvedKdfParams } : {}),
               authToken: resolvedAuthToken,
@@ -665,7 +671,8 @@ export const App: React.FC = () => {
             },
             resumed.wrapSecret,
             stored.sessionToken,
-            stored.sessionId
+            stored.sessionId,
+            rec.vaultId
           );
           saveSessionStorageRecord({
             ...stored,
@@ -854,9 +861,15 @@ export const App: React.FC = () => {
       const job = persistQueueRef.current.then(async () => {
         const active = latestSessionRef.current;
         if (!active || active.vaultId !== cur.vaultId) return;
+        if (!active.prfSecret && !active.passphrase) {
+          // Resumed ephemeral session copy without master PRF/passphrase in memory:
+          // never overwrite encrypted vault with an empty secret (`WALLET-005`).
+          void establishBrowserSession(active);
+          return;
+        }
         // NEVER encrypt or sync passphrase vaults under legacy PBKDF2 (`Grok WALLET-005`)!
         const envelope = active.prfSecret
-          ? await encryptVaultWithPrf(stamped, active.prfSecret)
+          ? await encryptVaultWithPrf(stamped, active.prfSecret, { vaultId: active.vaultId })
           : await encryptVaultWithPassphrase(
               stamped,
               active.passphrase ?? "",
@@ -865,6 +878,7 @@ export const App: React.FC = () => {
                 scheme: "passphrase-argon2id-hkdf-aes256gcm",
                 kdfParams: active.passphraseKdfParams ?? { ...DEFAULT_ARGON2_PARAMS },
                 enforceMinLength: false,
+                vaultId: active.vaultId,
               }
             );
 
@@ -996,6 +1010,7 @@ export const App: React.FC = () => {
       activeAccount,
       derivedAccounts,
       activeNetwork,
+      sharedAccountIds: session.payload.mcpSharedAccountIds,
     })
       .then((publicProfile) => {
         if (cancelled) return;
@@ -1116,7 +1131,7 @@ export const App: React.FC = () => {
       ...cur.payload,
       updatedAt: Math.max(Date.now(), (cur.payload.updatedAt || 0) + 1),
     };
-    const envelope = await encryptVaultWithPrf(stampedPayload, prf);
+    const envelope = await encryptVaultWithPrf(stampedPayload, prf, { vaultId });
     const seedFingerprint = computeSeedFingerprint(stampedPayload.mnemonic);
     const sync = await pushEncryptedVaultToCloud({
       vaultId,
@@ -1690,13 +1705,20 @@ export const App: React.FC = () => {
       }
       const rawTyped = (req.params[1] ?? req.params[0]) as any;
       const parsedTyped = typeof rawTyped === "string" ? JSON.parse(rawTyped) : rawTyped;
-      if (parsedTyped?.domain?.chainId !== undefined && parsedTyped?.domain?.chainId !== null) {
-        const domainChainId = Number(parsedTyped.domain.chainId);
-        if (!Number.isSafeInteger(domainChainId) || domainChainId !== targetNet.chainId) {
-          throw new Error(
-            `Typed data domain chainId (${String(parsedTyped.domain.chainId)}) does not match requested chain (${targetNet.chainId}).`
-          );
-        }
+      if (
+        parsedTyped?.domain?.chainId === undefined ||
+        parsedTyped?.domain?.chainId === null ||
+        parsedTyped?.domain?.chainId === ""
+      ) {
+        throw new Error(
+          `Security block (${req.method}): EIP-712 domain.chainId is required and must match requested chain (${targetNet.chainId}) to prevent cross-chain signature replay.`
+        );
+      }
+      const domainChainId = Number(parsedTyped.domain.chainId);
+      if (!Number.isSafeInteger(domainChainId) || domainChainId !== targetNet.chainId) {
+        throw new Error(
+          `Typed data domain chainId (${String(parsedTyped.domain.chainId)}) does not match requested chain (${targetNet.chainId}).`
+        );
       }
       result = await signTypedDataV4(activeAccount.evmPrivateKeyHex, parsedTyped);
     } else if (req.method === "wallet_switchEthereumChain") {
@@ -1941,6 +1963,7 @@ export const App: React.FC = () => {
         contractAddress,
         claimLabel,
         origin: req.peer.url || req.peer.name,
+        sessionTopic: req.sessionTopic,
         claimNonceHex: p.claim_nonce_hex ?? p.claimNonceHex,
       });
       await persistSavedClaims([
@@ -1952,6 +1975,7 @@ export const App: React.FC = () => {
           ...(rawFromContract ? { fromContract: rawFromContract } : {}),
           kind: "vault",
           origin: req.peer.url || req.peer.name,
+          sessionTopic: req.sessionTopic,
           claimLabel: computed.claimLabel,
           scopedLabel: computed.scopedLabel,
           domainSepHex: computed.domainSepHex,
@@ -2121,6 +2145,7 @@ export const App: React.FC = () => {
             fromContract: act.fromContract,
             claimLabel: act.claimLabel ?? undefined,
             origin: peerOrigin,
+            sessionTopic: req.sessionTopic,
             claimSecretHex: act.claimSecretHex ?? undefined,
             claimNonceHex: act.claimNonceHex ?? undefined,
             amount: act.amount ?? undefined,
@@ -2143,6 +2168,7 @@ export const App: React.FC = () => {
             fromPool: act.fromPool,
             claimLabel: act.claimLabel ?? undefined,
             origin: peerOrigin,
+            sessionTopic: req.sessionTopic,
             claimSecretHex: act.claimSecretHex ?? undefined,
             claimNonceHex: act.claimNonceHex ?? undefined,
             l1Spends: spends,
@@ -2267,6 +2293,7 @@ export const App: React.FC = () => {
               scoped: act.scoped,
               attachedValue: attached,
               origin: peerOrigin,
+              sessionTopic: req.sessionTopic,
             },
             l1Spends: spends,
             l1AnchorRoot: anchorRoot,
@@ -2670,8 +2697,12 @@ export const App: React.FC = () => {
         derivedAccounts={derivedAccounts}
         activeNetwork={activeNetwork}
         onAuthorizeAction={authorizeDestructiveAction}
-        onMcpLinked={async () => {
-          await persistPayload((prev) => ({ ...prev, mcpLinked: true }));
+        onMcpLinked={async (sharedAccountIds) => {
+          await persistPayload((prev) => ({
+            ...prev,
+            mcpLinked: true,
+            mcpSharedAccountIds: sharedAccountIds,
+          }));
         }}
         onLock={() => lockWallet("Honeypot locked.")}
       >
@@ -2977,7 +3008,11 @@ export const App: React.FC = () => {
           </button>
 
           <div className="hp-wallet-header-right">
-            <button className="hp-pill-btn" onClick={() => setShowAccounts(true)}>
+            <button
+              className="hp-pill-btn ph-no-capture"
+              data-pii="true"
+              onClick={() => setShowAccounts(true)}
+            >
               <Users size={14} />
               <span>{activeAccount.label}</span>
               <ChevronDown size={14} />
@@ -2994,8 +3029,8 @@ export const App: React.FC = () => {
         </div>
 
         {/* Hero Balance Area */}
-        <div className="hp-hero">
-          <div className="hp-balance-usd">
+        <div className="hp-hero ph-no-capture" data-pii="true">
+          <div className="hp-balance-usd ph-no-capture" data-pii="true">
             {isInitialScopeLoading ? (
               <span
                 style={{
@@ -3027,7 +3062,12 @@ export const App: React.FC = () => {
 
           <div>
             {accountSupportsActiveNetwork ? (
-              <button className="hp-addr-row" onClick={handleCopyActiveAddress} title="Copy shielded address">
+              <button
+                className="hp-addr-row ph-no-capture"
+                data-pii="true"
+                onClick={handleCopyActiveAddress}
+                title="Copy shielded address"
+              >
                 {activeNetwork.kind === "fortitude" && <Shield size={13} color="var(--fortitude-soft)" />}
                 <span>
                   {activeNetwork.kind === "fortitude"
@@ -3292,7 +3332,8 @@ export const App: React.FC = () => {
                   return (
                     <div
                       key={tok.address}
-                      className="hp-token-row"
+                      className="hp-token-row ph-no-capture"
+                      data-pii="true"
                       onClick={() => {
                         if (isReputation) {
                           setReceiveInitialTab("frc20tag");
@@ -3367,7 +3408,11 @@ export const App: React.FC = () => {
                   );
                   if (openClaims.length === 0 && pendingExits.length === 0) return null;
                   return (
-                    <div className="hp-card-box" style={{ marginTop: 12, fontSize: "0.78rem" }}>
+                    <div
+                      className="hp-card-box ph-no-capture"
+                      data-pii="true"
+                      style={{ marginTop: 12, fontSize: "0.78rem" }}
+                    >
                       <div className="hp-row" style={{ marginBottom: 8 }}>
                         <strong style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                           <Shield size={14} color="#9340ff" />
@@ -3581,7 +3626,7 @@ export const App: React.FC = () => {
                 session.payload.activity.map((ev) => {
                   const net = findNetwork(ev.chainKey, allNetworks);
                   return (
-                    <div key={ev.id} className="hp-card-box">
+                    <div key={ev.id} className="hp-card-box ph-no-capture" data-pii="true">
                       <div className="hp-row" style={{ marginBottom: 4 }}>
                         <strong style={{ fontSize: "0.85rem" }}>{ev.summary}</strong>
                         <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
@@ -4148,7 +4193,9 @@ export const App: React.FC = () => {
                 fortitudeMeta.shieldedDisplayId = sh.display_id;
                 fortitudeMeta.shieldedRecipientHash = shieldedRecipientHash;
               } catch (err) {
-                console.warn("[Honeypot] Failed to derive shielded WC metadata:", err);
+                console.error("[honeypot:wc] deriveShieldedMetadata failed", {
+                  reason: err instanceof Error ? err.message : "unknown_error",
+                });
               }
               if (approvedContractTagTargets.length > 0) {
                 const contractTags: Record<string, string> = {};
@@ -4157,7 +4204,9 @@ export const App: React.FC = () => {
                     const tagBytes = await getFortShieldedContractTag(fortAcct, target);
                     contractTags[target] = bytesToHex(tagBytes);
                   } catch (err) {
-                    console.warn(`[Honeypot] Failed to derive contractTag for ${target}:`, err);
+                    console.error("[honeypot:wc] deriveContractTag failed", {
+                      reason: err instanceof Error ? err.message : "unknown_error",
+                    });
                   }
                 }
                 if (Object.keys(contractTags).length > 0) {

@@ -313,6 +313,11 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
           });
           setStatusMsg("Approval submitted! Waiting for on-chain receipt...");
           await waitForEvmTransactionReceipt(fromNetwork, appHash, 90_000);
+          if (Date.now() - quote.fetchedAt > 60_000) {
+            throw new Error(
+              "Quote expired while waiting for ERC-20 approval to confirm. Refresh your quote before executing."
+            );
+          }
         }
       }
 
@@ -390,7 +395,7 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
   const fromBal = fromNetwork.key === activeNetwork.key ? balances[fromToken.address] ?? 0n : null;
 
   return (
-    <div>
+    <div className="ph-no-capture" data-pii="true">
       {!activeNetwork.supportsSwap && (
         <div className="hp-alert" style={{ fontSize: "0.78rem" }}>
           <ShieldAlert size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />

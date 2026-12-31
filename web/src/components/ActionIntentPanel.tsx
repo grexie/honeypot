@@ -52,6 +52,9 @@ import {
   type SavedClaimEntry,
   type ShieldedBalanceResponseItem,
 } from "../services/shieldedActions";
+import { decodeEvmCalldata, decodeFrc20Calldata } from "../services/calldataDecoders";
+import { simulateFortitudeWriteCall } from "../services/oracleBridge";
+import { fetchVerifiedContractCircuits } from "../services/verifiedCircuits";
 import type { NetworkConfig } from "../services/networks";
 import {
   broadcastEvmRawTx,
@@ -166,6 +169,93 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
   const [consentedTagContracts, setConsentedTagContracts] = useState<Record<string, boolean>>({});
   const [consentedBalanceKeys, setConsentedBalanceKeys] = useState<Record<string, boolean>>({});
   const [copiedPermit, setCopiedPermit] = useState(false);
+  const [verifiedPermitSpenderName, setVerifiedPermitSpenderName] = useState<string | null>(null);
+  const [callSimResult, setCallSimResult] = useState<{
+    status: "idle" | "running" | "ok" | "error";
+    message?: string;
+  }>({ status: "idle" });
+  const [simFailAck, setSimFailAck] = useState(false);
+
+  const targetNetwork = useMemo(() => {
+    if (!action) return null;
+    return (
+      allNetworks.find((n) => n.chainId === action.chain_id && !n.isComingSoon) ??
+      allNetworks.find((n) => n.chainId === action.chain_id) ??
+      null
+    );
+  }, [allNetworks, action]);
+
+  useEffect(() => {
+    setCallSimResult({ status: "idle" });
+    setSimFailAck(false);
+    setVerifiedPermitSpenderName(null);
+    if (!unlocked || !action || !targetNetwork || targetNetwork.kind !== "fortitude") return;
+    if (action.kind === "scoped_permit" && action.payload?.spender_address) {
+      let cancelled = false;
+      void fetchVerifiedContractCircuits(
+        targetNetwork,
+        String(action.payload.spender_address)
+      )
+        .then((v) => {
+          if (!cancelled && v?.contractName) {
+            setVerifiedPermitSpenderName(v.contractName);
+          }
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (action.kind !== "contract_call" || !action.target || !action.calldata_hex || !activeAccount?.fortitude) {
+      return;
+    }
+    let cancelled = false;
+    setCallSimResult({ status: "running" });
+    void (async () => {
+      try {
+        await ensureFortZkReady();
+        const tagBytes = await getFortShieldedContractTag(activeAccount.fortitude!, action.target);
+        const rawBytes = hexToBytes(action.calldata_hex!);
+        const hasPlaceholders =
+          (Array.isArray(action.payload?.scoped_tag_slots) && action.payload.scoped_tag_slots.length > 0) ||
+          (Array.isArray(action.payload?.derived_slots) && action.payload.derived_slots.length > 0) ||
+          (Array.isArray(action.payload?.payout_slots) && action.payload.payout_slots.length > 0);
+        if (hasPlaceholders) {
+          if (!cancelled) {
+            setCallSimResult({
+              status: "ok",
+              message: "Dry-run simulation deferred until Passkey unlocks wallet-derived slot patching.",
+            });
+          }
+          return;
+        }
+        const res = await simulateFortitudeWriteCall({
+          network: targetNetwork,
+          contractAddress: action.target,
+          calldataHex: bytesToHex(rawBytes),
+          callerTagHex: bytesToHex(tagBytes),
+        });
+        if (cancelled) return;
+        if (res.ok) {
+          setCallSimResult({
+            status: "ok",
+            message: res.outputHex
+              ? `Dry-run succeeded (output 0x${res.outputHex.slice(0, 24)}${res.outputHex.length > 24 ? "…" : ""})`
+              : "Dry-run simulation succeeded.",
+          });
+        } else {
+          setCallSimResult({ status: "error", message: res.error || "Dry-run reverted." });
+        }
+      } catch (simErr: any) {
+        if (!cancelled) {
+          setCallSimResult({ status: "error", message: simErr?.message || "Simulation failed." });
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [unlocked, action, targetNetwork, activeAccount?.fortitude]);
 
   const authHeaders = useMemo((): Record<string, string> => {
     const h: Record<string, string> = {};
@@ -240,15 +330,6 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
       active = false;
     };
   }, [actionId, unlocked, vaultId, authToken, authHeaders]);
-
-  const targetNetwork = useMemo(() => {
-    if (!action) return null;
-    return (
-      allNetworks.find((n) => n.chainId === action.chain_id && !n.isComingSoon) ??
-      allNetworks.find((n) => n.chainId === action.chain_id) ??
-      null
-    );
-  }, [allNetworks, action]);
 
   const parsedScopedPermit = useMemo(() => {
     if (!action || action.kind !== "scoped_permit") return null;
@@ -401,6 +482,11 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
         return;
       }
 
+      if (action.kind === "send" && action.symbol && action.symbol.toUpperCase() !== targetNetwork.symbol.toUpperCase()) {
+        throw new Error(
+          `Security block: native send symbol "${action.symbol}" does not match ${targetNetwork.name} native currency (${targetNetwork.symbol}).`
+        );
+      }
       if (targetNetwork.kind === "fortitude") {
         if (!activeAccount.fortitude) {
           throw new Error("Selected account does not have a Fortitude key.");
@@ -889,6 +975,19 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
             chainId: identity.chainId,
             genesisHash: identity.genesisHash,
           });
+          // Dry-run simulate patched contract_call before broadcasting (`WALLET-006`)
+          const callerTag = await getFortShieldedContractTag(activeAccount.fortitude, action.target);
+          const sim = await simulateFortitudeWriteCall({
+            network: targetNetwork,
+            contractAddress: action.target,
+            calldataHex: bytesToHex(patched.payload),
+            callerTagHex: bytesToHex(callerTag),
+          });
+          if (!sim.ok && !simFailAck) {
+            throw new Error(
+              `Dry-run simulation failed (${sim.error || "contract reverted"}). Check the acknowledgement box to override.`
+            );
+          }
           const res = await submitFortitudeTx(targetNetwork, tx);
           hash = res.tx_hash;
         }
@@ -1028,8 +1127,26 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
     }
   }, [action]);
   const permitCbPreview = permitNormalized?.callbackDataHex
-    ? decodePermitCallbackPreview(permitNormalized.callbackDataHex)
+    ? decodePermitCallbackPreview(permitNormalized.callbackDataHex, verifiedPermitSpenderName)
     : null;
+  const decodedContractCall = useMemo(() => {
+    if (action?.kind !== "contract_call" || !action.calldata_hex) return null;
+    if (targetNetwork?.kind === "evm") {
+      return { kind: "evm" as const, decoded: decodeEvmCalldata(action.calldata_hex) };
+    }
+    return { kind: "frc20" as const, decoded: decodeFrc20Calldata(action.calldata_hex) };
+  }, [action, targetNetwork?.kind]);
+
+  const formatDisplayValue = (v: unknown): string => {
+    if (typeof v === "object" && v !== null) {
+      try {
+        return JSON.stringify(v);
+      } catch {
+        return String(v);
+      }
+    }
+    return String(v);
+  };
 
   const formatBaseUnitsPreview = (raw?: string, sym?: string): string => {
     if (!raw) return "0";
@@ -1061,7 +1178,7 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
       </header>
 
       <main className="hp-main">
-        <div className="hp-wallet-card" style={{ padding: 22 }}>
+        <div className="hp-wallet-card ph-no-capture" data-pii="true" style={{ padding: 22 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: "1.05rem" }}>
               {action?.kind === "shielded_action" || action?.kind === "scoped_permit" ? (
@@ -1422,19 +1539,19 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                       ? [
                           ...Object.entries(act.args ?? {}).map(([k, v]): [string, string] => [
                             `arg.${k}`,
-                            String(v),
+                            formatDisplayValue(v),
                           ]),
                           ...Object.entries(act.publicU128s ?? {}).map(([k, v]): [string, string] => [
                             k,
-                            String(v),
+                            formatDisplayValue(v),
                           ]),
                           ...Object.entries(act.publicU64s ?? {}).map(([k, v]): [string, string] => [
                             k,
-                            String(v),
+                            formatDisplayValue(v),
                           ]),
                           ...Object.entries(act.publicBytes32 ?? {}).map(([k, v]): [string, string] => [
                             k,
-                            String(v),
+                            formatDisplayValue(v),
                           ]),
                         ]
                       : [];
@@ -1783,8 +1900,69 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                         <span className="hp-mono" style={{ fontWeight: 700, fontSize: "0.78rem" }}>
                           {action.kind === "contract_call"
                             ? formatBaseUnitsPreview(action.amount, "FORT")
-                            : `${action.amount} ${action.symbol || targetNetwork?.symbol || ""}`}
+                            : `${action.amount} ${targetNetwork?.symbol || action.symbol || ""} (Native)`.trim()}
                         </span>
+                      </div>
+                    )}
+                    {action.kind === "contract_call" && decodedContractCall?.decoded && (
+                      <div
+                        className={`hp-alert ${
+                          (decodedContractCall.kind === "frc20" && decodedContractCall.decoded.isUnlimited) ||
+                          (decodedContractCall.kind === "evm" && decodedContractCall.decoded.isHighRisk)
+                            ? "error"
+                            : ""
+                        }`}
+                        style={{ marginTop: 4, marginBottom: 0, fontSize: "0.74rem" }}
+                      >
+                        <div>
+                          <strong>Decoded Call:</strong> {decodedContractCall.decoded.action}
+                        </div>
+                        {decodedContractCall.kind === "frc20" && decodedContractCall.decoded.tagHex && (
+                          <div className="hp-mono" style={{ wordBreak: "break-all" }}>
+                            Tag: 0x{decodedContractCall.decoded.tagHex}
+                          </div>
+                        )}
+                        {decodedContractCall.kind === "evm" && decodedContractCall.decoded.target && (
+                          <div className="hp-mono" style={{ wordBreak: "break-all" }}>
+                            Target: {decodedContractCall.decoded.target}
+                          </div>
+                        )}
+                        {decodedContractCall.decoded.rawAmount !== undefined && (
+                          <div className="hp-mono">
+                            Raw Amount:{" "}
+                            {decodedContractCall.kind === "frc20" && decodedContractCall.decoded.isUnlimited
+                              ? "UNLIMITED (MAX_UINT)"
+                              : decodedContractCall.decoded.rawAmount.toString()}
+                          </div>
+                        )}
+                        {decodedContractCall.kind === "frc20" && decodedContractCall.decoded.isUnlimited && (
+                          <div style={{ marginTop: 3 }}>
+                            <strong>HIGH RISK:</strong> Grants unlimited token spending allowance!
+                          </div>
+                        )}
+                        {decodedContractCall.kind === "evm" && decodedContractCall.decoded.riskMessage && (
+                          <div style={{ marginTop: 3 }}>{decodedContractCall.decoded.riskMessage}</div>
+                        )}
+                      </div>
+                    )}
+                    {action.kind === "contract_call" && callSimResult.status !== "idle" && (
+                      <div
+                        className={`hp-alert ${callSimResult.status === "error" ? "error" : ""}`}
+                        style={{ marginTop: 4, marginBottom: 0, fontSize: "0.73rem" }}
+                      >
+                        {callSimResult.status === "running"
+                          ? "Running dry-run contract simulation..."
+                          : callSimResult.message}
+                        {callSimResult.status === "error" && (
+                          <label style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6, cursor: "pointer" }}>
+                            <input
+                              type="checkbox"
+                              checked={simFailAck}
+                              onChange={(e) => setSimFailAck(e.target.checked)}
+                            />
+                            <span>I understand the dry-run failed and want to force execution anyway</span>
+                          </label>
+                        )}
                       </div>
                     )}
                     <div>
@@ -1873,7 +2051,8 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                   busy ||
                   !targetNetwork ||
                   invalidCanonicalIntent ||
-                  Boolean(action.kind === "contract_call" && action.sponsored)
+                  Boolean(action.kind === "contract_call" && action.sponsored) ||
+                  Boolean(action.kind === "contract_call" && callSimResult.status === "error" && !simFailAck)
                 }
                 onClick={() => void handleExecute()}
               >

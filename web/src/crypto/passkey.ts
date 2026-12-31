@@ -40,7 +40,7 @@ export const MIN_NEW_PASSPHRASE_LEN = 12;
 export const DEFAULT_ARGON2_PARAMS = { t: 2, m: 19_456, p: 1 } as const; // OWASP 2024 Argon2id (19 MiB, t=2, p=1)
 
 export interface EncryptedVaultEnvelope {
-  version: 1;
+  version: 1 | 2;
   scheme:
     | "webauthn-prf-aes256gcm"
     | "passphrase-pbkdf2-aes256gcm"
@@ -48,18 +48,21 @@ export interface EncryptedVaultEnvelope {
     | "passphrase-argon2id-hkdf-aes256gcm";
   encoding?: "gzip" | "padded-v1";
   kdfParams?: { t: number; m: number; p: number };
+  vaultId?: string;
   saltB64: string;
   ivB64: string;
   ciphertextB64: string;
 }
 
 export interface WrappedSessionSecrets {
-  version: 1;
+  version: 1 | 2;
   ivB64: string;
   ciphertextB64: string;
 }
 
 export interface SessionSecretsPlaintext {
+  /** Ephemeral in-session copy of decrypted vault payload (`WALLET-005` — never stores permanent `prfSecretB64` / `passphrase` in sessionStorage). */
+  ephemeralPayload?: VaultPayload;
   prfSecretB64?: string;
   passphrase?: string;
   passphraseSaltB64?: string;
@@ -117,6 +120,8 @@ export interface VaultPayload {
   autoLockMinutes?: number;
   /** Per-vault opt-in flag indicating MCP public directory sync is authorized for THIS vault (`WALLET-015`). */
   mcpLinked?: boolean;
+  /** Explicit per-account opt-in list for MCP directory sync (`PRIVACY-004`, defaults to active account only). */
+  mcpSharedAccountIds?: string[];
   customTokens: {
     chainKey: string;
     address: string;
@@ -155,6 +160,7 @@ export interface VaultPayload {
     fromContract?: string;
     kind: "vault" | "frc34";
     origin?: string;
+    sessionTopic?: string;
     claimLabel: string;
     scopedLabel: string;
     domainSepHex: string;
@@ -247,39 +253,49 @@ export async function createPasskeyWithPrf(passkeyName = "Honeypot Wallet"): Pro
   crypto.getRandomValues(userId);
   const humanLabel = passkeyName.trim() || "Honeypot Wallet";
 
-  const cred = (await navigator.credentials.create({
-    publicKey: {
-      rp: { id: rpId, name: "Honeypot" },
-      user: {
-        id: userId,
-        name: humanLabel,
-        displayName: humanLabel,
-      },
-      challenge,
-      // Prefer IETF COSE post-quantum ML-DSA algorithms (FIPS 204: -49 ML-DSA-65, -50 ML-DSA-87,
-      // -48 ML-DSA-44) when supported by platform authenticators, falling back cleanly to ES256 /
-      // RS256. Note: vault security relies strictly on the symmetric HMAC-SHA-256 PRF output, not
-      // on the WebAuthn signature algorithm.
-      pubKeyCredParams: [
-        { type: "public-key", alg: -49 }, // ML-DSA-65 (FIPS 204)
-        { type: "public-key", alg: -50 }, // ML-DSA-87 (FIPS 204)
-        { type: "public-key", alg: -48 }, // ML-DSA-44 (FIPS 204)
-        { type: "public-key", alg: -7 },  // ES256 fallback
-        { type: "public-key", alg: -257 }, // RS256 fallback
-      ],
-      authenticatorSelection: {
-        residentKey: "required",
-        requireResidentKey: true,
-        userVerification: "required",
-      },
-      timeout: 60_000,
-      extensions: {
-        prf: {
-          eval: { first: PRF_SALT_V1 },
+  let cred: PublicKeyCredential | null;
+  try {
+    cred = (await navigator.credentials.create({
+      publicKey: {
+        rp: { id: rpId, name: "Honeypot" },
+        user: {
+          id: userId,
+          name: humanLabel,
+          displayName: humanLabel,
         },
-      } as AuthenticationExtensionsClientInputs,
-    },
-  })) as PublicKeyCredential | null;
+        challenge,
+        // Prefer IETF COSE post-quantum ML-DSA algorithms (FIPS 204: -49 ML-DSA-65, -50 ML-DSA-87,
+        // -48 ML-DSA-44) when supported by platform authenticators, falling back cleanly to ES256 /
+        // RS256. Note: vault security relies strictly on the symmetric HMAC-SHA-256 PRF output, not
+        // on the WebAuthn signature algorithm.
+        pubKeyCredParams: [
+          { type: "public-key", alg: -49 }, // ML-DSA-65 (FIPS 204)
+          { type: "public-key", alg: -50 }, // ML-DSA-87 (FIPS 204)
+          { type: "public-key", alg: -48 }, // ML-DSA-44 (FIPS 204)
+          { type: "public-key", alg: -7 },  // ES256 fallback
+          { type: "public-key", alg: -257 }, // RS256 fallback
+        ],
+        authenticatorSelection: {
+          residentKey: "required",
+          requireResidentKey: true,
+          userVerification: "required",
+        },
+        timeout: 60_000,
+        extensions: {
+          prf: {
+            eval: { first: PRF_SALT_V1 },
+          },
+        } as AuthenticationExtensionsClientInputs,
+      },
+    })) as PublicKeyCredential | null;
+  } catch (err: any) {
+    console.error("[honeypot:passkey] createPasskey failed", {
+      code: err?.name || "WEBAUTHN_CREATE_ERROR",
+      status: 0,
+      reason: err?.message || "WebAuthn create failed",
+    });
+    throw err;
+  }
 
   if (!cred) throw new Error("Passkey registration was cancelled.");
   const credentialId = toBase64Url(new Uint8Array(cred.rawId));
@@ -309,20 +325,30 @@ export async function authenticateWithPasskey(credentialId?: string): Promise<Pa
     ? [{ type: "public-key", id: fromBase64Url(credentialId) as BufferSource }]
     : undefined;
 
-  const assertion = (await navigator.credentials.get({
-    publicKey: {
-      rpId,
-      challenge,
-      allowCredentials,
-      userVerification: "required",
-      timeout: 60_000,
-      extensions: {
-        prf: {
-          eval: { first: PRF_SALT_V1 },
-        },
-      } as AuthenticationExtensionsClientInputs,
-    },
-  })) as PublicKeyCredential | null;
+  let assertion: PublicKeyCredential | null;
+  try {
+    assertion = (await navigator.credentials.get({
+      publicKey: {
+        rpId,
+        challenge,
+        allowCredentials,
+        userVerification: "required",
+        timeout: 60_000,
+        extensions: {
+          prf: {
+            eval: { first: PRF_SALT_V1 },
+          },
+        } as AuthenticationExtensionsClientInputs,
+      },
+    })) as PublicKeyCredential | null;
+  } catch (err: any) {
+    console.error("[honeypot:passkey] authenticateWithPasskey failed", {
+      code: err?.name || "WEBAUTHN_GET_ERROR",
+      status: 0,
+      reason: err?.message || "WebAuthn get failed",
+    });
+    throw err;
+  }
 
   if (!assertion) throw new Error("Passkey authentication was cancelled.");
   const resolvedId = toBase64Url(new Uint8Array(assertion.rawId));
@@ -458,6 +484,41 @@ export async function derivePassphraseVaultKeys(
   }
 }
 
+export function clampArgon2Params(
+  params?: { t?: number; m?: number; p?: number }
+): { t: number; m: number; p: number } {
+  return {
+    t: Math.max(2, Math.min(8, Math.floor(params?.t || DEFAULT_ARGON2_PARAMS.t))),
+    m: Math.max(16_384, Math.min(131_072, Math.floor(params?.m || DEFAULT_ARGON2_PARAMS.m))),
+    p: Math.max(1, Math.min(4, Math.floor(params?.p || DEFAULT_ARGON2_PARAMS.p))),
+  };
+}
+
+export function buildVaultEnvelopeAad(meta: {
+  version: number;
+  scheme: EncryptedVaultEnvelope["scheme"];
+  encoding?: EncryptedVaultEnvelope["encoding"];
+  kdfParams?: { t: number; m: number; p: number };
+  vaultId?: string;
+  saltB64: string;
+}): Uint8Array {
+  const canonical = JSON.stringify({
+    version: meta.version,
+    scheme: meta.scheme,
+    encoding: meta.encoding ?? null,
+    kdfParams: meta.kdfParams
+      ? {
+          t: Math.floor(meta.kdfParams.t),
+          m: Math.floor(meta.kdfParams.m),
+          p: Math.floor(meta.kdfParams.p),
+        }
+      : null,
+    vaultId: meta.vaultId ?? null,
+    saltB64: meta.saltB64,
+  });
+  return te.encode(canonical);
+}
+
 /**
  * Derives per-vault Argon2id (memory-hard) master key, then expands with HKDF-SHA256
  * using distinct domain separation for AES-256-GCM encryption vs cloud write-auth token (`WALLET-018`, `Grok WALLET-005`).
@@ -467,9 +528,7 @@ export async function derivePassphraseVaultKeysV3(
   salt: Uint8Array,
   params: { t: number; m: number; p: number } = DEFAULT_ARGON2_PARAMS
 ): Promise<{ encKey: CryptoKey; authToken: string; authHash: string }> {
-  const t = Math.max(2, Math.min(8, Math.floor(params.t || DEFAULT_ARGON2_PARAMS.t)));
-  const m = Math.max(16_384, Math.min(131_072, Math.floor(params.m || DEFAULT_ARGON2_PARAMS.m)));
-  const p = Math.max(1, Math.min(4, Math.floor(params.p || DEFAULT_ARGON2_PARAMS.p)));
+  const { t, m, p } = clampArgon2Params(params);
   const passBytes = te.encode(passphrase);
   let masterBits: Uint8Array | null = null;
   let authArr: Uint8Array | null = null;
@@ -637,26 +696,36 @@ async function decodeDecryptedPayload(
 
 export async function encryptVaultWithPrf(
   payload: VaultPayload,
-  prfSecret: Uint8Array
+  prfSecret: Uint8Array,
+  opts?: { vaultId?: string }
 ): Promise<EncryptedVaultEnvelope> {
   const salt = new Uint8Array(16);
   const iv = new Uint8Array(12);
   crypto.getRandomValues(salt);
   crypto.getRandomValues(iv);
+  const saltB64 = toBase64Url(salt);
   const key = await deriveAesKeyFromPrf(prfSecret, salt);
   const pt = te.encode(JSON.stringify(payload));
   const padded = padPlaintextToBucket(pt);
+  const aad = buildVaultEnvelopeAad({
+    version: 2,
+    scheme: "webauthn-prf-aes256gcm",
+    encoding: "padded-v1",
+    ...(opts?.vaultId ? { vaultId: opts.vaultId } : {}),
+    saltB64,
+  });
   try {
     const ct = await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv: iv as BufferSource },
+      { name: "AES-GCM", iv: iv as BufferSource, additionalData: aad as BufferSource },
       key,
       padded as BufferSource
     );
     return {
-      version: 1,
+      version: 2,
       scheme: "webauthn-prf-aes256gcm",
       encoding: "padded-v1",
-      saltB64: toBase64Url(salt),
+      ...(opts?.vaultId ? { vaultId: opts.vaultId } : {}),
+      saltB64,
       ivB64: toBase64Url(iv),
       ciphertextB64: toBase64Url(new Uint8Array(ct)),
     };
@@ -674,8 +743,21 @@ export async function decryptVaultWithPrf(
   const iv = fromBase64Url(envelope.ivB64);
   const ct = fromBase64Url(envelope.ciphertextB64);
   const key = await deriveAesKeyFromPrf(prfSecret, salt);
+  const aad =
+    envelope.version >= 2
+      ? buildVaultEnvelopeAad({
+          version: envelope.version,
+          scheme: envelope.scheme,
+          encoding: envelope.encoding,
+          kdfParams: envelope.kdfParams,
+          vaultId: envelope.vaultId,
+          saltB64: envelope.saltB64,
+        })
+      : undefined;
   const ptBuf = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: iv as BufferSource },
+    aad
+      ? { name: "AES-GCM", iv: iv as BufferSource, additionalData: aad as BufferSource }
+      : { name: "AES-GCM", iv: iv as BufferSource },
     key,
     ct as BufferSource
   );
@@ -695,6 +777,7 @@ export async function encryptVaultWithPassphrase(
     scheme?: "passphrase-argon2id-hkdf-aes256gcm" | "passphrase-pbkdf2-hkdf-aes256gcm";
     kdfParams?: { t: number; m: number; p: number };
     enforceMinLength?: boolean;
+    vaultId?: string;
   }
 ): Promise<EncryptedVaultEnvelope> {
   const enforceMin = opts?.enforceMinLength ?? !existingSaltB64;
@@ -702,13 +785,15 @@ export async function encryptVaultWithPassphrase(
     throw new Error(`Passphrase must be at least ${MIN_NEW_PASSPHRASE_LEN} characters long.`);
   }
   const scheme = opts?.scheme ?? "passphrase-argon2id-hkdf-aes256gcm";
-  const kdfParams = scheme === "passphrase-argon2id-hkdf-aes256gcm"
-    ? (opts?.kdfParams ?? { ...DEFAULT_ARGON2_PARAMS })
-    : undefined;
+  const kdfParams =
+    scheme === "passphrase-argon2id-hkdf-aes256gcm"
+      ? clampArgon2Params(opts?.kdfParams)
+      : undefined;
   const salt = existingSaltB64 ? fromBase64Url(existingSaltB64) : new Uint8Array(16);
   if (!existingSaltB64) {
     crypto.getRandomValues(salt);
   }
+  const saltB64 = toBase64Url(salt);
   const iv = new Uint8Array(12);
   crypto.getRandomValues(iv);
   const { encKey } =
@@ -717,18 +802,27 @@ export async function encryptVaultWithPassphrase(
       : await derivePassphraseVaultKeys(passphrase, salt);
   const pt = te.encode(JSON.stringify(payload));
   const padded = padPlaintextToBucket(pt);
+  const aad = buildVaultEnvelopeAad({
+    version: 2,
+    scheme,
+    encoding: "padded-v1",
+    ...(kdfParams ? { kdfParams } : {}),
+    ...(opts?.vaultId ? { vaultId: opts.vaultId } : {}),
+    saltB64,
+  });
   try {
     const ct = await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv: iv as BufferSource },
+      { name: "AES-GCM", iv: iv as BufferSource, additionalData: aad as BufferSource },
       encKey,
       padded as BufferSource
     );
     return {
-      version: 1,
+      version: 2,
       scheme,
       encoding: "padded-v1",
       ...(kdfParams ? { kdfParams } : {}),
-      saltB64: toBase64Url(salt),
+      ...(opts?.vaultId ? { vaultId: opts.vaultId } : {}),
+      saltB64,
       ivB64: toBase64Url(iv),
       ciphertextB64: toBase64Url(new Uint8Array(ct)),
     };
@@ -776,9 +870,13 @@ export async function verifyRevealPassphrase(
   let actual: Uint8Array | null = null;
   try {
     if (verifier.scheme === "argon2id-v1") {
-      const p = verifier.kdfParams ?? DEFAULT_ARGON2_PARAMS;
+      const p = clampArgon2Params(verifier.kdfParams);
       actual = argon2id(passBytes, salt, { t: p.t, m: p.m, p: p.p, dkLen: 32 });
     } else if (verifier.scheme === "pbkdf2-sha256-v1") {
+      const clampedIters = Math.max(
+        100_000,
+        Math.min(2_000_000, Math.floor(verifier.iterations || PBKDF2_ITERATIONS))
+      );
       const baseKey = await crypto.subtle.importKey(
         "raw",
         passBytes as BufferSource,
@@ -791,7 +889,7 @@ export async function verifyRevealPassphrase(
           name: "PBKDF2",
           hash: "SHA-256",
           salt: salt as BufferSource,
-          iterations: verifier.iterations,
+          iterations: clampedIters,
         },
         baseKey,
         256
@@ -825,8 +923,21 @@ export async function decryptVaultWithPassphrase(
       : envelope.scheme === "passphrase-pbkdf2-hkdf-aes256gcm"
         ? (await derivePassphraseVaultKeys(passphrase, salt)).encKey
         : await deriveLegacyAesKeyFromPassphrase(passphrase, salt);
+  const aad =
+    envelope.version >= 2
+      ? buildVaultEnvelopeAad({
+          version: envelope.version,
+          scheme: envelope.scheme,
+          encoding: envelope.encoding,
+          kdfParams: envelope.kdfParams,
+          vaultId: envelope.vaultId,
+          saltB64: envelope.saltB64,
+        })
+      : undefined;
   const ptBuf = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: iv as BufferSource },
+    aad
+      ? { name: "AES-GCM", iv: iv as BufferSource, additionalData: aad as BufferSource }
+      : { name: "AES-GCM", iv: iv as BufferSource },
     key,
     ct as BufferSource
   );
@@ -872,30 +983,37 @@ async function deriveSessionWrapKey(
   }
 }
 
+function buildSessionWrapAad(sessionId: string, vaultId?: string): Uint8Array {
+  return te.encode(
+    JSON.stringify({ version: 2, sessionId, vaultId: vaultId ?? null })
+  );
+}
+
 /**
- * Encrypts the active unlock secrets (PRF bytes or passphrase + cloud authToken) under a
- * split-knowledge key derived from BOTH the server-held `wrapSecret` AND the tab's `sessionToken`.
- * Storing only the resulting ciphertext in `sessionStorage` ensures the raw vault encryption key
- * never sits in `sessionStorage` and cannot be recovered once the server session expires or is revoked.
+ * Encrypts the active unlock ephemeral session copy + cloud authToken under a split-knowledge key
+ * derived from BOTH the server-held `wrapSecret` AND the tab's `sessionToken` (`WALLET-005`).
+ * Never persists permanent `prfSecretB64` or `passphrase` when invoked with an ephemeral payload copy.
  */
 export async function wrapSessionSecrets(
   secrets: SessionSecretsPlaintext,
   wrapSecretHex: string,
   sessionTokenHex: string,
-  sessionId: string
+  sessionId: string,
+  vaultId?: string
 ): Promise<WrappedSessionSecrets> {
   const key = await deriveSessionWrapKey(wrapSecretHex, sessionTokenHex, sessionId);
   const iv = new Uint8Array(12);
   crypto.getRandomValues(iv);
   const pt = te.encode(JSON.stringify(secrets));
+  const aad = buildSessionWrapAad(sessionId, vaultId);
   try {
     const ct = await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv: iv as BufferSource },
+      { name: "AES-GCM", iv: iv as BufferSource, additionalData: aad as BufferSource },
       key,
       pt as BufferSource
     );
     return {
-      version: 1,
+      version: 2,
       ivB64: toBase64Url(iv),
       ciphertextB64: toBase64Url(new Uint8Array(ct)),
     };
@@ -908,16 +1026,20 @@ export async function unwrapSessionSecrets(
   wrapped: WrappedSessionSecrets,
   wrapSecretHex: string,
   sessionTokenHex: string,
-  sessionId: string
+  sessionId: string,
+  vaultId?: string
 ): Promise<SessionSecretsPlaintext> {
-  if (!wrapped || wrapped.version !== 1) {
+  if (!wrapped || (wrapped.version !== 1 && wrapped.version !== 2)) {
     throw new Error("Unsupported wrapped session format.");
   }
   const key = await deriveSessionWrapKey(wrapSecretHex, sessionTokenHex, sessionId);
   const iv = fromBase64Url(wrapped.ivB64);
   const ct = fromBase64Url(wrapped.ciphertextB64);
+  const aad = wrapped.version >= 2 ? buildSessionWrapAad(sessionId, vaultId) : undefined;
   const ptBuf = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: iv as BufferSource },
+    aad
+      ? { name: "AES-GCM", iv: iv as BufferSource, additionalData: aad as BufferSource }
+      : { name: "AES-GCM", iv: iv as BufferSource },
     key,
     ct as BufferSource
   );
@@ -930,6 +1052,131 @@ export async function unwrapSessionSecrets(
     return parsed;
   } finally {
     ptBytes.fill(0);
+  }
+}
+
+export interface EncryptedExportBundleV2 {
+  format: "honeypot-encrypted-private-key-v2";
+  kdf: "argon2id";
+  kdfParams: { t: number; m: number; p: number };
+  cipher: "AES-256-GCM";
+  salt: string;
+  iv: string;
+  ciphertext: string;
+  createdAt: string;
+}
+
+export async function encryptExportBundleWithPassword(
+  bundleObj: Record<string, unknown>,
+  password: string
+): Promise<string> {
+  if (password.length < MIN_NEW_PASSPHRASE_LEN) {
+    throw new Error(`Export password must be at least ${MIN_NEW_PASSPHRASE_LEN} characters long.`);
+  }
+  const salt = new Uint8Array(16);
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(salt);
+  crypto.getRandomValues(iv);
+  const kdfParams = clampArgon2Params(DEFAULT_ARGON2_PARAMS);
+  const passBytes = te.encode(password);
+  let keyBytes: Uint8Array | null = null;
+  const plaintext = te.encode(JSON.stringify(bundleObj));
+  try {
+    keyBytes = argon2id(passBytes, salt, { ...kdfParams, dkLen: 32 });
+    const aesKey = await crypto.subtle.importKey(
+      "raw",
+      keyBytes as BufferSource,
+      { name: "AES-GCM" },
+      false,
+      ["encrypt"]
+    );
+    const saltB64 = toBase64Url(salt);
+    const metaAad = te.encode(
+      JSON.stringify({
+        format: "honeypot-encrypted-private-key-v2",
+        kdf: "argon2id",
+        kdfParams,
+        cipher: "AES-256-GCM",
+        salt: saltB64,
+      })
+    );
+    const ct = new Uint8Array(
+      await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv: iv as BufferSource, additionalData: metaAad as BufferSource },
+        aesKey,
+        plaintext as BufferSource
+      )
+    );
+    const out: EncryptedExportBundleV2 = {
+      format: "honeypot-encrypted-private-key-v2",
+      kdf: "argon2id",
+      kdfParams,
+      cipher: "AES-256-GCM",
+      salt: saltB64,
+      iv: toBase64Url(iv),
+      ciphertext: toBase64Url(ct),
+      createdAt: new Date().toISOString(),
+    };
+    return JSON.stringify(out, null, 2);
+  } finally {
+    passBytes.fill(0);
+    if (keyBytes) keyBytes.fill(0);
+    plaintext.fill(0);
+  }
+}
+
+export async function decryptExportBundleWithPassword(
+  jsonText: string,
+  password: string
+): Promise<Record<string, unknown>> {
+  const parsed = JSON.parse(jsonText) as Partial<EncryptedExportBundleV2>;
+  if (
+    !parsed ||
+    parsed.format !== "honeypot-encrypted-private-key-v2" ||
+    parsed.kdf !== "argon2id" ||
+    parsed.cipher !== "AES-256-GCM" ||
+    typeof parsed.salt !== "string" ||
+    typeof parsed.iv !== "string" ||
+    typeof parsed.ciphertext !== "string"
+  ) {
+    throw new Error("Unsupported or malformed encrypted keystore export bundle.");
+  }
+  const kdfParams = clampArgon2Params(parsed.kdfParams);
+  const salt = fromBase64Url(parsed.salt);
+  const iv = fromBase64Url(parsed.iv);
+  const ct = fromBase64Url(parsed.ciphertext);
+  const passBytes = te.encode(password);
+  let keyBytes: Uint8Array | null = null;
+  let ptBytes: Uint8Array | null = null;
+  try {
+    keyBytes = argon2id(passBytes, salt, { ...kdfParams, dkLen: 32 });
+    const aesKey = await crypto.subtle.importKey(
+      "raw",
+      keyBytes as BufferSource,
+      { name: "AES-GCM" },
+      false,
+      ["decrypt"]
+    );
+    const metaAad = te.encode(
+      JSON.stringify({
+        format: parsed.format,
+        kdf: parsed.kdf,
+        kdfParams: parsed.kdfParams,
+        cipher: parsed.cipher,
+        salt: parsed.salt,
+      })
+    );
+    const ptBuf = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: iv as BufferSource, additionalData: metaAad as BufferSource },
+      aesKey,
+      ct as BufferSource
+    );
+    ptBytes = new Uint8Array(ptBuf);
+    return JSON.parse(td.decode(ptBytes)) as Record<string, unknown>;
+  } finally {
+    passBytes.fill(0);
+    if (keyBytes) keyBytes.fill(0);
+    if (ptBytes) ptBytes.fill(0);
   }
 }
 

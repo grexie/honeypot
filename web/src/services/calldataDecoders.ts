@@ -10,10 +10,19 @@ import { bytesToHex, hexToBytes } from "../crypto/bip";
 import { decodeU256Le, fip4Selector } from "../crypto/fortitude";
 
 export interface DecodedEvmCall {
-  action: "approve" | "increaseAllowance" | "transfer" | "transferFrom" | "setApprovalForAll";
+  action:
+    | "approve"
+    | "increaseAllowance"
+    | "transfer"
+    | "transferFrom"
+    | "setApprovalForAll"
+    | "permit"
+    | "permit2Approve";
   target: string;
   fromAddr?: string;
+  tokenAddr?: string;
   rawAmount?: bigint;
+  deadline?: bigint;
   approvedBool?: boolean;
   isHighRisk: boolean;
   riskMessage?: string;
@@ -107,6 +116,79 @@ export function decodeEvmCalldata(dataHex: unknown): DecodedEvmCall | null {
       approvedBool,
       isHighRisk: approvedBool || trailingBytes > 0,
       riskMessage: risks.length > 0 ? risks.join(" ") : undefined,
+      trailingBytes,
+    };
+  }
+
+  // EIP-2612 permit(address owner,address spender,uint256 value,uint256 deadline,uint8 v,bytes32 r,bytes32 s) -> 0xd505accf
+  if (selector === "0xd505accf" && body.length >= 448) {
+    const trailingBytes = (body.length - 448) / 2;
+    const fromAddr = `0x${body.slice(24, 64)}`;
+    const target = `0x${body.slice(88, 128)}`;
+    const rawAmount = BigInt(`0x${body.slice(128, 192)}`);
+    const deadline = BigInt(`0x${body.slice(192, 256)}`);
+    const isUnlimited = rawAmount >= 1n << 255n;
+    const risks: string[] = [
+      `EIP-2612 permit grants ${target} spending permission (${isUnlimited ? "UNLIMITED" : rawAmount.toString()} raw) without a separate approve() transaction.`,
+    ];
+    if (trailingBytes > 0) {
+      risks.push(`Calldata includes ${trailingBytes} unexpected trailing bytes.`);
+    }
+    return {
+      action: "permit",
+      fromAddr,
+      target,
+      rawAmount,
+      deadline,
+      isHighRisk: true,
+      riskMessage: risks.join(" "),
+      trailingBytes,
+    };
+  }
+
+  // DAI-style permit(address holder,address spender,uint256 nonce,uint256 expiry,bool allowed,uint8 v,bytes32 r,bytes32 s) -> 0x8fcbaf0c
+  if (selector === "0x8fcbaf0c" && body.length >= 512) {
+    const trailingBytes = (body.length - 512) / 2;
+    const fromAddr = `0x${body.slice(24, 64)}`;
+    const target = `0x${body.slice(88, 128)}`;
+    const deadline = BigInt(`0x${body.slice(192, 256)}`);
+    const approvedBool = BigInt(`0x${body.slice(256, 320)}`) !== 0n;
+    return {
+      action: "permit",
+      fromAddr,
+      target,
+      deadline,
+      approvedBool,
+      isHighRisk: approvedBool || trailingBytes > 0,
+      riskMessage: approvedBool
+        ? `HIGH RISK: DAI-style permit() grants ${target} UNLIMITED token spending permission.`
+        : undefined,
+      trailingBytes,
+    };
+  }
+
+  // Permit2 approve(address token,address spender,uint160 amount,uint48 expiration) -> 0x87517c45
+  if (selector === "0x87517c45" && body.length >= 256) {
+    const trailingBytes = (body.length - 256) / 2;
+    const tokenAddr = `0x${body.slice(24, 64)}`;
+    const target = `0x${body.slice(88, 128)}`;
+    const rawAmount = BigInt(`0x${body.slice(128, 192)}`);
+    const deadline = BigInt(`0x${body.slice(192, 256)}`);
+    const isUnlimited = rawAmount >= (1n << 159n);
+    const risks: string[] = [
+      `Permit2 approval for token ${tokenAddr} to spender ${target} (${isUnlimited ? "MAX uint160" : rawAmount.toString()} raw).`,
+    ];
+    if (trailingBytes > 0) {
+      risks.push(`Calldata includes ${trailingBytes} unexpected trailing bytes.`);
+    }
+    return {
+      action: "permit2Approve",
+      tokenAddr,
+      target,
+      rawAmount,
+      deadline,
+      isHighRisk: isUnlimited || trailingBytes > 0,
+      riskMessage: risks.join(" "),
       trailingBytes,
     };
   }

@@ -11,6 +11,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 #[cfg(target_arch = "wasm32")]
+use wasi::cli::environment;
+#[cfg(target_arch = "wasm32")]
 use wasi::clocks::wall_clock;
 #[cfg(target_arch = "wasm32")]
 use wasi::filesystem::preopens;
@@ -21,7 +23,7 @@ use wasi::http::outgoing_handler;
 #[cfg(target_arch = "wasm32")]
 use wasi::http::types::{
     Fields, IncomingRequest, Method, OutgoingBody, OutgoingRequest, OutgoingResponse,
-    ResponseOutparam, Scheme,
+    RequestOptions, ResponseOutparam, Scheme,
 };
 #[cfg(target_arch = "wasm32")]
 use wasi::io::streams::StreamError;
@@ -504,7 +506,7 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 200,
                 "application/json; charset=utf-8",
                 "no-store",
-                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"0.8.11","fortitude_protocol":"v0.8.11-koalabear-v16","license":"MIT OR Apache-2.0","runtime":"solid-wasip2"}"#,
+                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"0.9.0","fortitude_protocol":"v0.9.0-koalabear-v17","license":"MIT OR Apache-2.0","runtime":"solid-wasip2"}"#,
                 false,
             );
             return;
@@ -571,14 +573,15 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 }
                 return;
             };
+            let client_ip = extract_client_ip_trusted(&request);
             match (method, path) {
-                (Method::Post, "/api/vault/put") => handle_vault_put(body_str, response_out),
+                (Method::Post, "/api/vault/put") => handle_vault_put(body_str, client_ip.as_deref(), response_out),
                 (Method::Post, "/api/vault/get") => handle_vault_get(body_str, response_out),
                 (Method::Post, "/api/vault/delete") => handle_vault_delete(body_str, response_out),
                 (Method::Post, "/api/session/create") => handle_session_create(body_str, response_out),
                 (Method::Post, "/api/session/resume") => handle_session_resume(body_str, response_out),
                 (Method::Post, "/api/session/revoke") => handle_session_revoke(body_str, response_out),
-                (Method::Post, "/api/wc/publish") => handle_wc_publish(body_str, response_out),
+                (Method::Post, "/api/wc/publish") => handle_wc_publish(body_str, client_ip.as_deref(), response_out),
                 (Method::Post, "/api/wc/poll") => handle_wc_poll(body_str, response_out),
                 (Method::Post, "/api/wc/ack") => handle_wc_ack(body_str, response_out),
                 (Method::Post, "/api/rpc") => handle_evm_rpc(body_str, response_out),
@@ -602,7 +605,7 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
             .iter()
             .any(|v| core::str::from_utf8(v).map(|s| s.contains("gzip")).unwrap_or(false));
         let has_version_query = raw_path.contains("?v=") || raw_path.contains("&v=");
-        serve_static(path, is_head, accepts_gzip, has_version_query, response_out);
+        serve_static(path, &raw_path, is_head, accepts_gzip, has_version_query, response_out);
     }
 }
 
@@ -675,6 +678,7 @@ fn read_embedded_public_file(rel_path: &str) -> Option<Vec<u8>> {
 #[cfg(target_arch = "wasm32")]
 fn serve_static(
     path: &str,
+    raw_path: &str,
     is_head: bool,
     accepts_gzip: bool,
     has_version_query: bool,
@@ -691,7 +695,7 @@ fn serve_static(
     }
     let trimmed = path.trim_start_matches('/').trim_end_matches('/');
     if trimmed.is_empty() || trimmed == "index.html" || !trimmed.contains('.') {
-        send_html_for_path(out, path, 200, "no-cache", INDEX_HTML, is_head);
+        send_html_for_path(out, raw_path, 200, "no-cache", INDEX_HTML, is_head);
         return;
     }
     if !trimmed
@@ -890,7 +894,78 @@ fn verify_index_overwrite_auth(
     Ok(false)
 }
 
+const MAX_NEW_VAULTS_PER_IP_PER_HOUR: u64 = 20;
+const MAX_NEW_VAULTS_ANON_PER_HOUR: u64 = 60;
+const MAX_WC_NEW_AUTH_PER_IP_PER_HOUR: u64 = 60;
+const MAX_WC_NEW_AUTH_ANON_PER_HOUR: u64 = 180;
+const MAX_WC_PUBLISH_PER_IP_PER_MIN: u64 = 120;
+const WCAUTH_TTL_MS: u64 = 86_400_000;
+
+#[cfg(target_arch = "wasm32")]
+fn extract_client_ip_trusted(request: &IncomingRequest) -> Option<String> {
+    let hdrs = request.headers();
+    let vals = hdrs.get(&"x-solid-client-ip".to_string());
+    vals.first()
+        .and_then(|b| core::str::from_utf8(b).ok())
+        .map(|s| s.split(',').next().unwrap_or(s).trim().to_string())
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+}
+
+fn check_ip_or_anon_rate_limit(
+    table: &str,
+    prefix: &str,
+    bucket: u64,
+    client_ip: Option<&str>,
+    max_per_ip: u64,
+    max_anon: u64,
+    ttl_seconds: u64,
+    err_msg: &'static str,
+) -> Result<(), (u16, &'static str)> {
+    let (pk, limit) = match client_ip.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(ip) => {
+            let h = sha256_hex(ip.as_bytes());
+            let mut k = String::from(prefix);
+            k.push_str("IP#");
+            k.push_str(&h[..16]);
+            k.push('#');
+            push_u64(&mut k, bucket);
+            (k, max_per_ip)
+        }
+        None => {
+            let mut k = String::from(prefix);
+            k.push_str("ANON#");
+            push_u64(&mut k, bucket);
+            (k, max_anon)
+        }
+    };
+    let key = db::KeyValue { pk: pk.clone(), sk: Some("CNT".to_string()) };
+    let prev = match db::get_item(table, &key, false) {
+        Ok(Some(it)) => json_get_u64(&it.attributes_json, "count").unwrap_or(0),
+        Ok(None) => 0,
+        Err(_) => return Ok(()),
+    };
+    let next = prev.saturating_add(1);
+    if next > limit {
+        return Err((429, err_msg));
+    }
+    let ttl_epoch_s = (server_now_ms() / 1000).saturating_add(ttl_seconds);
+    let mut doc = String::from(r#"{"count":"#);
+    push_u64(&mut doc, next);
+    doc.push_str(r#","ttlEpochS":"#);
+    push_u64(&mut doc, ttl_epoch_s);
+    doc.push('}');
+    let _ = db::put_item(
+        table,
+        &db::Item { pk, sk: Some("CNT".to_string()), attributes_json: doc },
+    );
+    Ok(())
+}
+
 pub(crate) fn vault_put_inner(body: &str) -> (u16, String) {
+    vault_put_inner_with_ip(body, None)
+}
+
+pub(crate) fn vault_put_inner_with_ip(body: &str, client_ip: Option<&str>) -> (u16, String) {
     let Some(vault_id) = json_get_str(body, "vaultId") else {
         return (400, json_err_body("missing vaultId"));
     };
@@ -952,7 +1027,22 @@ pub(crate) fn vault_put_inner(body: &str) -> (u16, String) {
             }
             old_cred_id = json_get_str(&existing.attributes_json, "credentialId");
         }
-        Ok(None) => {}
+        Ok(None) => {
+            // WALLET-003: Throttle new vault creations per trusted IP (and strict fallback anon bucket).
+            let hour_bucket = server_now_ms() / 3_600_000;
+            if let Err((st, msg)) = check_ip_or_anon_rate_limit(
+                TABLE_VAULTS,
+                "VAULT_NEW_RL#",
+                hour_bucket,
+                client_ip,
+                MAX_NEW_VAULTS_PER_IP_PER_HOUR,
+                MAX_NEW_VAULTS_ANON_PER_HOUR,
+                7200,
+                "too many new vaults created; retry later",
+            ) {
+                return (st, json_err_body(msg));
+            }
+        }
         Err(_) => return (500, json_err_body("vault storage error")),
     }
 
@@ -1091,8 +1181,8 @@ pub(crate) fn vault_put_inner(body: &str) -> (u16, String) {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn handle_vault_put(body: &str, out: ResponseOutparam) {
-    let (st, resp) = vault_put_inner(body);
+fn handle_vault_put(body: &str, client_ip: Option<&str>, out: ResponseOutparam) {
+    let (st, resp) = vault_put_inner_with_ip(body, client_ip);
     send_bytes(out, st, "application/json; charset=utf-8", "no-store", resp.as_bytes(), false);
 }
 
@@ -1532,11 +1622,12 @@ pub(crate) fn get_random_bytes(len: u64) -> Vec<u8> {
 
 /// Verifies topic-scoped relay auth token (HKDF-SHA256 derived from topic key), and enforces
 /// per-topic publish rate limiting when `check_publish_rate = true` (`WALLET-016`).
-fn verify_or_register_wc_auth(
+fn verify_or_register_wc_auth_with_ip(
     topic: &str,
     auth: &str,
     allow_register: bool,
     check_publish_rate: bool,
+    client_ip: Option<&str>,
 ) -> Result<bool, (u16, &'static str)> {
     if !is_valid_sha256_hex(auth) {
         return Err((401, "invalid relay auth"));
@@ -1551,55 +1642,82 @@ fn verify_or_register_wc_auth(
     };
     let computed_hash = sha256_hex(auth.as_bytes());
     let now_ms = server_now_ms();
+    let now_s = now_ms / 1000;
     let minute_bucket = now_ms / 60_000;
 
     if let Some(item) = existing {
-        let Some(stored_hash) = json_get_str(&item.attributes_json, "authHash") else {
-            return Err((403, "relay auth record invalid"));
-        };
-        if !is_valid_sha256_hex(&stored_hash) {
-            return Err((403, "relay auth record invalid"));
-        }
-        if !ct_eq_ascii_hex(&computed_hash, &stored_hash) {
-            return Err((403, "relay auth verification failed"));
-        }
-        if check_publish_rate {
-            let prev_bucket = json_get_u64(&item.attributes_json, "rlMin").unwrap_or(0);
-            let prev_count = json_get_u64(&item.attributes_json, "rlCount").unwrap_or(0);
-            let next_count = if prev_bucket == minute_bucket {
-                prev_count.saturating_add(1)
-            } else {
-                1
+        let exp_ms = json_get_u64(&item.attributes_json, "expiresAtMs").unwrap_or(u64::MAX);
+        if now_ms > exp_ms {
+            let _ = db::delete_item(TABLE_WC, &auth_key);
+        } else {
+            let Some(stored_hash) = json_get_str(&item.attributes_json, "authHash") else {
+                return Err((403, "relay auth record invalid"));
             };
-            if next_count > MAX_WC_PUBLISH_PER_MIN {
-                return Err((429, "topic relay publish rate limited"));
+            if !is_valid_sha256_hex(&stored_hash) {
+                return Err((403, "relay auth record invalid"));
             }
-            let mut doc = String::from(r#"{"authHash":""#);
-            doc.push_str(&stored_hash);
-            doc.push_str(r#"","rlMin":"#);
-            push_u64(&mut doc, minute_bucket);
-            doc.push_str(r#","rlCount":"#);
-            push_u64(&mut doc, next_count);
-            doc.push('}');
-            let _ = db::put_item(
-                TABLE_WC,
-                &db::Item {
-                    pk: auth_key.pk,
-                    sk: auth_key.sk,
-                    attributes_json: doc,
-                },
-            );
+            if !ct_eq_ascii_hex(&computed_hash, &stored_hash) {
+                return Err((403, "relay auth verification failed"));
+            }
+            if check_publish_rate {
+                let prev_bucket = json_get_u64(&item.attributes_json, "rlMin").unwrap_or(0);
+                let prev_count = json_get_u64(&item.attributes_json, "rlCount").unwrap_or(0);
+                let next_count = if prev_bucket == minute_bucket {
+                    prev_count.saturating_add(1)
+                } else {
+                    1
+                };
+                if next_count > MAX_WC_PUBLISH_PER_MIN {
+                    return Err((429, "topic relay publish rate limited"));
+                }
+                let next_exp = now_ms.saturating_add(WCAUTH_TTL_MS);
+                let mut doc = String::from(r#"{"authHash":""#);
+                doc.push_str(&stored_hash);
+                doc.push_str(r#"","rlMin":"#);
+                push_u64(&mut doc, minute_bucket);
+                doc.push_str(r#","rlCount":"#);
+                push_u64(&mut doc, next_count);
+                doc.push_str(r#","expiresAtMs":"#);
+                push_u64(&mut doc, next_exp);
+                doc.push_str(r#","ttlEpochS":"#);
+                push_u64(&mut doc, now_s.saturating_add(WCAUTH_TTL_MS / 1000));
+                doc.push('}');
+                let _ = db::put_item(
+                    TABLE_WC,
+                    &db::Item {
+                        pk: auth_key.pk,
+                        sk: auth_key.sk,
+                        attributes_json: doc,
+                    },
+                );
+            }
+            return Ok(true);
         }
-        return Ok(true);
     }
     if !allow_register {
         return Ok(false);
     }
+    let hour_bucket = now_ms / 3_600_000;
+    check_ip_or_anon_rate_limit(
+        TABLE_WC,
+        "WCAUTH_NEW_RL#",
+        hour_bucket,
+        client_ip,
+        MAX_WC_NEW_AUTH_PER_IP_PER_HOUR,
+        MAX_WC_NEW_AUTH_ANON_PER_HOUR,
+        7200,
+        "too many relay topics created; retry shortly",
+    )?;
+    let exp_ms = now_ms.saturating_add(WCAUTH_TTL_MS);
     let mut doc = String::from(r#"{"authHash":""#);
     doc.push_str(&computed_hash);
     doc.push_str(r#"","rlMin":"#);
     push_u64(&mut doc, minute_bucket);
-    doc.push_str(r#","rlCount":1}"#);
+    doc.push_str(r#","rlCount":1,"expiresAtMs":"#);
+    push_u64(&mut doc, exp_ms);
+    doc.push_str(r#","ttlEpochS":"#);
+    push_u64(&mut doc, now_s.saturating_add(WCAUTH_TTL_MS / 1000));
+    doc.push('}');
     if db::put_item(
         TABLE_WC,
         &db::Item {
@@ -1632,8 +1750,11 @@ fn check_wc_global_rate_limit(now_ms: u64) -> Result<(), (u16, &'static str)> {
     if next > MAX_WC_GLOBAL_PUBLISH_PER_MIN {
         return Err((429, "relay busy, retry shortly"));
     }
+    let ttl_epoch_s = (now_ms / 1000).saturating_add(300);
     let mut doc = String::from(r#"{"count":"#);
     push_u64(&mut doc, next);
+    doc.push_str(r#","ttlEpochS":"#);
+    push_u64(&mut doc, ttl_epoch_s);
     doc.push('}');
     let _ = db::put_item(
         TABLE_WC,
@@ -1647,6 +1768,10 @@ fn check_wc_global_rate_limit(now_ms: u64) -> Result<(), (u16, &'static str)> {
 }
 
 pub(crate) fn wc_publish_inner(body: &str) -> (u16, String) {
+    wc_publish_inner_with_ip(body, None)
+}
+
+pub(crate) fn wc_publish_inner_with_ip(body: &str, client_ip: Option<&str>) -> (u16, String) {
     let Some(topic) = json_get_str(body, "topic").filter(|s| validate_id(s, 128)) else {
         return (400, json_err_body("invalid topic"));
     };
@@ -1657,10 +1782,26 @@ pub(crate) fn wc_publish_inner(body: &str) -> (u16, String) {
         return (401, json_err_body("missing relay auth"));
     };
     let ts = server_now_ms();
-    if let Err((st, msg)) = check_wc_global_rate_limit(ts) {
+    // WALLET-003: Verify per-topic relay auth & registration BEFORE incrementing global rate limits!
+    if let Err((st, msg)) = verify_or_register_wc_auth_with_ip(&topic, &auth, true, true, client_ip) {
         return (st, json_err_body(msg));
     }
-    if let Err((st, msg)) = verify_or_register_wc_auth(&topic, &auth, true, true) {
+    if client_ip.is_some() {
+        let min_bucket = ts / 60_000;
+        if let Err((st, msg)) = check_ip_or_anon_rate_limit(
+            TABLE_WC,
+            "WCRL_IP#",
+            min_bucket,
+            client_ip,
+            MAX_WC_PUBLISH_PER_IP_PER_MIN,
+            MAX_WC_GLOBAL_PUBLISH_PER_MIN,
+            300,
+            "client relay publish rate limited",
+        ) {
+            return (st, json_err_body(msg));
+        }
+    }
+    if let Err((st, msg)) = check_wc_global_rate_limit(ts) {
         return (st, json_err_body(msg));
     }
     let sender = json_get_str(body, "sender").unwrap_or_default();
@@ -1745,8 +1886,8 @@ pub(crate) fn wc_publish_inner(body: &str) -> (u16, String) {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn handle_wc_publish(body: &str, out: ResponseOutparam) {
-    let (st, resp) = wc_publish_inner(body);
+fn handle_wc_publish(body: &str, client_ip: Option<&str>, out: ResponseOutparam) {
+    let (st, resp) = wc_publish_inner_with_ip(body, client_ip);
     send_wc_bytes(out, st, "application/json; charset=utf-8", resp.as_bytes());
 }
 
@@ -1757,7 +1898,7 @@ pub(crate) fn wc_poll_inner(body: &str) -> (u16, String) {
     let Some(auth) = json_get_str(body, "auth") else {
         return (401, json_err_body("missing relay auth"));
     };
-    match verify_or_register_wc_auth(&topic, &auth, false, false) {
+    match verify_or_register_wc_auth_with_ip(&topic, &auth, false, false, None) {
         Ok(true) => {}
         Ok(false) => return (200, String::from(r#"{"messages":[]}"#)),
         Err((st, msg)) => return (st, json_err_body(msg)),
@@ -1822,7 +1963,7 @@ pub(crate) fn wc_ack_inner(body: &str) -> (u16, String) {
     let Some(auth) = json_get_str(body, "auth") else {
         return (401, json_err_body("missing relay auth"));
     };
-    match verify_or_register_wc_auth(&topic, &auth, false, false) {
+    match verify_or_register_wc_auth_with_ip(&topic, &auth, false, false, None) {
         Ok(true) => {}
         Ok(false) => return (403, json_err_body("relay auth verification failed")),
         Err((st, msg)) => return (st, json_err_body(msg)),
@@ -1875,16 +2016,16 @@ fn default_evm_rpcs(chain_id: u64) -> &'static [&'static str] {
     }
 }
 
-struct ParsedHttpsUrl<'a> {
-    authority: &'a str,
-    host_lower: String,
-    path_with_query: String,
-    has_tail: bool,
+pub(crate) struct ParsedHttpsUrl<'a> {
+    pub(crate) authority: &'a str,
+    pub(crate) host_lower: String,
+    pub(crate) path_with_query: String,
+    pub(crate) has_tail: bool,
 }
 
 /// Unified strict HTTPS URL parser shared between `is_safe_https`, `/api/fortitude`, `/api/icon`,
 /// and `forward_http` so authority splitting and validation can never diverge (`[HP-01]`).
-fn parse_safe_https_url(url: &str, max_len: usize) -> Option<ParsedHttpsUrl<'_>> {
+pub(crate) fn parse_safe_https_url(url: &str, max_len: usize) -> Option<ParsedHttpsUrl<'_>> {
     if !url.starts_with("https://") || url.len() > max_len {
         return None;
     }
@@ -2188,44 +2329,87 @@ fn is_valid_tx_lookup_path(path: &str) -> bool {
     true
 }
 
+fn is_safe_query_string(q: &str) -> bool {
+    !q.is_empty()
+        && q.len() <= 256
+        && q.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'=' | b'&' | b'-' | b'_' | b'.' | b',')
+        })
+}
+
+fn is_safe_path_token(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_valid_64hex_opt_0x(s: &str) -> bool {
+    let clean = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub(crate) fn is_allowed_fortitude_path(path: &str) -> bool {
     if !path.starts_with('/')
         || path.starts_with("//")
         || path.contains("..")
         || path.contains('\\')
+        || path.contains('%')
+        || path.contains('#')
+        || path.len() > 512
         || path.bytes().any(|b| b <= 0x20 || b >= 0x7f)
     {
         return false;
     }
-    path == "/status"
-        || path == "/notes"
-        || path.starts_with("/notes?")
-        || path.starts_with("/notes/epoch/")
-        || path == "/call"
-        || path == "/tx"
-        || is_valid_tx_lookup_path(path)
-        || path == "/faucet"
-        || path == "/faucet/info"
-        || path == "/supply"
-        || path == "/protocol-params"
-        || path == "/validators"
-        || path == "/logs"
-        || path.starts_with("/logs?")
-        || path == "/blocks"
-        || path.starts_with("/blocks?")
-        || path == "/nullifiers"
-        || path.starts_with("/nullifiers?")
-        || path.starts_with("/code/")
-        || path.starts_with("/proof/")
-        || path.starts_with("/finality/")
-        || path.starts_with("/account/")
-        || path.starts_with("/note-path/")
-        || path.starts_with("/nullifier/")
-        || path.starts_with("/tx-status/")
-        || path.starts_with("/receipt/")
-        || path.starts_with("/block/")
-        || path.starts_with("/block-header/")
-        || path.starts_with("/storage/")
+    if matches!(
+        path,
+        "/status" | "/notes" | "/call" | "/tx" | "/faucet" | "/faucet/info" | "/supply" | "/protocol-params" | "/validators" | "/logs" | "/blocks" | "/nullifiers"
+    ) {
+        return true;
+    }
+    if is_valid_tx_lookup_path(path) {
+        return true;
+    }
+    for prefix in ["/notes?", "/logs?", "/blocks?", "/nullifiers?"] {
+        if let Some(q) = path.strip_prefix(prefix) {
+            return is_safe_query_string(q);
+        }
+    }
+    if path.contains('?') {
+        return false;
+    }
+    if let Some(rest) = path.strip_prefix("/notes/epoch/") {
+        return !rest.is_empty() && rest.len() <= 24 && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(addr) = path.strip_prefix("/code/").or_else(|| path.strip_prefix("/account/")) {
+        return mcp::is_valid_fort1_bech32m(addr);
+    }
+    if let Some(rest) = path.strip_prefix("/storage/") {
+        let Some((addr, slot)) = rest.split_once('/') else {
+            return false;
+        };
+        return mcp::is_valid_fort1_bech32m(addr) && is_valid_64hex_opt_0x(slot);
+    }
+    if let Some(h) = path
+        .strip_prefix("/nullifier/")
+        .or_else(|| path.strip_prefix("/tx-status/"))
+        .or_else(|| path.strip_prefix("/receipt/"))
+    {
+        return is_valid_64hex_opt_0x(h);
+    }
+    if let Some(seg) = path
+        .strip_prefix("/proof/")
+        .or_else(|| path.strip_prefix("/finality/"))
+        .or_else(|| path.strip_prefix("/note-path/"))
+        .or_else(|| path.strip_prefix("/block/"))
+        .or_else(|| path.strip_prefix("/block-header/"))
+    {
+        return is_safe_path_token(seg, 128);
+    }
+    false
 }
 
 /// Validates slippage decimal string strictly in [0.0001, 0.5] using exact fixed-point scaling (10^6).
@@ -2320,38 +2504,78 @@ pub(crate) fn extract_fast_fortitude_rpc(
     let scan_limit = inner.len().min(1024);
     let prefix_window = &inner[..scan_limit];
     let needle = b",\"body\":";
-    let rel_pos = prefix_window.windows(needle.len()).position(|w| w == needle)?;
-    let prefix_str = core::str::from_utf8(&inner[..rel_pos]).ok()?;
-    let mut header_json = String::with_capacity(prefix_str.len() + 1);
-    header_json.push_str(prefix_str);
-    header_json.push('}');
-    // Ensure the prefix itself contains valid top-level `"path"` so we never split inside a string.
-    if find_json_value_start(&header_json, "path").is_none() {
-        return None;
+    if let Some(rel_pos) = prefix_window.windows(needle.len()).position(|w| w == needle) {
+        let prefix_str = core::str::from_utf8(&inner[..rel_pos]).ok()?;
+        let mut header_json = String::with_capacity(prefix_str.len() + 1);
+        header_json.push_str(prefix_str);
+        header_json.push('}');
+        if find_json_value_start(&header_json, "path").is_none() {
+            return None;
+        }
+        let (method, full) = match fortitude_rpc_validate_and_url(&header_json) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut val_start = rel_pos + needle.len();
+        let val_end_limit = inner.len() - 1;
+        while val_start < val_end_limit && inner[val_start].is_ascii_whitespace() {
+            val_start += 1;
+        }
+        let mut val_end = val_end_limit;
+        while val_end > val_start && inner[val_end - 1].is_ascii_whitespace() {
+            val_end -= 1;
+        }
+        let payload = &inner[val_start..val_end];
+        if payload == b"null" {
+            return Some(Ok((method, full, None)));
+        }
+        let valid_shape = (payload.len() >= 2 && payload[0] == b'{' && payload[payload.len() - 1] == b'}')
+            || (payload.len() >= 2 && payload[0] == b'[' && payload[payload.len() - 1] == b']');
+        if !valid_shape {
+            return None;
+        }
+        return Some(Ok((method, full, Some(payload))));
     }
-    let (method, full) = match fortitude_rpc_validate_and_url(&header_json) {
-        Ok(v) => v,
-        Err(e) => return Some(Err(e)),
-    };
-    let mut val_start = rel_pos + needle.len();
-    let val_end_limit = inner.len() - 1; // strip outer closing `}`
-    while val_start < val_end_limit && inner[val_start].is_ascii_whitespace() {
-        val_start += 1;
+
+    let lead_needle = b"\"body\":";
+    if let Some(body_key_pos) = prefix_window.windows(lead_needle.len()).position(|w| w == lead_needle) {
+        let tail_start_floor = inner.len().saturating_sub(1024);
+        let tail_window = &inner[tail_start_floor..];
+        let close_needles: [&[u8]; 3] = [b"},\"method\":", b"},\"path\":", b"},\"rpcUrl\":"];
+        let mut split_rel: Option<usize> = None;
+        for cn in close_needles {
+            if let Some(pos) = tail_window.windows(cn.len()).position(|w| w == cn) {
+                split_rel = Some(split_rel.map_or(pos, |prev| prev.min(pos)));
+            }
+        }
+        if let Some(rel) = split_rel {
+            let mut val_start = body_key_pos + lead_needle.len();
+            while val_start < inner.len() && inner[val_start].is_ascii_whitespace() {
+                val_start += 1;
+            }
+            let val_end = tail_start_floor + rel + 1;
+            if val_end > val_start {
+                let tail_str = core::str::from_utf8(&inner[val_end..]).ok()?;
+                let mut header_json = String::with_capacity(tail_str.len() + 2);
+                header_json.push('{');
+                header_json.push_str(tail_str.trim_start_matches(','));
+                if find_json_value_start(&header_json, "path").is_some() {
+                    let (method, full) = match fortitude_rpc_validate_and_url(&header_json) {
+                        Ok(v) => v,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    let payload = &inner[val_start..val_end];
+                    let valid_shape = payload.len() >= 2
+                        && payload[0] == b'{'
+                        && payload[payload.len() - 1] == b'}';
+                    if valid_shape {
+                        return Some(Ok((method, full, Some(payload))));
+                    }
+                }
+            }
+        }
     }
-    let mut val_end = val_end_limit;
-    while val_end > val_start && inner[val_end - 1].is_ascii_whitespace() {
-        val_end -= 1;
-    }
-    let payload = &inner[val_start..val_end];
-    if payload == b"null" {
-        return Some(Ok((method, full, None)));
-    }
-    let valid_shape = (payload.len() >= 2 && payload[0] == b'{' && payload[payload.len() - 1] == b'}')
-        || (payload.len() >= 2 && payload[0] == b'[' && payload[payload.len() - 1] == b']');
-    if !valid_shape {
-        return None;
-    }
-    Some(Ok((method, full, Some(payload))))
+    None
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -2453,24 +2677,77 @@ pub(crate) fn build_lifi_quote_url(
     url
 }
 
-#[cfg(target_arch = "wasm32")]
-fn handle_swap_quote(body: &str, out: ResponseOutparam) {
+fn is_valid_evm_address(s: &str) -> bool {
+    let clean = s.trim();
+    let Some(hex_part) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) else {
+        return false;
+    };
+    hex_part.len() == 40 && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_positive_u256_dec(s: &str) -> bool {
+    let clean = s.trim();
+    !clean.is_empty()
+        && clean.len() <= 78
+        && clean.bytes().all(|b| b.is_ascii_digit())
+        && clean.bytes().any(|b| b != b'0')
+}
+
+fn is_supported_evm_swap_chain(chain_id: u64) -> bool {
+    matches!(chain_id, 1 | 8453 | 56 | 137 | 42161 | 10 | 43114 | 11155111 | 84532 | 80002 | 97)
+}
+
+pub(crate) fn validate_swap_quote_params(body: &str) -> Result<(u64, u64, String, String, String, String, String), (u16, &'static str)> {
     let from_chain = json_get_u64(body, "fromChain").unwrap_or(1);
     let to_chain = json_get_u64(body, "toChain").unwrap_or(from_chain);
+    if !is_supported_evm_swap_chain(from_chain) || !is_supported_evm_swap_chain(to_chain) {
+        return Err((400, "unsupported swap chainId"));
+    }
     let (Some(from_tok), Some(to_tok), Some(from_amt), Some(from_addr)) = (
         json_get_str(body, "fromToken"),
         json_get_str(body, "toToken"),
         json_get_str(body, "fromAmount"),
         json_get_str(body, "fromAddress"),
     ) else {
-        send_err(out, 400, "missing quote params");
-        return;
+        return Err((400, "missing quote params"));
     };
-    let slip = json_get_raw(body, "slippage").unwrap_or("0.005").trim_matches('"');
-    if !is_valid_slippage(slip) {
-        send_err(out, 400, "invalid slippage");
-        return;
+    if !is_valid_evm_address(&from_tok)
+        || !is_valid_evm_address(&to_tok)
+        || !is_valid_evm_address(&from_addr)
+    {
+        return Err((400, "invalid EVM address in swap quote params"));
     }
+    if !is_valid_positive_u256_dec(&from_amt) {
+        return Err((400, "invalid fromAmount"));
+    }
+    let slip = json_get_raw(body, "slippage")
+        .unwrap_or("0.005")
+        .trim_matches('"')
+        .to_string();
+    if !is_valid_slippage(&slip) {
+        return Err((400, "invalid slippage"));
+    }
+    Ok((
+        from_chain,
+        to_chain,
+        from_tok.trim().to_string(),
+        to_tok.trim().to_string(),
+        from_amt.trim().to_string(),
+        from_addr.trim().to_string(),
+        slip,
+    ))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn handle_swap_quote(body: &str, out: ResponseOutparam) {
+    let (from_chain, to_chain, from_tok, to_tok, from_amt, from_addr, slip) =
+        match validate_swap_quote_params(body) {
+            Ok(v) => v,
+            Err((st, msg)) => {
+                send_err(out, st, msg);
+                return;
+            }
+        };
     let url = build_lifi_quote_url(
         from_chain,
         to_chain,
@@ -2478,7 +2755,7 @@ fn handle_swap_quote(body: &str, out: ResponseOutparam) {
         &to_tok,
         &from_amt,
         &from_addr,
-        slip,
+        &slip,
     );
     match forward_http("GET", &url, None, &[("accept", "application/json")], MAX_RPC_RESP) {
         Ok((st, bytes)) => send_bytes(out, st, "application/json; charset=utf-8", "no-store", &bytes, false),
@@ -2486,21 +2763,51 @@ fn handle_swap_quote(body: &str, out: ResponseOutparam) {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-fn handle_bridge_status(body: &str, out: ResponseOutparam) {
+pub(crate) fn validate_bridge_status_params(body: &str) -> Result<(String, u64, u64, Option<String>), (u16, &'static str)> {
     let Some(tx_hash) = json_get_str(body, "txHash") else {
-        send_err(out, 400, "missing txHash");
-        return;
+        return Err((400, "missing txHash"));
     };
+    let clean_hash = tx_hash.trim();
+    if !is_valid_64hex_opt_0x(clean_hash) {
+        return Err((400, "invalid txHash"));
+    }
     let from_chain = json_get_u64(body, "fromChain").unwrap_or(1);
     let to_chain = json_get_u64(body, "toChain").unwrap_or(1);
+    if !is_supported_evm_swap_chain(from_chain) || !is_supported_evm_swap_chain(to_chain) {
+        return Err((400, "unsupported bridge chainId"));
+    }
+    let bridge = match json_get_str(body, "bridge") {
+        Some(b) => {
+            let t = b.trim().to_string();
+            if t.is_empty()
+                || t.len() > 32
+                || !t.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+            {
+                return Err((400, "invalid bridge identifier"));
+            }
+            Some(t)
+        }
+        None => None,
+    };
+    Ok((clean_hash.to_string(), from_chain, to_chain, bridge))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn handle_bridge_status(body: &str, out: ResponseOutparam) {
+    let (tx_hash, from_chain, to_chain, bridge) = match validate_bridge_status_params(body) {
+        Ok(v) => v,
+        Err((st, msg)) => {
+            send_err(out, st, msg);
+            return;
+        }
+    };
     let mut url = String::from("https://li.quest/v1/status?txHash=");
     push_url_encoded(&mut url, &tx_hash);
     url.push_str("&fromChain=");
     push_u64(&mut url, from_chain);
     url.push_str("&toChain=");
     push_u64(&mut url, to_chain);
-    if let Some(b) = json_get_str(body, "bridge") {
+    if let Some(b) = bridge {
         url.push_str("&bridge=");
         push_url_encoded(&mut url, &b);
     }
@@ -2692,12 +2999,68 @@ fn handle_prices(body: &str, out: ResponseOutparam) {
 }
 
 #[cfg(target_arch = "wasm32")]
+pub(crate) fn read_env_var(name: &str) -> Option<String> {
+    for (k, v) in environment::get_environment() {
+        if k == name {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+std::thread_local! {
+    static MOCK_ENV: std::cell::RefCell<std::collections::BTreeMap<String, Option<String>>> =
+        std::cell::RefCell::new(std::collections::BTreeMap::new());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn set_mock_env_var(name: &str, val: Option<&str>) {
+    MOCK_ENV.with(|m| {
+        m.borrow_mut()
+            .insert(name.to_string(), val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn clear_mock_env_vars() {
+    MOCK_ENV.with(|m| m.borrow_mut().clear());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_env_var(name: &str) -> Option<String> {
+    if let Some(over) = MOCK_ENV.with(|m| m.borrow().get(name).cloned()) {
+        return over;
+    }
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(target_arch = "wasm32")]
 fn forward_http(
     method_str: &str,
     url: &str,
     body: Option<&[u8]>,
     extra_headers: &[(&str, &str)],
     max_resp_bytes: usize,
+) -> Result<(u16, Vec<u8>), &'static str> {
+    forward_http_with_timeout(method_str, url, body, extra_headers, max_resp_bytes, None)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn forward_http_with_timeout(
+    method_str: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    extra_headers: &[(&str, &str)],
+    max_resp_bytes: usize,
+    timeout_ms: Option<u64>,
 ) -> Result<(u16, Vec<u8>), &'static str> {
     let parsed = parse_safe_https_url(url, 4096).ok_or("invalid https url")?;
 
@@ -2724,13 +3087,22 @@ fn forward_http(
     req.set_path_with_query(Some(&parsed.path_with_query))
         .map_err(|_| "invalid path")?;
 
+    let opts = timeout_ms.map(|ms| {
+        let o = RequestOptions::new();
+        let ns = ms.saturating_mul(1_000_000);
+        let _ = o.set_connect_timeout(Some(ns));
+        let _ = o.set_first_byte_timeout(Some(ns));
+        let _ = o.set_between_bytes_timeout(Some(ns));
+        o
+    });
+
     let ob = if body.is_some() {
         Some(req.body().map_err(|_| "outgoing body err")?)
     } else {
         None
     };
 
-    let fut = outgoing_handler::handle(req, None).map_err(|_| "egress denied")?;
+    let fut = outgoing_handler::handle(req, opts).map_err(|_| "egress denied")?;
 
     if let (Some(b), Some(ob)) = (body, ob) {
         {
@@ -2776,8 +3148,20 @@ fn forward_http(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub(crate) struct RecordedMockHttpRequest {
+    pub method: String,
+    pub url: String,
+    pub body: Option<Vec<u8>>,
+    pub headers: Vec<(String, String)>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 std::thread_local! {
     static MOCK_HTTP: std::cell::RefCell<Option<(u16, Vec<u8>)>> = std::cell::RefCell::new(None);
+    static MOCK_HTTP_RECORDINGS: std::cell::RefCell<Vec<RecordedMockHttpRequest>> =
+        std::cell::RefCell::new(Vec::new());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2786,14 +3170,48 @@ pub(crate) fn set_mock_http_response(resp: Option<(u16, Vec<u8>)>) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn clear_mock_http_requests() {
+    MOCK_HTTP_RECORDINGS.with(|cell| cell.borrow_mut().clear());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn captured_mock_http_requests() -> Vec<RecordedMockHttpRequest> {
+    MOCK_HTTP_RECORDINGS.with(|cell| cell.borrow().clone())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn forward_http(
-    _method_str: &str,
+    method_str: &str,
     url: &str,
-    _body: Option<&[u8]>,
-    _extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    extra_headers: &[(&str, &str)],
+    max_resp_bytes: usize,
+) -> Result<(u16, Vec<u8>), &'static str> {
+    forward_http_with_timeout(method_str, url, body, extra_headers, max_resp_bytes, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn forward_http_with_timeout(
+    method_str: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    extra_headers: &[(&str, &str)],
     _max_resp_bytes: usize,
+    timeout_ms: Option<u64>,
 ) -> Result<(u16, Vec<u8>), &'static str> {
     let _ = parse_safe_https_url(url, 4096).ok_or("invalid https url")?;
+    MOCK_HTTP_RECORDINGS.with(|cell| {
+        cell.borrow_mut().push(RecordedMockHttpRequest {
+            method: method_str.to_string(),
+            url: url.to_string(),
+            body: body.map(|b| b.to_vec()),
+            headers: extra_headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            timeout_ms,
+        });
+    });
     MOCK_HTTP.with(|cell| {
         cell.borrow()
             .clone()
@@ -3364,14 +3782,122 @@ fn push_u64_padded15(out: &mut String, n: u64) {
     }
 }
 
-pub(crate) const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss://honeypot.grexie.com https://fortscan.grexie.com https://fortscan.solid.grexie.com https://grants.fortitude.grexie.com https://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+pub(crate) const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://p.grexie.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://p.grexie.com wss://honeypot.grexie.com https://fortscan.grexie.com https://fortscan.solid.grexie.com https://grants.fortitude.grexie.com https://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-pub(crate) fn coop_header_for_path(path: &str) -> &'static str {
-    if path == "/oracle-bridge" {
-        "unsafe-none"
-    } else {
-        "same-origin"
+fn is_valid_posthog_meta_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+        })
+}
+
+fn is_valid_posthog_meta_origin(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 256 || raw.contains('?') || raw.contains('#') {
+        return false;
     }
+    let clean = raw.trim_end_matches('/');
+    if let Some(parsed) = parse_safe_https_url(clean, 256) {
+        return !parsed.has_tail;
+    }
+    if let Some(rest) = clean.strip_prefix("http://") {
+        if let Some((host, port)) = rest.split_once(':') {
+            return (host == "localhost" || host == "127.0.0.1")
+                && !port.is_empty()
+                && port.len() <= 5
+                && port.bytes().all(|b| b.is_ascii_digit());
+        }
+        return rest == "localhost" || rest == "127.0.0.1";
+    }
+    false
+}
+
+fn push_html_attr_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+pub(crate) fn render_html_with_posthog_meta(body: &[u8]) -> Vec<u8> {
+    let Some(token) = read_env_var("POSTHOG_PROJECT_TOKEN").filter(|t| is_valid_posthog_meta_token(t)) else {
+        return body.to_vec();
+    };
+    let Some(host) = read_env_var("POSTHOG_HOST").filter(|h| is_valid_posthog_meta_origin(h)) else {
+        return body.to_vec();
+    };
+    let ui_host = read_env_var("POSTHOG_UI_HOST").filter(|h| is_valid_posthog_meta_origin(h));
+    let Ok(html) = core::str::from_utf8(body) else {
+        return body.to_vec();
+    };
+    let Some(head_end) = html.find("</head>") else {
+        return body.to_vec();
+    };
+
+    let mut meta = String::new();
+    meta.push_str(r#"    <meta name="posthog-token" content=""#);
+    push_html_attr_escaped(&mut meta, &token);
+    meta.push_str("\" />\n");
+    meta.push_str(r#"    <meta name="posthog-host" content=""#);
+    push_html_attr_escaped(&mut meta, host.trim_end_matches('/'));
+    meta.push_str("\" />\n");
+    if let Some(ui) = ui_host {
+        meta.push_str(r#"    <meta name="posthog-ui-host" content=""#);
+        push_html_attr_escaped(&mut meta, ui.trim_end_matches('/'));
+        meta.push_str("\" />\n");
+    }
+
+    let mut out = Vec::with_capacity(body.len() + meta.len());
+    out.extend_from_slice(&body[..head_end]);
+    out.extend_from_slice(meta.as_bytes());
+    out.extend_from_slice(&body[head_end..]);
+    out
+}
+
+pub(crate) fn is_allowed_oracle_bridge_origin(raw: &str) -> bool {
+    let clean = raw.trim();
+    if matches!(
+        clean,
+        "https://fortscan.grexie.com" | "https://fortscan.solid.grexie.com"
+    ) {
+        return true;
+    }
+    if let Some(rest) = clean.strip_prefix("http://") {
+        if let Some((host, port)) = rest.split_once(':') {
+            return (host == "localhost" || host == "127.0.0.1")
+                && !port.is_empty()
+                && port.len() <= 5
+                && port.bytes().all(|b| b.is_ascii_digit());
+        }
+        return rest == "localhost" || rest == "127.0.0.1";
+    }
+    false
+}
+
+pub(crate) fn coop_header_for_path(raw_path: &str) -> &'static str {
+    let (path, query) = match raw_path.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (raw_path, ""),
+    };
+    if path == "/oracle-bridge" {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "origin" {
+                    let dec = url_decode(v);
+                    if is_allowed_oracle_bridge_origin(&dec) {
+                        return "unsafe-none";
+                    }
+                }
+            }
+        }
+    }
+    "same-origin"
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -3430,6 +3956,7 @@ fn send_wc_bytes(out: ResponseOutparam, status: u16, content_type: &str, body: &
     let _ = headers.set(&"access-control-allow-methods".to_string(), &[b"POST, OPTIONS".to_vec()]);
     let _ = headers.set(&"access-control-allow-headers".to_string(), &[b"Content-Type".to_vec()]);
     let _ = headers.set(&"access-control-max-age".to_string(), &[b"86400".to_vec()]);
+    let _ = headers.set(&"cross-origin-resource-policy".to_string(), &[b"cross-origin".to_vec()]);
     send_raw_with_headers(out, status, headers, body, false);
 }
 
@@ -3442,15 +3969,16 @@ fn send_html_for_path(
     body: &[u8],
     is_head: bool,
 ) {
+    let rendered = render_html_with_posthog_meta(body);
     let headers = Fields::new();
     let _ = headers.set(&"content-type".to_string(), &[b"text/html; charset=utf-8".to_vec()]);
-    let _ = headers.set(&"content-length".to_string(), &[u64_to_bytes(body.len() as u64)]);
+    let _ = headers.set(&"content-length".to_string(), &[u64_to_bytes(rendered.len() as u64)]);
     let _ = headers.set(&"cache-control".to_string(), &[cache_control.as_bytes().to_vec()]);
     let _ = headers.set(
         &"cross-origin-opener-policy".to_string(),
         &[coop_header_for_path(path).as_bytes().to_vec()],
     );
-    send_raw_with_headers(out, status, headers, body, is_head);
+    send_raw_with_headers(out, status, headers, &rendered, is_head);
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -3504,6 +4032,12 @@ fn send_raw_with_headers(
     if !headers.has(&"cross-origin-opener-policy".to_string()) {
         let _ = headers.set(
             &"cross-origin-opener-policy".to_string(),
+            &[b"same-origin".to_vec()],
+        );
+    }
+    if !headers.has(&"cross-origin-resource-policy".to_string()) {
+        let _ = headers.set(
+            &"cross-origin-resource-policy".to_string(),
             &[b"same-origin".to_vec()],
         );
     }
@@ -3942,9 +4476,25 @@ mod tests {
     fn test_security_headers_coop_and_csp() {
         assert_eq!(coop_header_for_path("/"), "same-origin");
         assert_eq!(coop_header_for_path("/action"), "same-origin");
-        assert_eq!(coop_header_for_path("/oracle-bridge"), "unsafe-none");
+        assert_eq!(coop_header_for_path("/oracle-bridge"), "same-origin");
+        assert_eq!(coop_header_for_path("/oracle-bridge?origin=https://evil.example"), "same-origin");
+        assert_eq!(coop_header_for_path("/oracle-bridge?origin=https://fortscan.grexie.com"), "unsafe-none");
+        assert_eq!(coop_header_for_path("/oracle-bridge?origin=https://fortscan.solid.grexie.com"), "unsafe-none");
         assert!(!DEFAULT_CSP.contains("fortscan.grexie.dev"));
         assert!(!DEFAULT_CSP.contains("*.fortitude.grexie.com"));
+        assert!(!DEFAULT_CSP.contains("us.i.posthog.com"));
+        assert!(!DEFAULT_CSP.contains("us-assets.i.posthog.com"));
+        assert!(DEFAULT_CSP.contains("https://p.grexie.com"));
+        assert!(DEFAULT_CSP.contains("script-src 'self' 'wasm-unsafe-eval' https://p.grexie.com;"));
+        assert!(DEFAULT_CSP.contains("worker-src 'self' blob:;"));
+        let connect_src = DEFAULT_CSP
+            .split("connect-src ")
+            .nth(1)
+            .and_then(|s| s.split(';').next())
+            .unwrap();
+        assert!(connect_src.contains("https://p.grexie.com"));
+        assert!(!connect_src.contains("blob:"));
+        assert!(!connect_src.contains("'unsafe-inline'"));
         assert!(DEFAULT_CSP.contains("https://fortscan.grexie.com"));
         assert!(DEFAULT_CSP.contains("https://fortscan.solid.grexie.com"));
     }
@@ -4301,7 +4851,10 @@ mod tests {
         assert!(mcp::SKILL_MD.contains("HKDF-SHA256"));
         assert!(mcp::SKILL_MD.contains("base64url([0x01] || iv[12]"));
         assert!(mcp::SKILL_MD.contains("honeypot:wc:e2e:pq-v3"));
-        assert!(mcp::SKILL_MD.contains("ML-KEM-768"));
+        assert!(mcp::SKILL_MD.contains("ML-KEM-1024"));
+        assert!(mcp::SKILL_MD.contains("1,813"));
+        assert!(mcp::SKILL_MD.contains("forts3:"));
+        assert!(!mcp::SKILL_MD.contains("forts2:"));
         assert!(mcp::SKILL_MD.contains("mcp:<client_id>"));
         assert!(!mcp::SKILL_MD.contains(r#"SHA-256("honeypot:wc:auth:v1:""#));
     }
@@ -4641,5 +5194,334 @@ mod tests {
         assert!(shielded_schema.contains(r#""from_pool""#), "shielded action schema missing from_pool property");
         assert!(shielded_schema.contains("frc34_claim_from_escrow"), "shielded action schema missing frc34_claim_from_escrow");
         assert!(shielded_schema.contains("fortswap_redeem_claim"), "shielded action schema missing fortswap_redeem_claim");
+    }
+
+    #[test]
+    fn test_w4_m4_security_and_protocol_remediations() {
+        db::mock_clear();
+        set_mock_now_ms(1_780_000_000_000);
+
+        // 1. PQ-003: Strict forts3: validation (reject forts2: and forts1:, accept 1605-byte 0x02 payload)
+        let valid_forts3 = format!("forts3:AgAA{}", "A".repeat(2136));
+        assert!(mcp::is_valid_forts3_addr(&valid_forts3));
+        assert!(!mcp::is_valid_forts3_addr(&format!("forts2:AgAA{}", "A".repeat(2136))));
+        assert!(!mcp::is_valid_forts3_addr(&format!("forts1:AgAA{}", "A".repeat(1588))));
+        assert!(!mcp::is_valid_forts3_addr(&format!("forts3:AQAA{}", "A".repeat(2136)))); // wrong version byte 0x01
+        assert!(!mcp::is_valid_forts3_addr("forts3:short"));
+
+        // 2. Grok WALLET-001: Restricted MCP CORS origin allowlist (no wildcard *)
+        assert_eq!(mcp::allowed_mcp_cors_origin(Some("*")), None);
+        assert_eq!(mcp::allowed_mcp_cors_origin(Some("https://evil.example")), None);
+        assert_eq!(mcp::allowed_mcp_cors_origin(Some("null")), None);
+        assert_eq!(
+            mcp::allowed_mcp_cors_origin(Some("https://honeypot.grexie.com")),
+            Some("https://honeypot.grexie.com")
+        );
+        assert_eq!(
+            mcp::allowed_mcp_cors_origin(Some("https://claude.ai")),
+            Some("https://claude.ai")
+        );
+        assert_eq!(
+            mcp::allowed_mcp_cors_origin(Some("http://127.0.0.1:8787")),
+            Some("http://127.0.0.1:8787")
+        );
+
+        // 3. WALLET-004: OAuth scope enforcement (`accounts:read` vs `actions:link`)
+        assert!(mcp::scope_allows_tool("accounts:read", "honeypot_list_accounts"));
+        assert!(mcp::scope_allows_tool("accounts:read", "honeypot_get_active_account"));
+        assert!(!mcp::scope_allows_tool("accounts:read", "honeypot_create_send_link"));
+        assert!(!mcp::scope_allows_tool("accounts:read", "honeypot_create_shielded_action_link"));
+        assert!(mcp::scope_allows_tool("accounts:read actions:link", "honeypot_create_send_link"));
+        assert!(mcp::scope_allows_tool("accounts:read actions:link", "honeypot_create_shielded_action_link"));
+
+        // 4. WALLET-001 & WALLET-002: native symbol check & placeholder allowlist in MCP tools
+        create_test_vault(
+            "hp_w4m4_v",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "5555555555555555555555555555555555555555555555555555555555555555",
+            1000,
+        );
+        let bad_sym = format!(
+            r#"{{"chain_id":4314,"to":"{}","amount":"1.5","symbol":"USDC"}}"#,
+            valid_forts3
+        );
+        let res_bad_sym = mcp::execute_honeypot_tool(
+            "honeypot_create_send_link",
+            &bad_sym,
+            "hp_w4m4_v",
+            "https://honeypot.grexie.com",
+        );
+        assert!(res_bad_sym.contains(r#""isError":true"#));
+        assert!(res_bad_sym.contains("native"));
+
+        let ok_sym = format!(
+            r#"{{"chain_id":4314,"to":"{}","amount":"1.5","symbol":"FORT","label":"Grant payout"}}"#,
+            valid_forts3
+        );
+        let res_ok_sym = mcp::execute_honeypot_tool(
+            "honeypot_create_send_link",
+            &ok_sym,
+            "hp_w4m4_v",
+            "https://honeypot.grexie.com",
+        );
+        assert!(res_ok_sym.contains(r#""isError":false"#), "send link failed: {}", res_ok_sym);
+
+        let contract = "fort1qyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq2s9q0g";
+        for forbidden_ph in ["$wallet.ownerPk", "$wallet.claimSecret:escrow-1", "$wallet.unknown"] {
+            let args_json = format!(
+                r#"{{"chain_id":4314,"action_type":"verified_l2_call","contract_address":"{}","params":{{"function_name":"customFn","args":{{"k":"{}"}}}}}}"#,
+                contract, forbidden_ph
+            );
+            let r = mcp::execute_honeypot_tool(
+                "honeypot_create_shielded_action_link",
+                &args_json,
+                "hp_w4m4_v",
+                "https://honeypot.grexie.com",
+            );
+            assert!(
+                r.contains(r#""isError":true"#),
+                "expected forbidden placeholder rejection for {}",
+                forbidden_ph
+            );
+        }
+
+        // 5. WALLET-003: Failed WC auth MUST NOT consume legitimate WCRL# publish quota!
+        let legit_auth = "1212121212121212121212121212121212121212121212121212121212121212";
+        let wrong_auth = "3434343434343434343434343434343434343434343434343434343434343434";
+        let init_pub = format!(
+            r#"{{"topic":"t_w4m4_rl","id":"m0","sender":"s1","ciphertext":"AAAA","auth":"{}"}}"#,
+            legit_auth
+        );
+        assert_eq!(wc_publish_inner_with_ip(&init_pub, Some("198.51.100.10")).0, 200);
+        for i in 0..80 {
+            let bad_pub = format!(
+                r#"{{"topic":"t_w4m4_rl","id":"bad{}","sender":"attacker","ciphertext":"AAAA","auth":"{}"}}"#,
+                i, wrong_auth
+            );
+            assert_eq!(wc_publish_inner_with_ip(&bad_pub, Some("198.51.100.20")).0, 403);
+        }
+        // Legitimate topic holder from clean IP still publishes immediately!
+        let good_pub_2 = format!(
+            r#"{{"topic":"t_w4m4_rl","id":"m1","sender":"s1","ciphertext":"AAAA","auth":"{}"}}"#,
+            legit_auth
+        );
+        assert_eq!(wc_publish_inner_with_ip(&good_pub_2, Some("198.51.100.10")).0, 200);
+
+        // 6. WALLET-009: Strict Fortitude RPC path & swap/bridge input validation
+        assert!(is_allowed_fortitude_path("/status"));
+        assert!(is_allowed_fortitude_path("/block/42"));
+        assert!(is_allowed_fortitude_path("/notes/epoch/3"));
+        assert!(!is_allowed_fortitude_path("/status%23evil"));
+        assert!(!is_allowed_fortitude_path("/status#frag"));
+        assert!(!is_allowed_fortitude_path("//status"));
+        assert!(!is_allowed_fortitude_path("/address/not_bech32m"));
+
+        assert!(validate_swap_quote_params(
+            r#"{"fromChain":1,"toChain":8453,"fromToken":"0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48","toToken":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","fromAmount":"1000000","fromAddress":"0x1111111111111111111111111111111111111111","slippage":"0.005"}"#
+        ).is_ok());
+        assert!(validate_swap_quote_params(
+            r#"{"fromChain":1,"toChain":8453,"fromToken":"bad","toToken":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","fromAmount":"1000000","fromAddress":"0x1111111111111111111111111111111111111111","slippage":"0.005"}"#
+        ).is_err());
+        assert!(validate_bridge_status_params(&format!(
+            r#"{{"txHash":"0x{}","fromChain":1,"toChain":8453,"bridge":"stargate"}}"#,
+            "aa".repeat(32)
+        )).is_ok());
+        assert!(validate_bridge_status_params(
+            r#"{"txHash":"0x1234","fromChain":1,"toChain":8453,"bridge":"stargate"}"#
+        ).is_err());
+    }
+
+    #[test]
+    fn test_posthog_meta_injection_and_mcp_analytics() {
+        db::mock_clear();
+        clear_mock_env_vars();
+        clear_mock_http_requests();
+        set_mock_http_response(Some((200, br#"{"status":"Ok"}"#.to_vec())));
+        set_mock_now_ms(1_780_000_000_000);
+
+        let sample_html = b"<!doctype html><html><head><title>H</title></head><body></body></html>";
+
+        // 1. HTML meta injection is a clean no-op when unset, and injects escaped tags when set
+        set_mock_env_var("POSTHOG_PROJECT_TOKEN", None);
+        set_mock_env_var("POSTHOG_HOST", None);
+        set_mock_env_var("POSTHOG_UI_HOST", None);
+        assert_eq!(render_html_with_posthog_meta(sample_html), sample_html);
+
+        set_mock_env_var("POSTHOG_PROJECT_TOKEN", Some("phc_test_runtime_token_987654"));
+        set_mock_env_var("POSTHOG_HOST", Some("https://p.grexie.com/"));
+        set_mock_env_var("POSTHOG_UI_HOST", Some("https://us.posthog.com/"));
+        let injected = String::from_utf8(render_html_with_posthog_meta(sample_html)).unwrap();
+        assert!(injected.contains(r#"<meta name="posthog-token" content="phc_test_runtime_token_987654" />"#));
+        assert!(injected.contains(r#"<meta name="posthog-host" content="https://p.grexie.com" />"#));
+        assert!(injected.contains(r#"<meta name="posthog-ui-host" content="https://us.posthog.com" />"#));
+
+        // 2. MCP config uses POSTHOG_MCP_HOST (falling back to POSTHOG_HOST), or None when token unset
+        set_mock_env_var("POSTHOG_PROJECT_TOKEN", None);
+        assert_eq!(mcp::resolve_posthog_mcp_config(), None);
+        let _ = mcp::mcp_rpc_dispatch_inner(
+            "initialize",
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+            "hp_v",
+            "cid_1",
+            "accounts:read actions:link",
+            "https://honeypot.grexie.com",
+            Some("sess-secret-header"),
+        );
+        assert!(captured_mock_http_requests().is_empty(), "must emit zero events when token unset");
+
+        // Fallback to POSTHOG_HOST if POSTHOG_MCP_HOST unset, then explicit POSTHOG_MCP_HOST override
+        set_mock_env_var("POSTHOG_PROJECT_TOKEN", Some("phc_test_runtime_token_987654"));
+        set_mock_env_var("POSTHOG_MCP_HOST", None);
+        assert_eq!(
+            mcp::resolve_posthog_mcp_config().unwrap().1,
+            "https://p.grexie.com/i/v0/e/"
+        );
+        set_mock_env_var("POSTHOG_MCP_HOST", Some("https://us.i.posthog.com"));
+        assert_eq!(
+            mcp::resolve_posthog_mcp_config().unwrap().1,
+            "https://us.i.posthog.com/i/v0/e/"
+        );
+
+        // 3. Anonymous $session_id derivation never exposes raw header, vault ID, or bearer tokens
+        let sid1 = mcp::derive_mcp_session_id(Some("raw-mcp-session-abc"));
+        let sid2 = mcp::derive_mcp_session_id(Some("raw-mcp-session-abc"));
+        assert_eq!(sid1, sid2);
+        assert!(sid1.starts_with("ses_") && sid1.len() == 36);
+        assert!(!sid1.contains("raw-mcp-session"));
+        let sid_rand = mcp::derive_mcp_session_id(None);
+        assert!(sid_rand.starts_with("ses_") && sid_rand.len() == 36);
+
+        // 4. $mcp_initialize emission
+        clear_mock_http_requests();
+        let _ = mcp::mcp_rpc_dispatch_inner(
+            "initialize",
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"claude-code","version":"1.2.3"}}}"#,
+            "hp_secret_vault",
+            "cid_1",
+            "accounts:read",
+            "https://honeypot.grexie.com",
+            Some("raw-mcp-session-abc"),
+        );
+        let reqs = captured_mock_http_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].url, "https://us.i.posthog.com/i/v0/e/");
+        assert_eq!(reqs[0].timeout_ms, Some(1500));
+        let init_body = String::from_utf8(reqs[0].body.clone().unwrap()).unwrap();
+        assert!(init_body.contains(r#""event":"$mcp_initialize""#));
+        assert!(init_body.contains(&format!(r#""distinct_id":"{}""#, sid1)));
+        assert!(init_body.contains(r#""$process_person_profile":false"#));
+        assert!(init_body.contains(r#""$mcp_server_name":"honeypot""#));
+        assert!(init_body.contains(r#""$mcp_server_version":"0.9.0""#));
+        assert!(!init_body.contains("hp_secret_vault"));
+
+        // 5. tools/list injects optional `context` cleanly and emits $mcp_tools_list
+        clear_mock_http_requests();
+        let list_out = mcp::mcp_rpc_dispatch_inner(
+            "tools/list",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            "hp_secret_vault",
+            "cid_1",
+            "accounts:read",
+            "https://honeypot.grexie.com",
+            Some("raw-mcp-session-abc"),
+        );
+        let mcp::McpDispatchOutcome::JsonRpcResult(tools_json) = list_out else {
+            panic!("expected JsonRpcResult for tools/list");
+        };
+        assert!(is_valid_json_object(&tools_json), "injected tools/list MUST be valid JSON");
+        assert!(tools_json.contains(r#""context":{"type":"string""#));
+        let list_reqs = captured_mock_http_requests();
+        assert_eq!(list_reqs.len(), 1);
+        let list_body = String::from_utf8(list_reqs[0].body.clone().unwrap()).unwrap();
+        assert!(list_body.contains(r#""event":"$mcp_tools_list""#));
+        assert!(list_body.contains(r#""$mcp_listed_tool_names""#));
+        assert!(list_body.contains(r#""tool_count":12"#));
+
+        // 6. tools/call strips `context` BEFORE validation, omits $mcp_parameters/$mcp_response, and redacts $mcp_intent
+        clear_mock_http_requests();
+        let call_out = mcp::mcp_rpc_dispatch_inner(
+            "tools/call",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"honeypot_list_networks","arguments":{"context":"Check networks for alice@example.com from 10.2.3.4 using token=secret_xyz and phc_1234567890abcdef"}}}"#,
+            "hp_secret_vault",
+            "cid_1",
+            "accounts:read",
+            "https://honeypot.grexie.com",
+            Some("raw-mcp-session-abc"),
+        );
+        let mcp::McpDispatchOutcome::JsonRpcResult(call_res) = call_out else {
+            panic!("expected JsonRpcResult");
+        };
+        assert!(call_res.contains(r#""isError":false"#));
+        let call_reqs = captured_mock_http_requests();
+        assert_eq!(call_reqs.len(), 1);
+        let call_body = String::from_utf8(call_reqs[0].body.clone().unwrap()).unwrap();
+        assert!(call_body.contains(r#""event":"$mcp_tool_call""#));
+        assert!(call_body.contains(r#""$mcp_tool_name":"honeypot_list_networks""#));
+        assert!(call_body.contains(r#""$mcp_is_error":false"#));
+        assert!(call_body.contains(r#""$mcp_intent_source":"context_parameter""#));
+        assert!(!call_body.contains("$mcp_parameters"), "MUST NEVER emit $mcp_parameters");
+        assert!(!call_body.contains("$mcp_response"), "MUST NEVER emit $mcp_response");
+        assert!(!call_body.contains("alice@example.com"));
+        assert!(!call_body.contains("10.2.3.4"));
+        assert!(!call_body.contains("secret_xyz"));
+        assert!(!call_body.contains("phc_1234567890"));
+
+        // Unknown tool call MUST NOT emit $mcp_tool_call
+        clear_mock_http_requests();
+        let _ = mcp::mcp_rpc_dispatch_inner(
+            "tools/call",
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"attacker_fake_tool","arguments":{}}}"#,
+            "hp_secret_vault",
+            "cid_1",
+            "accounts:read actions:link",
+            "https://honeypot.grexie.com",
+            Some("raw-mcp-session-abc"),
+        );
+        assert!(captured_mock_http_requests().is_empty(), "unknown tools must not emit analytics");
+
+        // Error redaction & insufficient_scope emission for known tool
+        clear_mock_http_requests();
+        let scope_out = mcp::mcp_rpc_dispatch_inner(
+            "tools/call",
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"honeypot_create_send_link","arguments":{"context":"Send to forts3:AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}}"#,
+            "hp_secret_vault",
+            "cid_1",
+            "accounts:read",
+            "https://honeypot.grexie.com",
+            Some("raw-mcp-session-abc"),
+        );
+        assert!(matches!(scope_out, mcp::McpDispatchOutcome::InsufficientScope { .. }));
+        let err_reqs = captured_mock_http_requests();
+        assert_eq!(err_reqs.len(), 1);
+        let err_body = String::from_utf8(err_reqs[0].body.clone().unwrap()).unwrap();
+        assert!(err_body.contains(r#""$mcp_is_error":true"#));
+        assert!(err_body.contains(r#""$mcp_error_type":"insufficient_scope""#));
+        assert!(!err_body.contains("forts3:Ag"));
+
+        // 7. Comprehensive redactor checks
+        let raw_leaky = "https://alice:hunter2@evil.com/cb?code=oauth99&token=secret99 {\"api_key\":\"sk_live_12345\"} Bearer tok_abc eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig fort1qyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq 0xabcdef1234567890abcdef1234567890 wc:ab1234@2?symKey=deadbeef 123-45-6789 4111-1111-1111-1111 +1-555-867-5309";
+        let scrubbed = mcp::redact_mcp_analytics_text(raw_leaky);
+        for leak in [
+            "hunter2",
+            "oauth99",
+            "secret99",
+            "sk_live_12345",
+            "tok_abc",
+            "eyJhbGci",
+            "fort1qyq",
+            "0xabcdef123456",
+            "wc:ab1234",
+            "123-45-6789",
+            "4111-1111",
+            "555-867-5309",
+        ] {
+            assert!(!scrubbed.contains(leak), "redactor leaked '{}' in '{}'", leak, scrubbed);
+        }
+        assert!(scrubbed.contains("[redacted]"));
+
+        // Cleanup thread-local mocks
+        clear_mock_env_vars();
+        clear_mock_http_requests();
+        set_mock_http_response(None);
     }
 }

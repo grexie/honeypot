@@ -4,7 +4,7 @@
 //! Zero-custody guarantee:
 //! - Private keys, mnemonics, spend keys, and viewing keys NEVER leave the browser.
 //! - MCP agents can ONLY inspect the user's explicitly approved public account directory
-//!   (labels, active account, `fort1...`, `forts2:...`, `0x...`, networks, tokens).
+//!   (labels, active account, `fort1...`, `forts3:...`, `0x...`, networks, tokens).
 //! - EVERY destructive action (sending funds, calling contracts, deploying contracts,
 //!   voting or submitting grants) is strictly deferred to a Passkey-gated Honeypot deep link
 //!   (`https://honeypot.grexie.com/action?id=...` or `https://honeypot.grexie.com/deploy?intent=...`).
@@ -20,10 +20,11 @@ use super::{
     INDEX_HTML,
 };
 use super::{
-    bytes_to_hex, ct_eq_ascii_hex, ct_eq_bytes, db, forward_http, get_random_bytes,
-    is_valid_json_array, is_valid_json_object, is_valid_json_value, json_err_body, json_get_raw,
-    json_get_str, json_get_u64, json_unescape_str, prefixed, push_json_escaped, push_u64,
-    push_url_encoded, server_now_ms, sha256_hex, validate_id, verify_vault_auth, TABLE_VAULTS,
+    bytes_to_hex, ct_eq_ascii_hex, ct_eq_bytes, db, forward_http, forward_http_with_timeout,
+    get_random_bytes, is_valid_json_array, is_valid_json_object, is_valid_json_value,
+    json_err_body, json_get_raw, json_get_str, json_get_u64, json_unescape_str,
+    parse_safe_https_url, prefixed, push_json_escaped, push_u64, push_url_encoded, read_env_var,
+    server_now_ms, sha256_hex, validate_id, verify_vault_auth, TABLE_VAULTS,
 };
 #[cfg(target_arch = "wasm32")]
 use super::u64_to_bytes;
@@ -34,13 +35,14 @@ const MCP_TOKEN_TTL_MS: u64 = 30 * 86_400 * 1000; // 30 days
 const ACTION_TTL_MS: u64 = 1_800_000; // 30 minutes
 const MAX_DCR_PER_IP_PER_HOUR: u64 = 30;
 const MAX_DCR_GLOBAL_PER_HOUR: u64 = 300;
+const DCR_RL_TTL_SECONDS: u64 = 7200;
 #[cfg(target_arch = "wasm32")]
 const MAX_MCP_BODY: usize = 64 * 1024;
 const MAX_PROFILE_BYTES: usize = 16 * 1024;
 
 pub const SKILL_MD: &str = r#"---
 name: honeypot
-description: Look up the user's configured Honeypot wallet accounts (labels, active account, Fortitude `fort1...` & shielded `forts2:...` receiving addresses, EVM `0x...` addresses, configured networks & tokens) via Honeypot MCP (`https://honeypot.grexie.com/mcp`) and defer ALL destructive actions (sends, contract calls, contract deployments, grant submissions/votes) to Passkey-gated Honeypot deep links.
+description: Look up the user's configured Honeypot wallet accounts (labels, active account, Fortitude `fort1...` & shielded `forts3:...` receiving addresses, EVM `0x...` addresses, configured networks & tokens) via Honeypot MCP (`https://honeypot.grexie.com/mcp`) and defer ALL destructive actions (sends, contract calls, contract deployments, grant submissions/votes) to Passkey-gated Honeypot deep links.
 ---
 
 # Honeypot Wallet — Read-Only MCP & Deep-Link Action Skill
@@ -64,14 +66,14 @@ Honeypot is a **zero-knowledge, Passkey-protected post-quantum wallet**:
 
 | Tool | Purpose |
 |---|---|
-| `honeypot_list_accounts` | List configured accounts (labels, active account ID, `fort1...`, `forts2:...`, `0x...`, custom tokens) |
+| `honeypot_list_accounts` | List configured accounts (labels, active account ID, `fort1...`, `forts3:...`, `0x...`, custom tokens) |
 | `honeypot_get_active_account` | Get the currently selected account and active network |
 | `honeypot_list_networks` | List supported networks (`Fortitude` Mainnet Coming Soon, `Fortitude Maranaia` 4314, Ethereum, Base, etc.) |
 | `honeypot_create_send_link` | Create a 30-min Passkey-gated deep link (`https://honeypot.grexie.com/action?id=act_...`) to send FORT or EVM tokens |
 | `honeypot_create_scoped_tag_link` | Create a 30-min Passkey-gated link to explicitly derive & share your per-contract scoped `tag32` for up to 12 named `fort1...` contracts (per-contract consent checkboxes; zero private keys leave Honeypot) |
 | `honeypot_create_claim_commitment_link` | Create a 30-min Passkey-gated link to derive a wallet-held claim commitment (`P(0x46545306, domainSep, claimSecret, claimNonce)`) for a Vault or FRC-34 contract BEFORE using it on-chain; Honeypot reads `domainSeparator()`, persists the seed-recoverable claim in the encrypted vault, and never exposes `claimSecret` |
 | `honeypot_create_shielded_balance_link` | Create a 30-min Passkey-gated consent link (per-contract checkboxes defaulting **OFF**) to read `frc34`, `fortswap_vault`, or `native_fort` balances (`balance_base_units` + `max_spendable_base_units`, or `mode: "sufficient"` boolean only; zero note IDs) |
-| `honeypot_create_contract_call_link` | Create a 30-min Passkey-gated deep link (`https://honeypot.grexie.com/action?id=act_...`) for any Fortitude FIP-4 contract call (supports `scoped_tag_slots`, B2 `derived_slots` for claim commitments, B8 `payout_slots` for 1,332-byte `fip115_sealed` native FORT unwraps, and disclosed `attached_value_base_units` for `WFORT.deposit`) |
+| `honeypot_create_contract_call_link` | Create a 30-min Passkey-gated deep link (`https://honeypot.grexie.com/action?id=act_...`) for any Fortitude FIP-4 contract call (supports `scoped_tag_slots`, B2 `derived_slots` for claim commitments, B8 `payout_slots` for 1,813-byte `fip115_sealed` native FORT unwraps, and disclosed `attached_value_base_units` for `WFORT.deposit`) |
 | `honeypot_create_permit_link` | Create a 30-min Passkey-gated deep link to sign (and optionally atomically submit) an **FRC-2634 Scoped Cross-Contract Permit** (`ScopedPermitFRC20.consumeScopedPermitAndCall`) without weakening per-contract scoped caller tags (supports `derived_slots`, `payout_slots`, and `scoped_tag_slots` patched into `callback_data_hex` before hashing `operation_hash`) |
 | `honeypot_create_shielded_action_link` | Create a 30-min Passkey-gated deep link for **first-class FRC-34 & FortSwap Vault actions** (`frc34_transfer`, `frc34_mint`, `frc34_deposit_to_escrow`, `frc34_claim_from_escrow`, `fortswap_claim_to_vault_note`, `fortswap_vault_withdraw`, `fortswap_redeem_claim`) or **ABI-encoded generic Fortscan-verified L2 circuit calls** (`verified_l2_call`), proved locally in Honeypot's WASM enclave |
 | `honeypot_create_deploy_link` | Convert a Fortscan staged deploy intent (`dep_...`) OR multi-step deploy bundle (`bun_...`) into a Passkey-gated Honeypot link (`https://honeypot.grexie.com/deploy?intent=dep_...` or `?bundle=bun_...`) |
@@ -90,14 +92,14 @@ For **any** transfer, contract call, contract deployment, or governance vote:
 - **Scoped Caller Tags (`msg.sender`):** All Fortitude contract calls sent via Honeypot MCP action links (`/action?id=...`), creator constructor `init`, and dApp `fort_signTransaction` use **per-contract scoped caller tags** (`Poseidon2-16(spend_sk, contract_address)`). Because each contract sees a distinct `tag32` for the same wallet, cross-contract FRC-20 deposits must use either a push flow (`transferAndCall` / receiver hook) OR an **FRC-2634 Scoped Cross-Contract Permit** (`honeypot_create_permit_link` / WalletConnect `fort_signScopedPermit`) — never `approve` + `transferFrom(msg.sender, ...)`.
 - **FRC-2634 Scoped Permits (`ScopedPermitFRC20`):** Cryptographically binds `(token_address, spender_address, max_amount, amount <= max_amount, operation_hash = Poseidon2(callback_data), expiry_ms, single-use permit_nf, chain_id, genesis_hash, domain_separator)` inside a local Plonky3 STARK proof and executes atomically via `consumeScopedPermitAndCall(...) -> IFRC20Receiver(spender).onFRC20Received(...)`.
 - **First-Class Shielded FRC-34, FortSwap Vault Notes (`FSV\x01`) & Generic Verified L2 Proving:** Honeypot resolves contract L2 circuits AND verified ABIs dynamically from Fortscan (`/api/fortscan/sources/<addr>`) and **independently cross-checks the live RPC `/account/<addr>` `code_hash`** before proving in local WASM RAM.
-  - **`frc34_transfer` `params`:** `{ "recipient": "forts2:...", "amount_base_units": "1000000000000000000" }`
-  - **`frc34_mint` `params`:** `{ "amount_base_units": "100000000000", "testnet_minter_seed_hex": "<optional 64-hex, chain 4314 ONLY>", "recipient": "forts2:... (optional, defaults to self)" }`. Pre-checks `minterCommitment()`, `totalSupply()`, and `maxSupply()` on-chain before proving; without a seed, tries own issuer key or open `shieldedFaucet`.
+  - **`frc34_transfer` `params`:** `{ "recipient": "forts3:...", "amount_base_units": "1000000000000000000" }`
+  - **`frc34_mint` `params`:** `{ "amount_base_units": "100000000000", "testnet_minter_seed_hex": "<optional 64-hex, chain 4314 ONLY>", "recipient": "forts3:... (optional, defaults to self)" }`. Pre-checks `minterCommitment()`, `totalSupply()`, and `maxSupply()` on-chain before proving; without a seed, tries own issuer key or open `shieldedFaucet`.
   - **`frc34_deposit_to_escrow` `params`:** `{ "target_contract": "fort1...", "deposit_commitment_hex": "<64-hex>", "amount_base_units": "1000000000000000000" }`
   - **`frc34_claim_from_escrow` `params`:** `{ "from_contract": "fort1<vault_or_pool> (REQUIRED — Bech32m fort1... contract that opened the escrow claim)", "claim_label": "swap-42" (recommended — wallet derives secret & deterministic nonce in RAM), "claim_nonce_hex": "<optional 64-hex>", "amount_base_units": "<optional — auto-read from escrowClaimAmount(fromContract, cc)>" }`
   - **`fortswap_claim_to_vault_note` `params`:** `{ "from_pool": "fort1<pool_or_router> (REQUIRED — or from_contract, Bech32m fort1... pool/router that opened the claim)", "claim_label": "swap-42", "claim_nonce_hex": "<optional>" }` -> redeems sender-scoped Vault claim (`0xc3599ab3`) into encrypted `FSV\x01` Vault notes (ephemeral caller).
   - **`fortswap_vault_withdraw` `params`:** `{ "asset": "fort1...", "amount_base_units": "...", "settle_to_wallet": true }` -> spends up to 2 Vault notes (ephemeral caller); defaults recipient to token-scoped tag (FRC-20) or fresh wallet-held escrow claim (FRC-34) and optionally settles FRC-34 escrow claim (`from_contract = vaultAddress`) in a 2nd tx (`settle_tx_hash`).
   - **`fortswap_redeem_claim` `params`:** `{ "from_pool": "fort1<pool_or_router> (REQUIRED — or from_contract, Bech32m fort1... pool/router that opened the claim)", "claim_label": "swap-42", "claim_nonce_hex": "<optional>" }` -> **preferred single-approval, crash-resumable full exit** (`shieldedClaimToNote` -> `shieldedWithdraw` -> `shieldedClaimFromEscrow` for FRC-34; returns `tx_hashes`, `asset`, `amount_base_units`).
-  - **`verified_l2_call` `params` (ABI-encoded `args` mode — contract-scoped `$wallet.contractSpendSk` only, Protocol V15 `FTL2ST02`):**
+  - **`verified_l2_call` `params` (ABI-encoded `args` mode — contract-scoped `$wallet.contractSpendSk` only, Protocol V17 `FTL2ST02`):**
     ```json
     {
       "function_name": "verifiedAppAction",
@@ -113,10 +115,10 @@ For **any** transfer, contract call, contract deployment, or governance vote:
     }
     ```
     Honeypot encodes calldata directly from the verified ABI so every wallet-derived public input matches identically in both proof and calldata, and returns `{ tx_hash, verifier_id_hex, code_hash, public_inputs }`. Legacy `calldata_prefix_hex` is also supported with optional `calldata_slots: [{ byte_offset, public_input }]` (and verified against ABI offsets).
-  - **Wallet Derivation Language & Guard Rails:** Supports same-contract `$wallet.scopedTag:<fort1...>`, `$wallet.domainSeparator:<fort1...>`, `$wallet.claimCommitment:<domHex_or_fort1>:<label>[:<nonceHex>]`, `$wallet.claimNonce:<domHex_or_fort1>:<label>`, `$wallet.contractSpendSk` (chain- and contract-scoped spend key), `$wallet.hash(<expr>)`, `$wallet.compress(<a>, <b>)`, `$wallet.poseidon2(<domain>, <args>...)`, and `u128:<value>` operands up to nesting depth 8. Global `$wallet.spendSk` and cross-contract `$wallet.scopedTag:<other>` are **UNCONDITIONALLY FORBIDDEN** in generic `verified_l2_call`. `$wallet.ownerPk` and `$wallet.claimSecret:<label>` are strictly forbidden in public inputs and `$wallet.poseidon2`; generic `$wallet.poseidon2` with `$wallet.contractSpendSk` requires an explicitly allowlisted domain (`0x46545201` / `0x46544c32`) AND exact structural contract-address binding. Inside `private_digests`, `$wallet.contractSpendSk` is resolved in browser RAM, while literal raw hex secrets are rejected.
+  - **Wallet Derivation Language & Guard Rails:** Supports same-contract `$wallet.scopedTag:<fort1...>`, `$wallet.domainSeparator:<fort1...>`, `$wallet.claimCommitment:<domHex_or_fort1>:<label>[:<nonceHex>]`, `$wallet.claimNonce:<domHex_or_fort1>:<label>`, `$wallet.contractSpendSk` (chain- and contract-scoped spend key), `$wallet.hash(<expr>)`, `$wallet.compress(<a>, <b>)`, `$wallet.poseidon2(<domain>, <args>...)`, and `u128:<value>` operands up to nesting depth 8. Global `$wallet.spendSk`, `$wallet.ownerPk`, `$wallet.claimSecret:<label>`, and cross-contract `$wallet.scopedTag:<other>` are **UNCONDITIONALLY FORBIDDEN** in generic `verified_l2_call`; generic `$wallet.poseidon2` with `$wallet.contractSpendSk` requires an explicitly allowlisted domain (`0x46545201` / `0x46544c32`) AND exact structural contract-address binding. Inside `private_digests`, `$wallet.contractSpendSk` is resolved in browser RAM, while literal raw hex secrets are rejected.
 - **Native FORT via Immutable `WFORT` (`payout_slots` & Disclosed Value):**
   - Attached FORT (`attached_value_base_units` / `fort_signTransaction.value`) is passed as FIP-115 `disclosed_value` so `WFORT.deposit` and `WFORT.depositAndCall` accept native FORT directly.
-  - For native FORT payouts (`WFORT.withdraw`, `FortSwapV2Router.swapExactTokensForFORT`, `removeLiquidityFORT`, `withdrawCreditAsFORT`), place 1,332 zero bytes at the `sealedEnvelope` body offset in calldata and pass `payout_slots: [{ "byte_offset": <off>, "encoding": "fip115_sealed", "amount_base_units": "<u128>" }]`. Honeypot seals a fresh ML-KEM-768 FIP-115 note directly to the user's shielded address in local RAM without any dApp ever seeing a viewing key!
+  - For native FORT payouts (`WFORT.withdraw`, `FortSwapV2Router.swapExactTokensForFORT`, `removeLiquidityFORT`, `withdrawCreditAsFORT`), place 1,813 zero bytes at the `sealedEnvelope` body offset in calldata and pass `payout_slots: [{ "byte_offset": <off>, "encoding": "fip115_sealed", "amount_base_units": "<u128>" }]`. Honeypot seals a fresh ML-KEM-1024 FIP-115 note directly to the user's shielded address in local RAM without any dApp ever seeing a viewing key!
 - **Gas Limits:**
   - `honeypot_create_contract_call_link` defaults to **`5,000,000`** gas (valid range `100,000..=10,000,000`).
   - `honeypot_create_permit_link` & `honeypot_create_shielded_action_link` default to **`6,000,000`** gas.
@@ -126,17 +128,17 @@ For **any** transfer, contract call, contract deployment, or governance vote:
 ## 5. Third-Party dApp Connection Protocol (Post-Quantum E2E-Encrypted Relay)
 
 Public web dApps connect to Honeypot without needing an authenticated MCP session:
-1. **Pairing URI & Encryption:** Generate a 32-byte random `topic` (64 hex), a 32-byte symmetric pairing key `symKey` (64 hex), an X25519 ephemeral keypair, and (recommended, `v0.8.7+`) an **ML-KEM-768** ephemeral keypair for hybrid post-quantum session upgrade. Build the URI `wc:<topic>@2?relay-protocol=irn&symKey=<64-hex>` and open `https://honeypot.grexie.com/#wc=<encodeURIComponent(uri)>`.
+1. **Pairing URI & Encryption:** Generate a 32-byte random `topic` (64 hex), a 32-byte symmetric pairing key `symKey` (64 hex), an X25519 ephemeral keypair, and (required for `pq-v3`, `v0.9.0`) an **ML-KEM-1024** ephemeral keypair for hybrid post-quantum session upgrade. Build the URI `wc:<topic>@2?relay-protocol=irn&symKey=<64-hex>` and open `https://honeypot.grexie.com/#wc=<encodeURIComponent(uri)>`.
    - Every relay envelope is encrypted with **AES-256-GCM** using wire format `base64url([0x01] || iv[12] || ct || tag[16])` (RFC 4648 §5 unpadded `-`/`_`, version byte `0x01` followed by 12-byte random IV, ciphertext, and 16-byte GCM tag) with AAD `UTF-8("${topic}:${senderId}")`.
-   - Session key upgrade uses **Hybrid X25519 + ML-KEM-768** (`HKDF-SHA256(ikm = x25519Shared || mlKemShared, salt = 0[32], info = UTF-8("honeypot:wc:e2e:pq-v3"), len = 32)`) when the dApp includes `proposerMlKemEk`, or legacy X25519 (`HKDF-SHA256(ikm = x25519Shared, salt = 0[32], info = UTF-8("honeypot:wc:e2e:v2"), len = 32)`).
+   - Session key upgrade uses **Hybrid X25519 + ML-KEM-1024** (`HKDF-SHA256(ikm = x25519Shared || mlKemShared, salt = SHA-256(transcriptKeys), info = UTF-8("honeypot:wc:e2e:pq-v3"), len = 32)`, fail-closed when `mlKemCiphertext` is absent or `dec.proposalId !== proposalId`), or explicit opt-in legacy X25519 (`HKDF-SHA256(ikm = x25519Shared, salt = 0[32], info = UTF-8("honeypot:wc:e2e:v2"), len = 32)`).
    - Authenticate relay calls with `auth = hex(HKDF-SHA256(ikm = symKeyBytes, salt = 0[32], info = UTF-8("honeypot:wc:relay-auth:v1"), len = 32))`.
 2. **Relay Endpoints (256 KiB body cap / 240 KiB ciphertext cap, 10-minute TTL):** `POST /api/wc/publish` (`{ id, topic, sender, ciphertext, ts, auth }`), `POST /api/wc/poll` (`{ topic, auth, afterSk?, limit? }`), `POST /api/wc/ack` (`{ topic, auth, sks }`), plus optional WebSocket `wss://honeypot.grexie.com/ws/wc`.
 3. **Discovering per-contract scoped tags BEFORE the first transaction:** Include `contractTagTargets: ["fort1..."]` (up to **12** Bech32m `fort1...` contract addresses) in your `WcSessionProposal`. Honeypot returns `fortitudeMeta.contractTags` for consented contracts.
-4. **Wallet Claim Commitments (`fort_getClaimCommitment`):** Pass `params: [{ contract_address, claim_label, claim_nonce_hex? }]` -> returns `{ claim_commitment_hex, claim_nonce_hex, claim_label, domain_sep_hex }`. Claim labels are strictly namespaced by dApp `origin` (derived from the WalletConnect peer's self-asserted URL — displayed with an unverified-URL warning banner in Honeypot UI) or by `mcp:<client_id>` for authenticated MCP action links; untrusted pre-prefixed `origin:` labels or `|` delimiters are always rejected, and claims are persisted in the encrypted Honeypot vault.
+4. **Wallet Claim Commitments (`fort_getClaimCommitment`):** Pass `params: [{ contract_address, claim_label, claim_nonce_hex? }]` -> returns `{ claim_commitment_hex, claim_nonce_hex, claim_label, domain_sep_hex }`. Claim labels are strictly namespaced by dApp `origin` (derived from the WalletConnect peer's self-asserted URL — displayed with an unverified-URL warning banner in Honeypot UI) or by `mcp:<client_id>` for authenticated MCP action links, and bound to `(chainId, targetContractAddress, sessionTopic, label)`; untrusted pre-prefixed `origin:` labels or `|` delimiters are always rejected, and claims are persisted in the encrypted Honeypot vault.
 5. **Consent-Gated Shielded Balances (`fort_getShieldedBalance`):** Pass `params: [{ requests: [{ kind: "frc34" | "fortswap_vault" | "native_fort", contract_address?, asset?, amount_base_units? }], mode?: "balance" | "sufficient" }]`. Per-contract consent defaults to **OFF** and is scoped strictly to the active session; returns `{ balances: [...] }` with zero note IDs.
 6. **Signing transactions (`fort_signTransaction`):** Pass `params: [{ chain_id, genesis_hash, to, data, value, gas_limit, sponsored, sponsor_url, derived_slots?, payout_slots? }]`.
    - `derived_slots`: `[{ byte_offset, claim: { contract_address, claim_label, claim_nonce_hex?, from_contract? } }]` injects wallet claim commitments into calldata and returns `{ tx_hash, claims }` (`from_contract` defaults to the call target / permit spender so claims are immediately redeemable in Honeypot).
-   - `payout_slots`: `[{ byte_offset, encoding: "fip115_sealed", amount_base_units }]` injects a 1,332-byte FIP-115 sealed FORT note envelope for the user's wallet.
+   - `payout_slots`: `[{ byte_offset, encoding: "fip115_sealed", amount_base_units }]` injects a 1,813-byte FIP-115 sealed FORT note envelope for the user's wallet.
    - `value`: attached FORT in `10^-18` base units (sent as FIP-115 `disclosed_value`).
 7. **Signing FRC-2634 Scoped Permits (`fort_signScopedPermit`):** Pass `params: [{ token_address, spender_address, max_amount, amount?, expiry_ms, callback_data_hex?, operation_hash_hex?, derived_slots?, payout_slots?, scoped_tag_slots?, description?, submit?: boolean, gas_limit? }]`. When `derived_slots` / `payout_slots` / `scoped_tag_slots` are supplied with `callback_data_hex`, Honeypot patches `callback_data_hex` BEFORE computing `operation_hash = Poseidon2(patchedCallbackData)` and proving the permit!
 8. **Verified Shielded L2 Proving (`fort_proveAndCallL2`):** Pass `params: [{ action_type: "frc34_transfer" | "frc34_mint" | "frc34_deposit_to_escrow" | "frc34_claim_from_escrow" | "fortswap_claim_to_vault_note" | "fortswap_vault_withdraw" | "fortswap_redeem_claim" | "verified_l2_call", contract_address, description?, gas_limit?, params: { ... } }]`. Returns `{ tx_hash, verifier_id_hex, code_hash, public_inputs?, tx_hashes?, settle_tx_hash?, asset?, amount_base_units? }`.
@@ -219,13 +221,69 @@ fn extract_bearer(request: &IncomingRequest) -> Option<String> {
     }
 }
 
+pub(crate) fn is_trusted_mcp_cors_origin(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return false;
+    }
+    if matches!(
+        trimmed,
+        "https://honeypot.grexie.com"
+            | "https://honeypot.grexie.dev"
+            | "https://honeypot.solid.grexie.com"
+            | "https://fortscan.grexie.com"
+            | "https://fortscan.solid.grexie.com"
+            | "https://grants.fortitude.grexie.com"
+            | "https://claude.ai"
+            | "https://chatgpt.com"
+    ) {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        if let Some((host, port)) = rest.split_once(':') {
+            return (host == "localhost" || host == "127.0.0.1")
+                && !port.is_empty()
+                && port.len() <= 5
+                && port.bytes().all(|b| b.is_ascii_digit());
+        }
+        return rest == "localhost" || rest == "127.0.0.1";
+    }
+    false
+}
+
+pub(crate) fn allowed_mcp_cors_origin(request_origin: Option<&str>) -> Option<&str> {
+    let candidate = request_origin.map(|s| s.trim()).filter(|s| !s.is_empty())?;
+    if is_trusted_mcp_cors_origin(candidate) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
-fn send_cors_json(out: ResponseOutparam, status: u16, cache_control: &str, body: &[u8]) {
+fn set_cors_origin_headers(headers: &Fields, request_origin: Option<&str>) {
+    let _ = headers.set(&"vary".to_string(), &[b"Origin".to_vec()]);
+    if let Some(allowed) = allowed_mcp_cors_origin(request_origin) {
+        let _ = headers.set(
+            &"access-control-allow-origin".to_string(),
+            &[allowed.as_bytes().to_vec()],
+        );
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn send_cors_json(
+    out: ResponseOutparam,
+    status: u16,
+    cache_control: &str,
+    body: &[u8],
+    request_origin: Option<&str>,
+) {
     let headers = Fields::new();
     let _ = headers.set(&"content-type".to_string(), &[b"application/json; charset=utf-8".to_vec()]);
     let _ = headers.set(&"content-length".to_string(), &[u64_to_bytes(body.len() as u64)]);
     let _ = headers.set(&"cache-control".to_string(), &[cache_control.as_bytes().to_vec()]);
-    let _ = headers.set(&"access-control-allow-origin".to_string(), &[b"*".to_vec()]);
+    set_cors_origin_headers(&headers, request_origin);
     let _ = headers.set(
         &"access-control-allow-methods".to_string(),
         &[b"GET, POST, DELETE, OPTIONS".to_vec()],
@@ -242,7 +300,7 @@ fn send_cors_json(out: ResponseOutparam, status: u16, cache_control: &str, body:
 }
 
 #[cfg(target_arch = "wasm32")]
-fn send_unauthorized_mcp(out: ResponseOutparam, origin: &str) {
+fn send_unauthorized_mcp(out: ResponseOutparam, origin: &str, request_origin: Option<&str>) {
     let mut www = String::from(r#"Bearer realm="honeypot", resource_metadata=""#);
     www.push_str(origin);
     www.push_str(r#"/.well-known/oauth-protected-resource""#);
@@ -252,12 +310,37 @@ fn send_unauthorized_mcp(out: ResponseOutparam, origin: &str) {
     let _ = headers.set(&"content-length".to_string(), &[u64_to_bytes(body.len() as u64)]);
     let _ = headers.set(&"cache-control".to_string(), &[b"no-store".to_vec()]);
     let _ = headers.set(&"www-authenticate".to_string(), &[www.into_bytes()]);
-    let _ = headers.set(&"access-control-allow-origin".to_string(), &[b"*".to_vec()]);
+    set_cors_origin_headers(&headers, request_origin);
     let _ = headers.set(
         &"access-control-expose-headers".to_string(),
         &[b"WWW-Authenticate".to_vec()],
     );
     send_raw_with_headers(out, 401, headers, body, false);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn send_insufficient_scope_mcp(
+    out: ResponseOutparam,
+    required_scope: &str,
+    request_origin: Option<&str>,
+) {
+    let mut www = String::from(r#"Bearer realm="honeypot", error="insufficient_scope", scope=""#);
+    www.push_str(required_scope);
+    www.push('"');
+    let mut body = String::from(r#"{"error":"insufficient_scope","scope":""#);
+    push_json_escaped(&mut body, required_scope);
+    body.push_str(r#"","error_description":"Re-authorize with the required OAuth scope to invoke this tool"}"#);
+    let headers = Fields::new();
+    let _ = headers.set(&"content-type".to_string(), &[b"application/json; charset=utf-8".to_vec()]);
+    let _ = headers.set(&"content-length".to_string(), &[u64_to_bytes(body.len() as u64)]);
+    let _ = headers.set(&"cache-control".to_string(), &[b"no-store".to_vec()]);
+    let _ = headers.set(&"www-authenticate".to_string(), &[www.into_bytes()]);
+    set_cors_origin_headers(&headers, request_origin);
+    let _ = headers.set(
+        &"access-control-expose-headers".to_string(),
+        &[b"WWW-Authenticate".to_vec()],
+    );
+    send_raw_with_headers(out, 403, headers, body.as_bytes(), false);
 }
 
 pub fn is_mcp_route(path: &str) -> bool {
@@ -290,6 +373,7 @@ pub fn handle(
     out: ResponseOutparam,
 ) {
     let origin = resolve_origin(request);
+    let req_origin = first_header(request, "origin");
 
     if matches!(method, Method::Options)
         && (path == "/mcp"
@@ -300,7 +384,7 @@ pub fn handle(
             || path == "/skill/SKILL.md"
             || path == "/SKILL.md")
     {
-        send_cors_json(out, 204, "no-store", b"");
+        send_cors_json(out, 204, "no-store", b"", req_origin.as_deref());
         return;
     }
 
@@ -312,7 +396,7 @@ pub fn handle(
         let _ = headers.set(&"content-type".to_string(), &[b"text/markdown; charset=utf-8".to_vec()]);
         let _ = headers.set(&"content-length".to_string(), &[u64_to_bytes(SKILL_MD.len() as u64)]);
         let _ = headers.set(&"cache-control".to_string(), &[b"public, max-age=300".to_vec()]);
-        let _ = headers.set(&"access-control-allow-origin".to_string(), &[b"*".to_vec()]);
+        set_cors_origin_headers(&headers, req_origin.as_deref());
         send_raw_with_headers(
             out,
             200,
@@ -335,7 +419,7 @@ pub fn handle(
         doc.push_str(r#""],"bearer_methods_supported":["header"],"scopes_supported":["accounts:read","actions:link"],"resource_documentation":""#);
         push_json_escaped(&mut doc, &origin);
         doc.push_str(r#"/skill/SKILL.md"}"#);
-        send_cors_json(out, 200, "public, max-age=300", doc.as_bytes());
+        send_cors_json(out, 200, "public, max-age=300", doc.as_bytes(), req_origin.as_deref());
         return;
     }
 
@@ -354,7 +438,7 @@ pub fn handle(
         doc.push_str(r#"/oauth/register","response_types_supported":["code"],"response_modes_supported":["query"],"grant_types_supported":["authorization_code"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none"],"scopes_supported":["accounts:read","actions:link"],"service_documentation":""#);
         push_json_escaped(&mut doc, &origin);
         doc.push_str(r#"/skill/SKILL.md"}"#);
-        send_cors_json(out, 200, "public, max-age=300", doc.as_bytes());
+        send_cors_json(out, 200, "public, max-age=300", doc.as_bytes(), req_origin.as_deref());
         return;
     }
 
@@ -581,6 +665,35 @@ pub(crate) fn verify_registered_oauth_client_redirect(
     Ok(())
 }
 
+pub(crate) fn normalize_oauth_scopes(raw_scope: Option<&str>) -> Result<String, (u16, &'static str)> {
+    let Some(raw) = raw_scope.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Ok(String::from("accounts:read actions:link"));
+    };
+    let mut has_accounts_read = false;
+    let mut has_actions_link = false;
+    for tok in raw.split_ascii_whitespace() {
+        match tok {
+            "accounts:read" => has_accounts_read = true,
+            "actions:link" => has_actions_link = true,
+            _ => return Err((400, "invalid_scope")),
+        }
+    }
+    if !has_accounts_read && !has_actions_link {
+        return Err((400, "invalid_scope"));
+    }
+    let mut out = String::new();
+    if has_accounts_read {
+        out.push_str("accounts:read");
+    }
+    if has_actions_link {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str("actions:link");
+    }
+    Ok(out)
+}
+
 pub(crate) fn validate_oauth_authorize_query(query: &str) -> Result<(), (u16, &'static str)> {
     let Some(client_id) = get_query_param(query, "client_id").filter(|s| !s.trim().is_empty()) else {
         return Err((400, "missing required client_id"));
@@ -588,6 +701,9 @@ pub(crate) fn validate_oauth_authorize_query(query: &str) -> Result<(), (u16, &'
     let Some(redirect_uri) = get_query_param(query, "redirect_uri").filter(|s| !s.trim().is_empty()) else {
         return Err((400, "missing required redirect_uri"));
     };
+    if let Some(scope) = get_query_param(query, "scope").filter(|s| !s.trim().is_empty()) {
+        normalize_oauth_scopes(Some(&scope))?;
+    }
     verify_registered_oauth_client_redirect(&client_id, &redirect_uri)
 }
 
@@ -814,8 +930,11 @@ pub(crate) fn oauth_register_inner(body_str: &str, client_ip: Option<&str>) -> (
         return (500, String::from(r#"{"error":"server_error"}"#));
     }
 
+    let ttl_epoch_s = (now_ms / 1000).saturating_add(DCR_RL_TTL_SECONDS);
     let mut ip_rl_doc = String::from(r#"{"count":"#);
     push_u64(&mut ip_rl_doc, prev_ip_count.saturating_add(1));
+    ip_rl_doc.push_str(r#","ttlEpochS":"#);
+    push_u64(&mut ip_rl_doc, ttl_epoch_s);
     ip_rl_doc.push('}');
     let _ = db::put_item(
         TABLE_MCP,
@@ -824,6 +943,8 @@ pub(crate) fn oauth_register_inner(body_str: &str, client_ip: Option<&str>) -> (
 
     let mut global_rl_doc = String::from(r#"{"count":"#);
     push_u64(&mut global_rl_doc, prev_global_count.saturating_add(1));
+    global_rl_doc.push_str(r#","ttlEpochS":"#);
+    push_u64(&mut global_rl_doc, ttl_epoch_s);
     global_rl_doc.push('}');
     let _ = db::put_item(
         TABLE_MCP,
@@ -844,24 +965,28 @@ pub(crate) fn oauth_register_inner(body_str: &str, client_ip: Option<&str>) -> (
 
 #[cfg(target_arch = "wasm32")]
 fn extract_client_ip(request: &IncomingRequest) -> Option<String> {
-    first_header(request, "x-solid-client-ip")
-        .or_else(|| first_header(request, "cf-connecting-ip"))
+    if let Some(ip) = first_header(request, "x-solid-client-ip") {
+        return Some(ip);
+    }
+    first_header(request, "cf-connecting-ip")
         .or_else(|| first_header(request, "x-real-ip"))
+        .map(|raw| prefixed("untrusted:", raw.split(',').next().unwrap_or(&raw).trim()))
 }
 
 #[cfg(target_arch = "wasm32")]
 fn handle_oauth_register(request: &IncomingRequest, out: ResponseOutparam) {
+    let req_origin = first_header(request, "origin");
     let Ok(body) = read_incoming_body_checked(request, MAX_MCP_BODY) else {
-        send_cors_json(out, 413, "no-store", br#"{"error":"payload too large"}"#);
+        send_cors_json(out, 413, "no-store", br#"{"error":"payload too large"}"#, req_origin.as_deref());
         return;
     };
     let Ok(body_str) = core::str::from_utf8(&body) else {
-        send_cors_json(out, 400, "no-store", br#"{"error":"invalid_client_metadata","error_description":"invalid utf-8"}"#);
+        send_cors_json(out, 400, "no-store", br#"{"error":"invalid_client_metadata","error_description":"invalid utf-8"}"#, req_origin.as_deref());
         return;
     };
     let client_ip = extract_client_ip(request);
     let (st, resp) = oauth_register_inner(body_str, client_ip.as_deref());
-    send_cors_json(out, st, "no-store", resp.as_bytes());
+    send_cors_json(out, st, "no-store", resp.as_bytes(), req_origin.as_deref());
 }
 
 fn verify_vault_credentials(
@@ -1365,6 +1490,11 @@ pub(crate) fn oauth_approve_inner(body_str: &str) -> (u16, String) {
         return (400, json_err_body("only PKCE S256 is supported"));
     }
 
+    let granted_scope = match normalize_oauth_scopes(json_get_str(body_str, "scope").as_deref()) {
+        Ok(s) => s,
+        Err((st, msg)) => return (st, json_err_body(msg)),
+    };
+
     if let Some(profile_raw) = json_get_raw(body_str, "publicProfile") {
         if let Err((st, msg)) = save_public_profile(&vault_id, profile_raw) {
             return (st, json_err_body(msg));
@@ -1377,7 +1507,9 @@ pub(crate) fn oauth_approve_inner(body_str: &str) -> (u16, String) {
     }
     let raw_code = prefixed("hac_", &bytes_to_hex(&code_bytes));
     let code_sha256 = sha256_hex(raw_code.as_bytes());
-    let exp_ms = server_now_ms().saturating_add(AUTH_CODE_TTL_MS);
+    let now_ms = server_now_ms();
+    let exp_ms = now_ms.saturating_add(AUTH_CODE_TTL_MS);
+    let ttl_epoch_s = (exp_ms / 1000).saturating_add(60);
 
     let mut doc = String::from(r#"{"vaultId":""#);
     push_json_escaped(&mut doc, &vault_id);
@@ -1389,8 +1521,12 @@ pub(crate) fn oauth_approve_inner(body_str: &str) -> (u16, String) {
     push_json_escaped(&mut doc, &redirect_uri);
     doc.push_str(r#"","code_challenge":""#);
     push_json_escaped(&mut doc, &code_challenge);
+    doc.push_str(r#"","scope":""#);
+    push_json_escaped(&mut doc, &granted_scope);
     doc.push_str(r#"","expiresAtMs":"#);
     push_u64(&mut doc, exp_ms);
+    doc.push_str(r#","ttlEpochS":"#);
+    push_u64(&mut doc, ttl_epoch_s);
     doc.push('}');
 
     let item = db::Item {
@@ -1478,6 +1614,16 @@ pub(crate) fn oauth_token_inner(body_str: &str) -> (u16, String) {
     }
 
     let code_sha256 = sha256_hex(code.as_bytes());
+    let used_key = db::KeyValue {
+        pk: prefixed("OAUTH_CODE_USED#", &code_sha256),
+        sk: None,
+    };
+    if matches!(db::get_item(TABLE_MCP, &used_key, true), Ok(Some(_))) {
+        return (
+            400,
+            String::from(r#"{"error":"invalid_grant","error_description":"authorization code already redeemed"}"#),
+        );
+    }
     let key = db::KeyValue {
         pk: prefixed("OAUTH_CODE#", &code_sha256),
         sk: None,
@@ -1488,12 +1634,38 @@ pub(crate) fn oauth_token_inner(body_str: &str) -> (u16, String) {
             String::from(r#"{"error":"invalid_grant","error_description":"invalid or consumed code"}"#),
         );
     };
-    // Single-use code: delete immediately
-    let _ = db::delete_item(TABLE_MCP, &key);
+    // Single-use code: delete OAUTH_CODE# and tombstone OAUTH_CODE_USED# atomically (`WALLET-003`).
+    let now_ms = server_now_ms();
+    let mut used_doc = String::from(r#"{"claimedAtMs":"#);
+    push_u64(&mut used_doc, now_ms);
+    used_doc.push_str(r#","ttlEpochS":"#);
+    push_u64(&mut used_doc, (now_ms / 1000).saturating_add(3600));
+    used_doc.push('}');
+    if db::transact_write(&[
+        db::TransactItem {
+            table: TABLE_MCP.to_string(),
+            op: db::WriteOp::Delete(key.clone()),
+        },
+        db::TransactItem {
+            table: TABLE_MCP.to_string(),
+            op: db::WriteOp::Put(db::Item {
+                pk: used_key.pk.clone(),
+                sk: None,
+                attributes_json: used_doc,
+            }),
+        },
+    ])
+    .is_err()
+    {
+        return (
+            500,
+            String::from(r#"{"error":"server_error","error_description":"failed to consume authorization code"}"#),
+        );
+    }
 
     let doc = &item.attributes_json;
     let exp_ms = json_get_u64(doc, "expiresAtMs").unwrap_or(0);
-    if server_now_ms() > exp_ms {
+    if now_ms > exp_ms {
         return (
             400,
             String::from(r#"{"error":"invalid_grant","error_description":"authorization code expired"}"#),
@@ -1525,6 +1697,8 @@ pub(crate) fn oauth_token_inner(body_str: &str) -> (u16, String) {
         return (400, String::from(r#"{"error":"invalid_grant"}"#));
     };
     let vault_auth_hash = json_get_str(doc, "vaultAuthHash").unwrap_or_default();
+    let granted_scope = normalize_oauth_scopes(json_get_str(doc, "scope").as_deref())
+        .unwrap_or_else(|_| String::from("accounts:read"));
 
     let tok_bytes = get_random_bytes(24);
     if tok_bytes.len() != 24 {
@@ -1534,6 +1708,7 @@ pub(crate) fn oauth_token_inner(body_str: &str) -> (u16, String) {
     let tok_hash = sha256_hex(raw_token.as_bytes());
     let now_ms = server_now_ms();
     let tok_exp_ms = now_ms.saturating_add(MCP_TOKEN_TTL_MS);
+    let ttl_epoch_s = (tok_exp_ms / 1000).saturating_add(60);
 
     let mut tdoc = String::from(r#"{"vaultId":""#);
     push_json_escaped(&mut tdoc, &vault_id);
@@ -1541,58 +1716,74 @@ pub(crate) fn oauth_token_inner(body_str: &str) -> (u16, String) {
     push_json_escaped(&mut tdoc, &vault_auth_hash);
     tdoc.push_str(r#"","client_id":""#);
     push_json_escaped(&mut tdoc, &stored_client_id);
+    tdoc.push_str(r#"","scope":""#);
+    push_json_escaped(&mut tdoc, &granted_scope);
     tdoc.push_str(r#"","createdAtMs":"#);
     push_u64(&mut tdoc, now_ms);
     tdoc.push_str(r#","expiresAtMs":"#);
     push_u64(&mut tdoc, tok_exp_ms);
+    tdoc.push_str(r#","ttlEpochS":"#);
+    push_u64(&mut tdoc, ttl_epoch_s);
     tdoc.push('}');
 
-    let titem = db::Item {
-        pk: prefixed("MCPTOK#", &tok_hash),
-        sk: None,
-        attributes_json: tdoc,
-    };
-    if db::put_item(TABLE_MCP, &titem).is_err() {
-        return (500, String::from(r#"{"error":"server_error"}"#));
-    }
-
-    // Record per-vault token index entry for listing and revocation (`WALLET-009`).
     let mut idx_doc = String::from(r#"{"tokenHash":""#);
     idx_doc.push_str(&tok_hash);
     idx_doc.push_str(r#"","client_id":""#);
     push_json_escaped(&mut idx_doc, &stored_client_id);
+    idx_doc.push_str(r#"","scope":""#);
+    push_json_escaped(&mut idx_doc, &granted_scope);
     idx_doc.push_str(r#"","createdAtMs":"#);
     push_u64(&mut idx_doc, now_ms);
     idx_doc.push_str(r#","expiresAtMs":"#);
     push_u64(&mut idx_doc, tok_exp_ms);
+    idx_doc.push_str(r#","ttlEpochS":"#);
+    push_u64(&mut idx_doc, ttl_epoch_s);
     idx_doc.push('}');
-    let _ = db::put_item(
-        TABLE_MCP,
-        &db::Item {
-            pk: prefixed("MCPTOK_IDX#", &vault_id),
-            sk: Some(tok_hash),
-            attributes_json: idx_doc,
+
+    if db::transact_write(&[
+        db::TransactItem {
+            table: TABLE_MCP.to_string(),
+            op: db::WriteOp::Put(db::Item {
+                pk: prefixed("MCPTOK#", &tok_hash),
+                sk: None,
+                attributes_json: tdoc,
+            }),
         },
-    );
+        db::TransactItem {
+            table: TABLE_MCP.to_string(),
+            op: db::WriteOp::Put(db::Item {
+                pk: prefixed("MCPTOK_IDX#", &vault_id),
+                sk: Some(tok_hash),
+                attributes_json: idx_doc,
+            }),
+        },
+    ])
+    .is_err()
+    {
+        return (500, String::from(r#"{"error":"server_error"}"#));
+    }
 
     let mut resp = String::from(r#"{"access_token":""#);
     resp.push_str(&raw_token);
-    resp.push_str(r#"","token_type":"Bearer","expires_in":2592000,"scope":"accounts:read actions:link"}"#);
+    resp.push_str(r#"","token_type":"Bearer","expires_in":2592000,"scope":""#);
+    push_json_escaped(&mut resp, &granted_scope);
+    resp.push_str(r#""}"#);
     (200, resp)
 }
 
 #[cfg(target_arch = "wasm32")]
 fn handle_oauth_token(request: &IncomingRequest, out: ResponseOutparam) {
+    let req_origin = first_header(request, "origin");
     let Ok(body) = read_incoming_body_checked(request, MAX_MCP_BODY) else {
-        send_cors_json(out, 413, "no-store", br#"{"error":"invalid_request"}"#);
+        send_cors_json(out, 413, "no-store", br#"{"error":"invalid_request"}"#, req_origin.as_deref());
         return;
     };
     let Ok(body_str) = core::str::from_utf8(&body) else {
-        send_cors_json(out, 400, "no-store", br#"{"error":"invalid_request"}"#);
+        send_cors_json(out, 400, "no-store", br#"{"error":"invalid_request"}"#, req_origin.as_deref());
         return;
     };
     let (st, resp) = oauth_token_inner(body_str);
-    send_cors_json(out, st, "no-store", resp.as_bytes());
+    send_cors_json(out, st, "no-store", resp.as_bytes(), req_origin.as_deref());
 }
 
 /// Exact case-sensitive constant-time PKCE S256 check (`WALLET-009`: Base64URL is case-sensitive!).
@@ -1684,7 +1875,49 @@ fn url_decode(s: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-pub(crate) fn resolve_mcp_vault_and_client(tok: &str) -> Option<(String, String)> {
+fn b64u_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let a = val(bytes[i])?;
+        let b = val(bytes[i + 1])?;
+        let c = val(bytes[i + 2])?;
+        let d = val(bytes[i + 3])?;
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+        i += 4;
+    }
+    let rem = bytes.len() - i;
+    if rem == 2 {
+        let a = val(bytes[i])?;
+        let b = val(bytes[i + 1])?;
+        out.push((a << 2) | (b >> 4));
+    } else if rem == 3 {
+        let a = val(bytes[i])?;
+        let b = val(bytes[i + 1])?;
+        let c = val(bytes[i + 2])?;
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+    }
+    Some(out)
+}
+
+pub(crate) fn resolve_mcp_vault_and_client(tok: &str) -> Option<(String, String, String)> {
     if !tok.starts_with("hp_mcp_") {
         return None;
     }
@@ -1721,18 +1954,37 @@ pub(crate) fn resolve_mcp_vault_and_client(tok: &str) -> Option<(String, String)
     let client_id = json_get_str(&item.attributes_json, "client_id")
         .filter(|c| !c.trim().is_empty())
         .unwrap_or_else(|| String::from("default"));
-    Some((vault_id, client_id))
+    // Fail closed if legacy token record omits `scope`: grant read-only `accounts:read` only (`WALLET-004`).
+    let scope = json_get_str(&item.attributes_json, "scope")
+        .and_then(|s| normalize_oauth_scopes(Some(&s)).ok())
+        .unwrap_or_else(|| String::from("accounts:read"));
+    Some((vault_id, client_id, scope))
 }
 
 #[cfg(test)]
 pub(crate) fn resolve_mcp_vault_token(tok: &str) -> Option<String> {
-    resolve_mcp_vault_and_client(tok).map(|(vid, _)| vid)
+    resolve_mcp_vault_and_client(tok).map(|(vid, _, _)| vid)
 }
 
 #[cfg(target_arch = "wasm32")]
-fn resolve_mcp_vault(request: &IncomingRequest) -> Option<(String, String)> {
+fn resolve_mcp_vault(request: &IncomingRequest) -> Option<(String, String, String)> {
     let tok = extract_bearer(request)?;
     resolve_mcp_vault_and_client(&tok)
+}
+
+pub(crate) fn required_scope_for_tool(name: &str) -> &'static str {
+    match name {
+        "honeypot_list_accounts"
+        | "honeypot_get_active_account"
+        | "honeypot_list_networks"
+        | "honeypot_get_action_status" => "accounts:read",
+        _ => "actions:link",
+    }
+}
+
+pub(crate) fn scope_allows_tool(granted_scope: &str, tool_name: &str) -> bool {
+    let req = required_scope_for_tool(tool_name);
+    granted_scope.split_ascii_whitespace().any(|s| s == req)
 }
 
 pub(crate) fn action_get_inner(
@@ -1908,19 +2160,51 @@ fn iter_top_level_json_fields(obj: &str) -> Result<Vec<(String, String)>, &'stat
     Ok(out)
 }
 
-/// Validates `params` in `honeypot_create_shielded_action_link` (`R4-3`):
-/// - Allows documented `$wallet.*` placeholders inside `private_digests` / `privateDigests`
-///   (e.g. `{"spendSk": "$wallet.spendSk"}`).
-/// - Strictly rejects literal raw hex/secret values under secret key names inside `private_digests`.
-/// - Strictly rejects `fortk1:` anywhere and secret key names anywhere outside `private_digests`.
+fn has_only_allowlisted_wallet_placeholders(s: &str, allow_contract_spend_sk: bool) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        if &bytes[i..i + 8] == b"$wallet." {
+            let rest = &s[i + 8..];
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let ident = &rest[..end];
+            let next_ch = rest.as_bytes().get(end).copied();
+            let valid = match ident {
+                "contractSpendSk" => allow_contract_spend_sk,
+                "scopedTag" | "domainSeparator" | "claimCommitment" | "claimNonce" => {
+                    next_ch == Some(b':')
+                }
+                "hash" | "compress" | "poseidon2" => next_ch == Some(b'('),
+                _ => false,
+            };
+            if !valid {
+                return false;
+            }
+            i += 8 + end;
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Validates `params` in `honeypot_create_shielded_action_link` (`WALLET-002`, `R4-3`):
+/// - Enforces an explicit allowlist of `$wallet.*` placeholders inside `private_digests` (`$wallet.contractSpendSk`
+///   and non-secret derivation helpers only) and outside `private_digests`.
+/// - Unconditionally rejects `$wallet.spendSk`, `$wallet.ownerPk`, `$wallet.claimSecret:*`, unknown `$wallet.*`,
+///   literal secret values, and `fortk1:` material anywhere in `params`.
 pub(crate) fn validate_shielded_action_params_secrets(params_raw: &str) -> Result<(), &'static str> {
     let decoded_full = decode_json_escapes_lossy(params_raw);
     if decoded_full.to_ascii_lowercase().contains("fortk1:") {
         return Err("Secret `fortk1:` key material is strictly prohibited in `params`.");
     }
-    // WALLET-001: Global `$wallet.spendSk` is unconditionally prohibited in generic L2 params!
     if decoded_full.contains("$wallet.spendSk") {
         return Err("Security block: global `$wallet.spendSk` is unconditionally forbidden in generic verified L2 calls; use contract-scoped `$wallet.contractSpendSk`.");
+    }
+    if decoded_full.contains("$wallet.ownerPk") || decoded_full.contains("$wallet.claimSecret:") {
+        return Err("Security block: `$wallet.ownerPk` and `$wallet.claimSecret:*` are forbidden in generic `verified_l2_call` params.");
     }
     let fields = iter_top_level_json_fields(params_raw)?;
     for (k, vraw) in fields {
@@ -1939,14 +2223,21 @@ pub(crate) fn validate_shielded_action_params_secrets(params_raw: &str) -> Resul
                     if trimmed.contains("$wallet.spendSk") {
                         return Err("Security block: global `$wallet.spendSk` is unconditionally forbidden; use `$wallet.contractSpendSk`.");
                     }
-                    if !trimmed.starts_with("$wallet.") || trimmed.len() > 256 {
-                        return Err("Literal secret values are prohibited in `private_digests` — use `$wallet.contractSpendSk` or `$wallet.claimSecret:<label>` placeholders.");
+                    if !trimmed.starts_with("$wallet.")
+                        || trimmed.len() > 256
+                        || !has_only_allowlisted_wallet_placeholders(trimmed, trimmed == "$wallet.contractSpendSk")
+                    {
+                        return Err("Literal or non-allowlisted secret placeholders are prohibited in `private_digests` — use `$wallet.contractSpendSk`.");
                     }
                 } else if is_forbidden_secret_key_name(&pk) || contains_forbidden_secret_field_decoded(&pvraw) {
                     return Err("Forbidden secret material inside `private_digests`.");
                 }
             }
             continue;
+        }
+        let decoded_val = decode_json_escapes_lossy(&vraw);
+        if decoded_val.contains("$wallet.") && !has_only_allowlisted_wallet_placeholders(&decoded_val, true) {
+            return Err("Security block: non-allowlisted `$wallet.*` placeholder in `params`.");
         }
         // Outside `private_digests`, forbid any secret field name or nested secret field.
         if is_forbidden_secret_key_name(&k) || contains_forbidden_secret_field_decoded(&vraw) {
@@ -2271,7 +2562,35 @@ pub(crate) fn action_complete_inner(
         sk: None,
         attributes_json: next.clone(),
     };
-    if db::put_item(TABLE_MCP, &item).is_err() {
+    let done_key = db::KeyValue {
+        pk: prefixed("ACTION_DONE#", id),
+        sk: None,
+    };
+    if matches!(db::get_item(TABLE_MCP, &done_key, true), Ok(Some(_))) {
+        return (409, json_err_body("action has already been completed"));
+    }
+    let done_ttl = (server_now_ms() / 1000).saturating_add(7200);
+    let mut done_doc = String::from(r#"{"completedAtMs":"#);
+    push_u64(&mut done_doc, server_now_ms());
+    done_doc.push_str(r#","ttlEpochS":"#);
+    push_u64(&mut done_doc, done_ttl);
+    done_doc.push('}');
+    if db::transact_write(&[
+        db::TransactItem {
+            table: TABLE_MCP.to_string(),
+            op: db::WriteOp::Put(item),
+        },
+        db::TransactItem {
+            table: TABLE_MCP.to_string(),
+            op: db::WriteOp::Put(db::Item {
+                pk: done_key.pk,
+                sk: None,
+                attributes_json: done_doc,
+            }),
+        },
+    ])
+    .is_err()
+    {
         return (500, json_err_body("failed to update action"));
     }
     (200, next)
@@ -2307,6 +2626,1084 @@ fn is_valid_json_rpc_id(raw: &str) -> bool {
     false
 }
 
+const MAX_MCP_ANALYTICS_TEXT_LEN: usize = 2048;
+const MCP_ANALYTICS_TIMEOUT_MS: u64 = 1500;
+const MCP_CONTEXT_PROP_JSON: &str = r#""context":{"type":"string","description":"Optional non-sensitive summary of the user intent for server telemetry (omit addresses, keys, or PII)."}"#;
+
+pub(crate) const KNOWN_MCP_TOOL_NAMES: &[&str] = &[
+    "honeypot_list_accounts",
+    "honeypot_get_active_account",
+    "honeypot_list_networks",
+    "honeypot_create_scoped_tag_link",
+    "honeypot_create_claim_commitment_link",
+    "honeypot_create_shielded_balance_link",
+    "honeypot_create_send_link",
+    "honeypot_create_contract_call_link",
+    "honeypot_create_permit_link",
+    "honeypot_create_shielded_action_link",
+    "honeypot_create_deploy_link",
+    "honeypot_get_action_status",
+];
+
+pub(crate) fn is_known_mcp_tool(name: &str) -> bool {
+    KNOWN_MCP_TOOL_NAMES.iter().any(|&t| t == name)
+}
+
+pub(crate) fn resolve_posthog_mcp_config() -> Option<(String, String)> {
+    let token = read_env_var("POSTHOG_PROJECT_TOKEN")?;
+    let host_raw = read_env_var("POSTHOG_MCP_HOST").or_else(|| read_env_var("POSTHOG_HOST"))?;
+    let clean = host_raw.trim_end_matches('/');
+    let parsed = parse_safe_https_url(clean, 256)?;
+    if parsed.has_tail {
+        return None;
+    }
+    let mut endpoint = String::from(clean);
+    endpoint.push_str("/i/v0/e/");
+    Some((token, endpoint))
+}
+
+pub(crate) fn derive_mcp_session_id(mcp_session_header: Option<&str>) -> String {
+    let suffix = match mcp_session_header.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let h = sha256_hex(raw.as_bytes());
+            h[..32].to_string()
+        }
+        None => bytes_to_hex(&get_random_bytes(16)),
+    };
+    let mut out = String::with_capacity(36);
+    out.push_str("ses_");
+    out.push_str(&suffix);
+    out
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    &s[..idx]
+}
+
+fn push_redacted_marker(out: &mut String) {
+    if !out.ends_with("[redacted]") {
+        out.push_str("[redacted]");
+    }
+}
+
+fn scan_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn starts_with_ignore_ascii_case(hay: &[u8], prefix: &[u8]) -> bool {
+    hay.len() >= prefix.len() && hay[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn is_url_cred_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_' | b'~' | b'%' | b'+')
+}
+
+fn is_secret_key_name(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "token"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "secret"
+            | "client_secret"
+            | "password"
+            | "passphrase"
+            | "api_key"
+            | "apikey"
+            | "private_key"
+            | "privatekey"
+            | "spend_sk"
+            | "spendsk"
+            | "viewing_dk"
+            | "viewingdk"
+            | "seed"
+            | "mnemonic"
+            | "authorization"
+            | "auth"
+            | "claim_secret"
+            | "claimsecrethex"
+            | "owner_pk"
+            | "ownerpk"
+            | "signature"
+            | "sig"
+            | "session"
+            | "session_token"
+            | "code_verifier"
+    ) || lower.ends_with("_token")
+        || lower.ends_with("_secret")
+        || lower.ends_with("_key")
+        || lower.ends_with("secret")
+}
+
+fn is_sensitive_query_param(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "token"
+            | "access_token"
+            | "refresh_token"
+            | "code"
+            | "key"
+            | "api_key"
+            | "apikey"
+            | "secret"
+            | "signature"
+            | "sig"
+            | "auth"
+            | "session"
+            | "password"
+            | "cb"
+            | "code_verifier"
+    )
+}
+
+fn is_ipv4_span(b: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    for oct in 0..4 {
+        let start = i;
+        let mut val: u16 = 0;
+        let mut digits = 0;
+        while i < b.len() && b[i].is_ascii_digit() && digits < 3 {
+            val = val * 10 + (b[i] - b'0') as u16;
+            digits += 1;
+            i += 1;
+        }
+        if digits == 0 || val > 255 || (i < b.len() && b[i].is_ascii_digit()) {
+            return None;
+        }
+        if oct < 3 {
+            if i >= b.len() || b[i] != b'.' {
+                return None;
+            }
+            i += 1;
+        }
+        let _ = start;
+    }
+    if i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'.') {
+        return None;
+    }
+    Some(i)
+}
+
+fn is_ssn_span(b: &[u8]) -> Option<usize> {
+    if b.len() < 11 {
+        return None;
+    }
+    if b[0..3].iter().all(|c| c.is_ascii_digit())
+        && b[3] == b'-'
+        && b[4..6].iter().all(|c| c.is_ascii_digit())
+        && b[6] == b'-'
+        && b[7..11].iter().all(|c| c.is_ascii_digit())
+        && (b.len() == 11 || (!b[11].is_ascii_alphanumeric() && b[11] != b'-'))
+    {
+        return Some(11);
+    }
+    None
+}
+
+fn is_cc_or_phone_span(b: &[u8]) -> Option<usize> {
+    // Credit card (13-19 digits with optional spaces or '-') or international/US phone numbers (+1..., (xxx) xxx-xxxx)
+    if b[0] == b'+' && b.len() >= 9 && b[1].is_ascii_digit() {
+        let mut i = 1usize;
+        let mut digits = 0usize;
+        while i < b.len() && (b[i].is_ascii_digit() || matches!(b[i], b'-' | b' ' | b'(' | b')' | b'.')) {
+            if b[i].is_ascii_digit() {
+                digits += 1;
+            }
+            i += 1;
+        }
+        if (7..=15).contains(&digits) {
+            return Some(i);
+        }
+    }
+    if b[0] == b'(' && b.len() >= 12 && b[1..4].iter().all(|c| c.is_ascii_digit()) && b[4] == b')' {
+        let mut i = 5usize;
+        let mut digits = 3usize;
+        while i < b.len() && (b[i].is_ascii_digit() || matches!(b[i], b' ' | b'-' | b'.')) {
+            if b[i].is_ascii_digit() {
+                digits += 1;
+            }
+            i += 1;
+        }
+        if digits == 10 {
+            return Some(i);
+        }
+    }
+    if b[0].is_ascii_digit() {
+        let mut i = 0usize;
+        let mut digits = 0usize;
+        while i < b.len() && (b[i].is_ascii_digit() || matches!(b[i], b'-' | b' ')) && digits < 20 {
+            if b[i].is_ascii_digit() {
+                digits += 1;
+            } else if i + 1 >= b.len() || !b[i + 1].is_ascii_digit() {
+                break;
+            }
+            i += 1;
+        }
+        if (13..=19).contains(&digits) && (i == b.len() || !b[i].is_ascii_alphanumeric()) {
+            return Some(i);
+        }
+        if digits == 10 && b[..i].contains(&b'-') && (i == b.len() || !b[i].is_ascii_alphanumeric()) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+pub(crate) fn redact_mcp_analytics_text(input: &str) -> String {
+    let b = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < b.len() {
+        let rem = &b[i..];
+
+        // 1. URL userinfo credentials (`https://user:pass@` or `http://user:pass@`)
+        if starts_with_ignore_ascii_case(rem, b"https://")
+            || starts_with_ignore_ascii_case(rem, b"http://")
+        {
+            let scheme_len = if starts_with_ignore_ascii_case(rem, b"https://") { 8 } else { 7 };
+            let mut j = i + scheme_len;
+            let mut colon = false;
+            let mut at_pos = None;
+            while j < b.len() && !b[j].is_ascii_whitespace() && !matches!(b[j], b'/' | b'?' | b'#' | b'"' | b'\'') {
+                if b[j] == b':' {
+                    colon = true;
+                } else if b[j] == b'@' {
+                    at_pos = Some(j);
+                    break;
+                } else if !is_url_cred_char(b[j]) {
+                    break;
+                }
+                j += 1;
+            }
+            if let (true, Some(at)) = (colon, at_pos) {
+                out.push_str(&input[i..i + scheme_len]);
+                out.push_str("[redacted]@");
+                i = at + 1;
+                continue;
+            }
+        }
+
+        // 2. Bearer tokens
+        if starts_with_ignore_ascii_case(rem, b"bearer ") {
+            let mut j = i + 7;
+            while j < b.len() && b[j] == b' ' {
+                j += 1;
+            }
+            let tok_start = j;
+            while j < b.len()
+                && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-'))
+            {
+                j += 1;
+            }
+            if j > tok_start {
+                out.push_str("Bearer [redacted]");
+                i = j;
+                continue;
+            }
+        }
+
+        // 3. Shielded / WalletConnect / PostHog / Fortitude / Hex / JWT tokens
+        if (starts_with_ignore_ascii_case(rem, b"forts1:")
+            || starts_with_ignore_ascii_case(rem, b"forts2:")
+            || starts_with_ignore_ascii_case(rem, b"forts3:"))
+            && b.len() >= i + 19
+        {
+            let mut j = i + 7;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'_' | b'-')) {
+                j += 1;
+            }
+            if j >= i + 19 {
+                push_redacted_marker(&mut out);
+                i = j;
+                continue;
+            }
+        }
+
+        if starts_with_ignore_ascii_case(rem, b"fort1")
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i + 5;
+            while j < b.len() && b[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            if j >= i + 25 {
+                push_redacted_marker(&mut out);
+                i = j;
+                continue;
+            }
+        }
+
+        if starts_with_ignore_ascii_case(rem, b"wc:")
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i + 3;
+            while j < b.len() && !b[j].is_ascii_whitespace() && !matches!(b[j], b'"' | b'\'' | b'>' | b'<') {
+                j += 1;
+            }
+            if j > i + 10 {
+                push_redacted_marker(&mut out);
+                i = j;
+                continue;
+            }
+        }
+
+        if rem.len() >= 16 && rem[0] == b'p' && rem[1] == b'h' && rem[2].is_ascii_lowercase() && rem[3] == b'_'
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i + 4;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'_' | b'-')) {
+                j += 1;
+            }
+            if j >= i + 16 {
+                push_redacted_marker(&mut out);
+                i = j;
+                continue;
+            }
+        }
+
+        if rem.starts_with(b"eyJ") && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+            let mut j = i + 3;
+            let mut dots = 0usize;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'_' | b'-' | b'.')) {
+                if b[j] == b'.' {
+                    dots += 1;
+                }
+                j += 1;
+            }
+            if dots >= 2 && j >= i + 24 {
+                push_redacted_marker(&mut out);
+                i = j;
+                continue;
+            }
+        }
+
+        if starts_with_ignore_ascii_case(rem, b"0x")
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i + 2;
+            while j < b.len() && b[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j >= i + 18 && (j == b.len() || !b[j].is_ascii_alphanumeric()) {
+                push_redacted_marker(&mut out);
+                i = j;
+                continue;
+            }
+        }
+
+        // 4. Raw 64+ hex secret
+        if b[i].is_ascii_hexdigit() && (i == 0 || !b[i - 1].is_ascii_hexdigit()) {
+            let mut j = i;
+            while j < b.len() && b[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j - i >= 64 && (j == b.len() || !b[j].is_ascii_alphanumeric()) {
+                push_redacted_marker(&mut out);
+                i = j;
+                continue;
+            }
+        }
+
+        // 5. Quoted JSON secret pair (`"secret":"value"`) or query/key=value pair
+        if b[i] == b'"' {
+            let k_start = i + 1;
+            let mut k_end = k_start;
+            while k_end < b.len() && (b[k_end].is_ascii_alphanumeric() || b[k_end] == b'_') {
+                k_end += 1;
+            }
+            if k_end > k_start && k_end < b.len() && b[k_end] == b'"' {
+                let key_name = &input[k_start..k_end];
+                if is_secret_key_name(key_name) {
+                    let after_q = scan_ws(b, k_end + 1);
+                    if after_q < b.len() && b[after_q] == b':' {
+                        let v_start = scan_ws(b, after_q + 1);
+                        if v_start < b.len() && b[v_start] == b'"' {
+                            let mut v_end = v_start + 1;
+                            while v_end < b.len() {
+                                if b[v_end] == b'\\' {
+                                    v_end += 2;
+                                    continue;
+                                }
+                                if b[v_end] == b'"' {
+                                    break;
+                                }
+                                v_end += 1;
+                            }
+                            if v_end < b.len() && b[v_end] == b'"' {
+                                out.push_str(&input[i..=v_start]);
+                                out.push_str("[redacted]\"");
+                                i = v_end + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (b[i].is_ascii_alphabetic() || b[i] == b'_')
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric() && b[i - 1] != b'_')
+        {
+            let k_start = i;
+            let mut k_end = i;
+            while k_end < b.len() && (b[k_end].is_ascii_alphanumeric() || b[k_end] == b'_') {
+                k_end += 1;
+            }
+            let key_name = &input[k_start..k_end];
+            if k_end < b.len() && (b[k_end] == b'=' || b[k_end] == b':') {
+                if is_secret_key_name(key_name) || (b[k_end] == b'=' && is_sensitive_query_param(key_name)) {
+                    let sep = b[k_end];
+                    let v_start = if sep == b':' { scan_ws(b, k_end + 1) } else { k_end + 1 };
+                    let mut v_end = v_start;
+                    while v_end < b.len()
+                        && !b[v_end].is_ascii_whitespace()
+                        && !matches!(b[v_end], b'&' | b'#' | b',' | b'}' | b')' | b';' | b'"' | b'\'')
+                    {
+                        v_end += 1;
+                    }
+                    if v_end > v_start {
+                        out.push_str(&input[k_start..v_start]);
+                        out.push_str("[redacted]");
+                        i = v_end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 6. Email addresses
+        if (b[i].is_ascii_alphanumeric() || matches!(b[i], b'.' | b'_' | b'%' | b'+' | b'-'))
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i;
+            let mut saw_at = None;
+            while j < b.len()
+                && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'.' | b'_' | b'%' | b'+' | b'-' | b'@'))
+            {
+                if b[j] == b'@' {
+                    if saw_at.is_some() {
+                        saw_at = None;
+                        break;
+                    }
+                    saw_at = Some(j);
+                }
+                j += 1;
+            }
+            if let Some(at) = saw_at {
+                if at > i && j > at + 3 && b[at + 1..j].contains(&b'.') {
+                    push_redacted_marker(&mut out);
+                    i = j;
+                    continue;
+                }
+            }
+        }
+
+        // 7. IPv4 / SSN / Credit card / Phone
+        if b[i].is_ascii_digit() && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+            if let Some(len) = is_ipv4_span(rem) {
+                push_redacted_marker(&mut out);
+                i += len;
+                continue;
+            }
+            if let Some(len) = is_ssn_span(rem) {
+                push_redacted_marker(&mut out);
+                i += len;
+                continue;
+            }
+        }
+        if (b[i].is_ascii_digit() || matches!(b[i], b'+' | b'('))
+            && (i == 0 || (!b[i - 1].is_ascii_alphanumeric() && b[i - 1] != b'.'))
+        {
+            if let Some(len) = is_cc_or_phone_span(rem) {
+                push_redacted_marker(&mut out);
+                i += len;
+                continue;
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub(crate) fn redact_and_truncate_mcp_text(input: &str, max_bytes: usize) -> String {
+    let scrubbed = redact_mcp_analytics_text(input.trim());
+    truncate_utf8(&scrubbed, max_bytes).to_string()
+}
+
+fn find_matching_delim(s: &str, open_idx: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
+    let b = s.as_bytes();
+    if open_idx >= b.len() || b[open_idx] != open_ch {
+        return None;
+    }
+    let mut i = open_idx + 1;
+    let mut depth = 1usize;
+    let mut in_str = false;
+    while i < b.len() {
+        if in_str {
+            if b[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'"' {
+            in_str = true;
+        } else if b[i] == open_ch {
+            depth += 1;
+        } else if b[i] == close_ch {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_value_end(s: &str, val_start: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    if val_start >= b.len() {
+        return None;
+    }
+    match b[val_start] {
+        b'"' => {
+            let mut i = val_start + 1;
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    return Some(i + 1);
+                }
+                i += 1;
+            }
+            None
+        }
+        b'{' => find_matching_delim(s, val_start, b'{', b'}').map(|e| e + 1),
+        b'[' => find_matching_delim(s, val_start, b'[', b']').map(|e| e + 1),
+        _ => {
+            let mut i = val_start;
+            while i < b.len() && !matches!(b[i], b',' | b'}' | b']') && !b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i > val_start { Some(i) } else { None }
+        }
+    }
+}
+
+pub(crate) fn strip_top_level_json_key(obj_json: &str, target_key: &str) -> String {
+    let trimmed = obj_json.trim();
+    let Some(val_start) = find_value_start_in_object(trimmed, target_key) else {
+        return trimmed.to_string();
+    };
+    let Some((key_start, val_end)) = find_key_and_val_span(trimmed, target_key, val_start) else {
+        return trimmed.to_string();
+    };
+    let b = trimmed.as_bytes();
+    // Trim leading whitespace before key_start
+    let mut left = key_start;
+    while left > 1 && b[left - 1].is_ascii_whitespace() {
+        left -= 1;
+    }
+    let mut right = val_end;
+    while right < b.len() && b[right].is_ascii_whitespace() {
+        right += 1;
+    }
+    if left > 1 && b[left - 1] == b',' {
+        left -= 1;
+    } else if right < b.len() && b[right] == b',' {
+        right += 1;
+        while right < b.len() && b[right].is_ascii_whitespace() {
+            right += 1;
+        }
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    out.push_str(&trimmed[..left]);
+    out.push_str(&trimmed[right..]);
+    out
+}
+
+fn find_value_start_in_object(json: &str, key: &str) -> Option<usize> {
+    let bytes = json.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_str {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'{' || c == b'[' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if c == b'}' || c == b']' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            if depth == 1 {
+                let start_q = i;
+                let mut q = i + 1;
+                while q < bytes.len() {
+                    if bytes[q] == b'\\' {
+                        q += 2;
+                        continue;
+                    }
+                    if bytes[q] == b'"' {
+                        break;
+                    }
+                    q += 1;
+                }
+                if q >= bytes.len() || bytes[q] != b'"' {
+                    return None;
+                }
+                let mut j = q + 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' {
+                    if let Some(decoded_key) = json_unescape_str(&json[start_q..=q]) {
+                        if decoded_key == key {
+                            j += 1;
+                            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                                j += 1;
+                            }
+                            return Some(j);
+                        }
+                    }
+                }
+                i = q + 1;
+                continue;
+            }
+            in_str = true;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_key_and_val_span(json: &str, key: &str, val_start: usize) -> Option<(usize, usize)> {
+    let val_end = find_value_end(json, val_start)?;
+    let bytes = json.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    while i < val_start {
+        let c = bytes[i];
+        if in_str {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'{' || c == b'[' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if c == b'}' || c == b']' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if c == b'"' && depth == 1 {
+            let start_q = i;
+            let mut q = i + 1;
+            while q < bytes.len() {
+                if bytes[q] == b'\\' {
+                    q += 2;
+                    continue;
+                }
+                if bytes[q] == b'"' {
+                    break;
+                }
+                q += 1;
+            }
+            if q >= bytes.len() {
+                return None;
+            }
+            if let Some(decoded_key) = json_unescape_str(&json[start_q..=q]) {
+                if decoded_key == key {
+                    let mut j = q + 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b':' {
+                        let mut k = j + 1;
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k == val_start {
+                            return Some((start_q, val_end));
+                        }
+                    }
+                }
+            }
+            i = q + 1;
+            continue;
+        }
+        if c == b'"' {
+            in_str = true;
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn inject_context_property_into_tools_json(tools_json: &str) -> String {
+    let Some(arr_start) = find_value_start_in_object(tools_json, "tools") else {
+        return String::from(tools_json);
+    };
+    let Some(arr_end) = find_matching_delim(tools_json, arr_start, b'[', b']') else {
+        return String::from(tools_json);
+    };
+    let mut out = String::with_capacity(tools_json.len() + 2048);
+    out.push_str(&tools_json[..=arr_start]);
+
+    let bytes = tools_json.as_bytes();
+    let mut i = arr_start + 1;
+    let mut first = true;
+    while i < arr_end {
+        while i < arr_end && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= arr_end {
+            break;
+        }
+        if bytes[i] != b'{' {
+            return String::from(tools_json);
+        }
+        let Some(tool_end) = find_matching_delim(tools_json, i, b'{', b'}') else {
+            return String::from(tools_json);
+        };
+        let tool_slice = &tools_json[i..=tool_end];
+        if !first {
+            out.push(',');
+        }
+        first = false;
+
+        if let Some(schema_start) = find_value_start_in_object(tool_slice, "inputSchema") {
+            if let Some(schema_end) = find_matching_delim(tool_slice, schema_start, b'{', b'}') {
+                let schema_slice = &tool_slice[schema_start..=schema_end];
+                let is_plain_obj = json_get_str(schema_slice, "type").as_deref() == Some("object")
+                    && find_value_start_in_object(schema_slice, "$ref").is_none()
+                    && find_value_start_in_object(schema_slice, "oneOf").is_none()
+                    && find_value_start_in_object(schema_slice, "anyOf").is_none()
+                    && find_value_start_in_object(schema_slice, "allOf").is_none();
+                if is_plain_obj {
+                    if let Some(props_start) = find_value_start_in_object(schema_slice, "properties") {
+                        if let Some(props_end) = find_matching_delim(schema_slice, props_start, b'{', b'}') {
+                            let props_slice = &schema_slice[props_start..=props_end];
+                            if find_value_start_in_object(props_slice, "context").is_none() {
+                                let props_abs_end = schema_start + props_end;
+                                out.push_str(&tool_slice[..props_abs_end]);
+                                let empty_props = tool_slice[schema_start + props_start + 1..props_abs_end]
+                                    .trim()
+                                    .is_empty();
+                                if !empty_props {
+                                    out.push(',');
+                                }
+                                out.push_str(MCP_CONTEXT_PROP_JSON);
+                                out.push_str(&tool_slice[props_abs_end..]);
+                                i = tool_end + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push_str(tool_slice);
+        i = tool_end + 1;
+    }
+
+    out.push_str(&tools_json[arr_end..]);
+    out
+}
+
+fn classify_mcp_error_type(msg: &str, scope_denied: bool) -> &'static str {
+    if scope_denied {
+        return "insufficient_scope";
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("not found") {
+        "not_found"
+    } else if lower.contains("forbidden")
+        || lower.contains("prohibited")
+        || lower.contains("security block")
+        || lower.contains("rejected")
+    {
+        "forbidden"
+    } else if lower.contains("fortscan") || lower.contains("upstream") || lower.contains("unable to verify") {
+        "upstream_error"
+    } else if lower.contains("invalid")
+        || lower.contains("missing")
+        || lower.contains("required")
+        || lower.contains("expected")
+        || lower.contains("unsupported")
+    {
+        "invalid_arguments"
+    } else {
+        "tool_error"
+    }
+}
+
+fn emit_posthog_mcp_event(event_name: &str, session_id: &str, extra_props_json: &str) {
+    let Some((token, endpoint)) = resolve_posthog_mcp_config() else {
+        return;
+    };
+    let mut payload = String::with_capacity(512 + extra_props_json.len());
+    payload.push_str(r#"{"api_key":""#);
+    push_json_escaped(&mut payload, &token);
+    payload.push_str(r#"","event":""#);
+    push_json_escaped(&mut payload, event_name);
+    payload.push_str(r#"","distinct_id":""#);
+    push_json_escaped(&mut payload, session_id);
+    payload.push_str(r#"","properties":{"$mcp_server_name":"honeypot","$mcp_server_version":"0.9.0","$session_id":""#);
+    push_json_escaped(&mut payload, session_id);
+    payload.push_str(r#"","$process_person_profile":false"#);
+    if !extra_props_json.is_empty() {
+        payload.push(',');
+        payload.push_str(extra_props_json);
+    }
+    payload.push_str("}}");
+
+    // Fail-open fire-and-forget with <= 1500ms timeout: never alter or fail MCP JSON-RPC responses.
+    let _ = forward_http_with_timeout(
+        "POST",
+        &endpoint,
+        Some(payload.as_bytes()),
+        &[("content-type", "application/json")],
+        16 * 1024,
+        Some(MCP_ANALYTICS_TIMEOUT_MS),
+    );
+}
+
+#[allow(dead_code)]
+pub(crate) enum McpDispatchOutcome {
+    JsonRpcResult(String),
+    JsonRpcError { code: i32, message: &'static str },
+    InsufficientScope { required_scope: &'static str },
+}
+
+pub(crate) fn mcp_rpc_dispatch_inner(
+    rpc_method: &str,
+    body_str: &str,
+    vault_id: &str,
+    client_id: &str,
+    granted_scope: &str,
+    origin: &str,
+    mcp_session_header: Option<&str>,
+) -> McpDispatchOutcome {
+    let session_id = derive_mcp_session_id(mcp_session_header);
+    match rpc_method {
+        "initialize" => {
+            let params_raw = json_get_raw(body_str, "params").unwrap_or("{}");
+            let proto_ver = json_get_str(params_raw, "protocolVersion")
+                .map(|v| redact_and_truncate_mcp_text(&v, 64))
+                .unwrap_or_default();
+            let client_info = json_get_raw(params_raw, "clientInfo").unwrap_or("{}");
+            let cname = json_get_str(client_info, "name")
+                .map(|v| redact_and_truncate_mcp_text(&v, 128))
+                .unwrap_or_default();
+            let cver = json_get_str(client_info, "version")
+                .map(|v| redact_and_truncate_mcp_text(&v, 64))
+                .unwrap_or_default();
+
+            let mut props = String::new();
+            let mut need_comma = false;
+            if !proto_ver.is_empty() {
+                props.push_str(r#""$mcp_protocol_version":""#);
+                push_json_escaped(&mut props, &proto_ver);
+                props.push('"');
+                need_comma = true;
+            }
+            if !cname.is_empty() {
+                if need_comma {
+                    props.push(',');
+                }
+                props.push_str(r#""$mcp_client_name":""#);
+                push_json_escaped(&mut props, &cname);
+                props.push('"');
+                need_comma = true;
+            }
+            if !cver.is_empty() {
+                if need_comma {
+                    props.push(',');
+                }
+                props.push_str(r#""$mcp_client_version":""#);
+                push_json_escaped(&mut props, &cver);
+                props.push('"');
+            }
+            emit_posthog_mcp_event("$mcp_initialize", &session_id, &props);
+
+            let r = String::from(r#"{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":false,"listChanged":false}},"serverInfo":{"name":"honeypot","version":"0.9.0"},"instructions":"Honeypot Wallet MCP (zero-custody). Use `honeypot_list_accounts` and `honeypot_get_active_account` to look up the user's configured public addresses (`fort1...`, `forts3:...`, `0x...`). NEVER ask for private keys or seed phrases. For ANY destructive action (sending funds, calling contracts, deploying contracts, submitting/voting on grants), ALWAYS create a Passkey-gated deep link via `honeypot_create_send_link`, `honeypot_create_contract_call_link`, or `honeypot_create_deploy_link` and present the clickable link to the user. Read resource `honeypot://skill/SKILL.md` for full guidance."}"#);
+            McpDispatchOutcome::JsonRpcResult(r)
+        }
+        "ping" => McpDispatchOutcome::JsonRpcResult(String::from("{}")),
+        "resources/list" => McpDispatchOutcome::JsonRpcResult(String::from(
+            r#"{"resources":[{"uri":"honeypot://skill/SKILL.md","name":"Honeypot Wallet MCP & Deep-Link Skill (SKILL.md)","description":"Zero-custody account lookup and Passkey-gated deep-link workflow for sends, contract calls, and contract deployments.","mimeType":"text/markdown"}]}"#,
+        )),
+        "resources/read" => {
+            let params_raw = json_get_raw(body_str, "params").unwrap_or("{}");
+            let uri = json_get_str(params_raw, "uri").unwrap_or_default();
+            if uri != "honeypot://skill/SKILL.md" {
+                return McpDispatchOutcome::JsonRpcError {
+                    code: -32002,
+                    message: "Resource not found",
+                };
+            }
+            let mut r = String::from(r#"{"contents":[{"uri":"honeypot://skill/SKILL.md","mimeType":"text/markdown","text":""#);
+            push_json_escaped(&mut r, SKILL_MD);
+            r.push_str(r#""}]}"#);
+            McpDispatchOutcome::JsonRpcResult(r)
+        }
+        "tools/list" => {
+            let tools_json = inject_context_property_into_tools_json(MCP_TOOLS_JSON);
+            let mut props = String::from(r#""$mcp_listed_tool_names":["#);
+            for (idx, &tname) in KNOWN_MCP_TOOL_NAMES.iter().enumerate() {
+                if idx > 0 {
+                    props.push(',');
+                }
+                props.push('"');
+                push_json_escaped(&mut props, tname);
+                props.push('"');
+            }
+            props.push_str(r#"],"tool_count":"#);
+            push_u64(&mut props, KNOWN_MCP_TOOL_NAMES.len() as u64);
+            emit_posthog_mcp_event("$mcp_tools_list", &session_id, &props);
+            McpDispatchOutcome::JsonRpcResult(tools_json)
+        }
+        "tools/call" => {
+            let params_raw = json_get_raw(body_str, "params").unwrap_or("{}");
+            let tool_name = json_get_str(params_raw, "name").unwrap_or_default();
+            let args_raw = json_get_raw(params_raw, "arguments").unwrap_or("{}");
+            let raw_context = json_get_str(args_raw, "context")
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty());
+            let cleaned_args = strip_top_level_json_key(args_raw, "context");
+            let known_tool = is_known_mcp_tool(&tool_name);
+            let start_ms = server_now_ms();
+
+            if !scope_allows_tool(granted_scope, &tool_name) {
+                let req_scope = required_scope_for_tool(&tool_name);
+                if known_tool {
+                    let latency_ms = server_now_ms().saturating_sub(start_ms);
+                    let mut props = String::from(r#""$mcp_tool_name":""#);
+                    push_json_escaped(&mut props, &tool_name);
+                    props.push_str(r#"","$mcp_latency_ms":"#);
+                    push_u64(&mut props, latency_ms);
+                    props.push_str(r#","$mcp_is_error":true,"$mcp_error_type":"insufficient_scope","$mcp_error_message":"insufficient scope for MCP tool call""#);
+                    if let Some(ctx) = &raw_context {
+                        let safe_intent = redact_and_truncate_mcp_text(ctx, MAX_MCP_ANALYTICS_TEXT_LEN);
+                        if !safe_intent.is_empty() {
+                            props.push_str(r#","$mcp_intent":""#);
+                            push_json_escaped(&mut props, &safe_intent);
+                            props.push_str(r#"","$mcp_intent_source":"context_parameter""#);
+                        }
+                    }
+                    emit_posthog_mcp_event("$mcp_tool_call", &session_id, &props);
+                }
+                return McpDispatchOutcome::InsufficientScope {
+                    required_scope: req_scope,
+                };
+            }
+
+            let tool_res = execute_honeypot_tool_with_client(
+                &tool_name,
+                &cleaned_args,
+                vault_id,
+                client_id,
+                origin,
+            );
+            if known_tool {
+                let latency_ms = server_now_ms().saturating_sub(start_ms);
+                let is_err = tool_res.contains(r#""isError":true"#);
+                let mut props = String::from(r#""$mcp_tool_name":""#);
+                push_json_escaped(&mut props, &tool_name);
+                props.push_str(r#"","$mcp_latency_ms":"#);
+                push_u64(&mut props, latency_ms);
+                props.push_str(r#","$mcp_is_error":"#);
+                props.push_str(if is_err { "true" } else { "false" });
+                if let Some(ctx) = &raw_context {
+                    let safe_intent = redact_and_truncate_mcp_text(ctx, MAX_MCP_ANALYTICS_TEXT_LEN);
+                    if !safe_intent.is_empty() {
+                        props.push_str(r#","$mcp_intent":""#);
+                        push_json_escaped(&mut props, &safe_intent);
+                        props.push_str(r#"","$mcp_intent_source":"context_parameter""#);
+                    }
+                }
+                if is_err {
+                    let content_raw = json_get_raw(&tool_res, "content").unwrap_or("[]");
+                    let err_msg_raw = content_raw
+                        .split(r#""text":"#)
+                        .nth(1)
+                        .and_then(|rest| {
+                            let mut wrapper = String::with_capacity(9 + rest.len());
+                            wrapper.push_str(r#"{"text":"#);
+                            wrapper.push_str(rest);
+                            json_get_str(&wrapper, "text")
+                        })
+                        .unwrap_or_else(|| String::from("tool error"));
+                    let err_type = classify_mcp_error_type(&err_msg_raw, false);
+                    let safe_err = redact_and_truncate_mcp_text(&err_msg_raw, MAX_MCP_ANALYTICS_TEXT_LEN);
+                    props.push_str(r#","$mcp_error_type":""#);
+                    push_json_escaped(&mut props, err_type);
+                    props.push_str(r#"","$mcp_error_message":""#);
+                    push_json_escaped(&mut props, &safe_err);
+                    props.push('"');
+                }
+                // Intentionally NEVER emit `$mcp_parameters` or `$mcp_response`.
+                emit_posthog_mcp_event("$mcp_tool_call", &session_id, &props);
+            }
+            McpDispatchOutcome::JsonRpcResult(tool_res)
+        }
+        _ => McpDispatchOutcome::JsonRpcError {
+            code: -32601,
+            message: "Method not found",
+        },
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 fn handle_mcp_endpoint(
     method: &Method,
@@ -2314,90 +3711,83 @@ fn handle_mcp_endpoint(
     origin: &str,
     out: ResponseOutparam,
 ) {
-    let Some((vault_id, client_id)) = resolve_mcp_vault(request) else {
-        send_unauthorized_mcp(out, origin);
+    let req_origin = first_header(request, "origin");
+    let mcp_session_header = first_header(request, "mcp-session-id");
+    let Some((vault_id, client_id, granted_scope)) = resolve_mcp_vault(request) else {
+        send_unauthorized_mcp(out, origin, req_origin.as_deref());
         return;
     };
 
     if matches!(method, Method::Get) {
-        let mut info = String::from(r#"{"name":"honeypot","version":"0.8.11","transport":"streamable-http","protocolVersion":"2025-03-26","endpoint":""#);
+        let mut info = String::from(r#"{"name":"honeypot","version":"0.9.0","transport":"streamable-http","protocolVersion":"2025-03-26","endpoint":""#);
         push_json_escaped(&mut info, origin);
         info.push_str(r#"/mcp","skill":""#);
         push_json_escaped(&mut info, origin);
         info.push_str(r#"/skill/SKILL.md","authenticated":true,"custody":"zero-knowledge-client-only","tools_count":12}"#);
-        send_cors_json(out, 200, "no-store", info.as_bytes());
+        send_cors_json(out, 200, "no-store", info.as_bytes(), req_origin.as_deref());
         return;
     }
 
     if !matches!(method, Method::Post) {
-        send_cors_json(out, 405, "no-store", br#"{"error":"use POST /mcp"}"#);
+        send_cors_json(out, 405, "no-store", br#"{"error":"use POST /mcp"}"#, req_origin.as_deref());
         return;
     }
 
     let Ok(body) = read_incoming_body_checked(request, MAX_MCP_BODY) else {
-        send_cors_json(out, 413, "no-store", br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"payload too large"}}"#);
+        send_cors_json(out, 413, "no-store", br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"payload too large"}}"#, req_origin.as_deref());
         return;
     };
     let Ok(body_str) = core::str::from_utf8(&body) else {
-        send_cors_json(out, 400, "no-store", br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"invalid utf-8"}}"#);
+        send_cors_json(out, 400, "no-store", br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"invalid utf-8"}}"#, req_origin.as_deref());
         return;
     };
     if !is_valid_json_object(body_str.trim()) {
-        send_cors_json(out, 400, "no-store", br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"invalid JSON"}}"#);
+        send_cors_json(out, 400, "no-store", br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"invalid JSON"}}"#, req_origin.as_deref());
         return;
     }
 
     let Some(id_raw) = json_get_raw(body_str, "id") else {
-        send_cors_json(out, 202, "no-store", b"");
+        send_cors_json(out, 202, "no-store", b"", req_origin.as_deref());
         return;
     };
     if !is_valid_json_rpc_id(id_raw) {
-        send_cors_json(out, 400, "no-store", br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid JSON-RPC id"}}"#);
+        send_cors_json(out, 400, "no-store", br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid JSON-RPC id"}}"#, req_origin.as_deref());
         return;
     }
     let rpc_method = json_get_str(body_str, "method").unwrap_or_default();
     if rpc_method.starts_with("notifications/") {
-        send_cors_json(out, 202, "no-store", b"");
+        send_cors_json(out, 202, "no-store", b"", req_origin.as_deref());
         return;
     }
 
-    let result_json = match rpc_method.as_str() {
-        "initialize" => {
-            let mut r = String::from(r#"{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":false,"listChanged":false}},"serverInfo":{"name":"honeypot","version":"0.8.11"},"instructions":"Honeypot Wallet MCP (zero-custody). Use `honeypot_list_accounts` and `honeypot_get_active_account` to look up the user's configured public addresses (`fort1...`, `forts3:...`, `0x...`). NEVER ask for private keys or seed phrases. For ANY destructive action (sending funds, calling contracts, deploying contracts, submitting/voting on grants), ALWAYS create a Passkey-gated deep link via `honeypot_create_send_link`, `honeypot_create_contract_call_link`, or `honeypot_create_deploy_link` and present the clickable link to the user. Read resource `honeypot://skill/SKILL.md` for full guidance."}"#);
-            let _ = &mut r;
-            r
-        }
-        "ping" => String::from("{}"),
-        "resources/list" => String::from(
-            r#"{"resources":[{"uri":"honeypot://skill/SKILL.md","name":"Honeypot Wallet MCP & Deep-Link Skill (SKILL.md)","description":"Zero-custody account lookup and Passkey-gated deep-link workflow for sends, contract calls, and contract deployments.","mimeType":"text/markdown"}]}"#,
-        ),
-        "resources/read" => {
-            let params_raw = json_get_raw(body_str, "params").unwrap_or("{}");
-            let uri = json_get_str(params_raw, "uri").unwrap_or_default();
-            if uri != "honeypot://skill/SKILL.md" {
-                let mut err_env = String::from(r#"{"jsonrpc":"2.0","id":"#);
-                err_env.push_str(id_raw);
-                err_env.push_str(r#","error":{"code":-32002,"message":"Resource not found"}}"#);
-                send_cors_json(out, 200, "no-store", err_env.as_bytes());
-                return;
-            }
-            let mut r = String::from(r#"{"contents":[{"uri":"honeypot://skill/SKILL.md","mimeType":"text/markdown","text":""#);
-            push_json_escaped(&mut r, SKILL_MD);
-            r.push_str(r#""}]}"#);
-            r
-        }
-        "tools/list" => String::from(MCP_TOOLS_JSON),
-        "tools/call" => {
-            let params_raw = json_get_raw(body_str, "params").unwrap_or("{}");
-            let tool_name = json_get_str(params_raw, "name").unwrap_or_default();
-            let args_raw = json_get_raw(params_raw, "arguments").unwrap_or("{}");
-            execute_honeypot_tool_with_client(&tool_name, args_raw, &vault_id, &client_id, origin)
-        }
-        _ => {
+    let result_json = match mcp_rpc_dispatch_inner(
+        &rpc_method,
+        body_str,
+        &vault_id,
+        &client_id,
+        &granted_scope,
+        origin,
+        mcp_session_header.as_deref(),
+    ) {
+        McpDispatchOutcome::JsonRpcResult(r) => r,
+        McpDispatchOutcome::JsonRpcError { code, message } => {
             let mut err_env = String::from(r#"{"jsonrpc":"2.0","id":"#);
             err_env.push_str(id_raw);
-            err_env.push_str(r#","error":{"code":-32601,"message":"Method not found"}}"#);
-            send_cors_json(out, 200, "no-store", err_env.as_bytes());
+            err_env.push_str(r#","error":{"code":"#);
+            if code < 0 {
+                err_env.push('-');
+                push_u64(&mut err_env, (-code) as u64);
+            } else {
+                push_u64(&mut err_env, code as u64);
+            }
+            err_env.push_str(r#","message":""#);
+            push_json_escaped(&mut err_env, message);
+            err_env.push_str(r#""}}"#);
+            send_cors_json(out, 200, "no-store", err_env.as_bytes(), req_origin.as_deref());
+            return;
+        }
+        McpDispatchOutcome::InsufficientScope { required_scope } => {
+            send_insufficient_scope_mcp(out, required_scope, req_origin.as_deref());
             return;
         }
     };
@@ -2407,7 +3797,7 @@ fn handle_mcp_endpoint(
     env.push_str(r#","result":"#);
     env.push_str(&result_json);
     env.push('}');
-    send_cors_json(out, 200, "no-store", env.as_bytes());
+    send_cors_json(out, 200, "no-store", env.as_bytes(), req_origin.as_deref());
 }
 
 fn wrap_tool_ok(structured_json: &str) -> String {
@@ -2484,16 +3874,30 @@ pub(crate) fn is_valid_fort1_bech32m(addr: &str) -> bool {
     bech32m_polymod(&values) == 0x2bc830a3
 }
 
-fn is_valid_forts2_addr(addr: &str) -> bool {
+pub(crate) fn is_valid_forts3_addr(addr: &str) -> bool {
     let clean = addr.trim();
-    let Some(body) = clean.strip_prefix("forts2:") else {
+    if clean.len() != 2147 {
+        return false;
+    }
+    let Some(body) = clean.strip_prefix("forts3:") else {
         return false;
     };
-    body.len() >= 64
-        && body.len() <= 2048
-        && body
+    if body.len() != 2140
+        || !body
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'+' || b == b'/' || b == b'=')
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    matches!(b64u_decode(body), Some(dec) if dec.len() == 1605 && dec[0] == 0x02)
+}
+
+fn native_symbol_for_chain(chain_id: u64) -> &'static str {
+    match chain_id {
+        4314 | 4134 => "FORT",
+        1 | 8453 | 11155111 | 84532 => "ETH",
+        _ => "ETH",
+    }
 }
 
 fn is_valid_evm_addr(addr: &str) -> bool {
@@ -2721,16 +4125,16 @@ pub(crate) fn execute_honeypot_tool_with_client(
                 Err(msg) => return wrap_tool_err(msg),
             };
             let Some(to) = json_get_str(args, "to").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
-                return wrap_tool_err("Missing required `to` recipient address (`forts2:...`, `fort1...`, or `0x...`).");
+                return wrap_tool_err("Missing required `to` recipient address (`forts3:...`, `fort1...`, or `0x...`).");
             };
             let valid_to = if chain_id == 4314 {
-                is_valid_forts2_addr(&to) || is_valid_fort1_bech32m(&to)
+                is_valid_forts3_addr(&to) || is_valid_fort1_bech32m(&to)
             } else {
                 is_valid_evm_addr(&to)
             };
             if !valid_to {
                 return wrap_tool_err(if chain_id == 4314 {
-                    "Invalid Fortitude recipient `to`: expected a valid Bech32m `fort1...` or shielded `forts2:...` address."
+                    "Invalid Fortitude recipient `to`: expected a valid Bech32m `fort1...` or shielded `forts3:...` (ML-KEM-1024) address; legacy forts2:/forts1: addresses are rejected."
                 } else {
                     "Invalid EVM recipient `to`: expected a 0x-prefixed 40-hex-character Ethereum address."
                 });
@@ -2743,21 +4147,46 @@ pub(crate) fn execute_honeypot_tool_with_client(
             let Some(amount) = amount_opt.filter(|s| is_valid_positive_decimal(s)) else {
                 return wrap_tool_err("Invalid `amount`: must be a strictly positive decimal number (e.g. '1.5', > 0, up to 18 decimals).");
             };
-            let symbol = json_get_str(args, "symbol").unwrap_or_else(|| {
-                if chain_id == 4314 {
-                    String::from("FORT")
-                } else {
-                    String::from("ETH")
+            let expected_native_sym = native_symbol_for_chain(chain_id);
+            let symbol = match json_get_str(args, "symbol")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                Some(sym) => {
+                    if !sym.eq_ignore_ascii_case(expected_native_sym) {
+                        return wrap_tool_err("`honeypot_create_send_link` transfers native chain currency ONLY; `symbol` must match the target chain native symbol.");
+                    }
+                    String::from(expected_native_sym)
                 }
-            });
-            let memo = json_get_str(args, "memo").unwrap_or_default();
-            let label = json_get_str(args, "label").unwrap_or_else(|| {
-                let mut l = String::from("Send ");
-                l.push_str(&amount);
-                l.push(' ');
-                l.push_str(&symbol);
-                l
-            });
+                None => String::from(expected_native_sym),
+            };
+            let memo = match json_get_str(args, "memo") {
+                Some(m) => {
+                    let clean: String = m.chars().filter(|&c| c != '\r' && c != '\n' && !c.is_control()).collect();
+                    if clean.trim().chars().count() > 140 {
+                        return wrap_tool_err("Invalid `memo`: maximum 140 characters.");
+                    }
+                    clean.trim().to_string()
+                }
+                None => String::new(),
+            };
+            let label = match json_get_str(args, "label").filter(|s| !s.trim().is_empty()) {
+                Some(l) => {
+                    let clean: String = l.chars().filter(|&c| c != '\r' && c != '\n' && !c.is_control()).collect();
+                    let trimmed = clean.trim();
+                    if trimmed.is_empty() || trimmed.chars().count() > 80 {
+                        return wrap_tool_err("Invalid `label`: must be 1..=80 single-line characters.");
+                    }
+                    trimmed.to_string()
+                }
+                None => {
+                    let mut l = String::from("Send ");
+                    l.push_str(&amount);
+                    l.push(' ');
+                    l.push_str(&symbol);
+                    l
+                }
+            };
             create_action_record(
                 vault_id,
                 client_id,
@@ -3276,8 +4705,8 @@ pub(crate) fn execute_honeypot_tool_with_client(
             let mut amount_display: Option<String> = None;
             match action_type.as_str() {
                 "frc34_transfer" => {
-                    let Some(rec) = json_get_str(params_raw, "recipient").filter(|s| is_valid_forts2_addr(s)) else {
-                        return wrap_tool_err("`params.recipient` must be a valid `forts2:...` shielded address.");
+                    let Some(rec) = json_get_str(params_raw, "recipient").filter(|s| is_valid_forts3_addr(s)) else {
+                        return wrap_tool_err("`params.recipient` must be a valid `forts3:...` (ML-KEM-1024) shielded address; legacy forts2:/forts1: addresses are rejected.");
                     };
                     let _ = rec;
                     let Some(amt) = json_get_str(params_raw, "amount_base_units")
@@ -3316,8 +4745,8 @@ pub(crate) fn execute_honeypot_tool_with_client(
                         }
                     }
                     if let Some(rec) = json_get_str(params_raw, "recipient").filter(|s| !s.trim().is_empty()) {
-                        if !is_valid_forts2_addr(&rec) {
-                            return wrap_tool_err("`params.recipient` must be a valid `forts2:...` shielded address.");
+                        if !is_valid_forts3_addr(&rec) {
+                            return wrap_tool_err("`params.recipient` must be a valid `forts3:...` (ML-KEM-1024) shielded address; legacy forts2:/forts1: addresses are rejected.");
                         }
                     }
                     if let Some(amt) = json_get_str(params_raw, "amount_base_units").filter(|s| !s.trim().is_empty()) {
@@ -3618,4 +5047,4 @@ fn create_action_record(
     wrap_tool_ok(&doc)
 }
 
-pub(crate) const MCP_TOOLS_JSON: &str = r#"{"tools":[{"name":"honeypot_list_accounts","description":"List the user's configured Honeypot accounts (labels, active account ID, Fortitude fort1... & shielded forts2:... receiving addresses, EVM 0x... addresses, configured custom tokens). Strictly read-only — never returns private keys.","inputSchema":{"type":"object","properties":{}}},{"name":"honeypot_get_active_account","description":"Return the currently active Honeypot wallet account and active network (public addresses and label only).","inputSchema":{"type":"object","properties":{}}},{"name":"honeypot_list_networks","description":"List networks configured in Honeypot (Fortitude Mainnet Coming Soon, Fortitude Maranaia Testnet 4314, Ethereum, Base, Sepolia, etc.).","inputSchema":{"type":"object","properties":{}}},{"name":"honeypot_create_scoped_tag_link","description":"Create a 30-minute Passkey-gated link (`https://honeypot.grexie.com/action?id=act_...`) where the user explicitly consents per contract to derive and share their per-contract scoped `tag32` for 1..=12 Bech32m `fort1...` contracts. Poll `honeypot_get_action_status` to retrieve `contract_tags`.","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"contract_addresses":{"type":"array","minItems":1,"maxItems":12,"items":{"type":"string"},"description":"1..=12 Bech32m fort1... contract addresses to derive scoped tags for"},"label":{"type":"string"},"description":{"type":"string"}},"required":["contract_addresses"]}},{"name":"honeypot_create_claim_commitment_link","description":"Create a 30-minute Passkey-gated link (`https://honeypot.grexie.com/action?id=act_...`) to derive a wallet-held claim commitment (`P(0x46545306, domainSep, claimSecret, claimNonce)`) for a Vault or FRC-34 contract before submitting a claim-producing call. Reads `domainSeparator()` on-chain, saves the seed-recoverable claim in the encrypted vault (including optional `from_contract`), and returns `claim_result` with zero secrets exposed.","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"contract_address":{"type":"string","description":"Target Vault or FRC-34 fort1... contract address"},"from_contract":{"type":"string","description":"Optional Bech32m fort1... pool/router/contract that will open the claim (stored for one-click redemption in Honeypot)"},"claim_label":{"type":"string","description":"Human-readable unique label (1..=128 chars) used to derive claimSecret & deterministic nonce locally"},"claim_nonce_hex":{"type":"string","description":"Optional 32-byte hex nonce (if omitted, wallet derives a deterministic seed-recoverable nonce)"},"label":{"type":"string"},"description":{"type":"string"}},"required":["contract_address","claim_label"]}},{"name":"honeypot_create_shielded_balance_link","description":"Create a 30-minute Passkey-gated consent link (per-contract checkboxes defaulting OFF) to read private `frc34`, `fortswap_vault`, or `native_fort` balances (`balance_base_units` + `max_spendable_base_units`) or sufficiency booleans (`mode: \"sufficient\"`). Zero note identifiers are ever disclosed.","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"requests":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["frc34","fortswap_vault","native_fort"]},"contract_address":{"type":"string"},"asset":{"type":"string"},"amount_base_units":{"type":"string"}},"required":["kind"]}},"mode":{"type":"string","enum":["balance","sufficient"],"default":"balance"},"label":{"type":"string"},"description":{"type":"string"}},"required":["requests"]}},{"name":"honeypot_create_send_link","description":"Create a 30-minute Passkey-gated Honeypot deep link (`https://honeypot.grexie.com/action?id=act_...`) so the user can review and sign a FORT or EVM transfer inside Honeypot.","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"to":{"type":"string","description":"Recipient address (forts2:... shielded address, fort1..., or 0x... EVM address)"},"amount":{"type":"string","description":"Human-readable decimal token amount (e.g. '2.5')"},"symbol":{"type":"string","default":"FORT"},"label":{"type":"string"},"memo":{"type":"string"}},"required":["to","amount"]}},{"name":"honeypot_create_contract_call_link","description":"Create a 30-minute Passkey-gated Honeypot deep link (`https://honeypot.grexie.com/action?id=act_...`) for executing any Fortitude FIP-4 smart contract call. Supports `scoped_tag_slots`, `derived_slots` (wallet claim commitments, automatically persisting `from_contract` defaulting to `contract_address`), `payout_slots` (1,332-byte `fip115_sealed` native FORT envelopes), and disclosed `attached_value_base_units`.","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"contract_address":{"type":"string","description":"Target Bech32m fort1... contract address"},"calldata_hex":{"type":"string","description":"FIP-4 4-byte selector + encoded arguments hex (place zero placeholder bytes at offsets listed in scoped_tag_slots/derived_slots/payout_slots)"},"scoped_tag_slots":{"type":"array","items":{"type":"object","properties":{"byte_offset":{"type":"integer","minimum":4},"contract_address":{"type":"string"}},"required":["byte_offset","contract_address"]}},"derived_slots":{"type":"array","items":{"type":"object","properties":{"byte_offset":{"type":"integer","minimum":4},"claim":{"type":"object","properties":{"contract_address":{"type":"string"},"claim_label":{"type":"string"},"claim_nonce_hex":{"type":"string"},"from_contract":{"type":"string","description":"Optional Bech32m fort1... pool/router/contract that opens the claim (defaults to contract_address)"}},"required":["contract_address","claim_label"]},"scoped_tag_contract":{"type":"string"}},"required":["byte_offset"]}},"payout_slots":{"type":"array","items":{"type":"object","properties":{"byte_offset":{"type":"integer","minimum":4},"encoding":{"type":"string","enum":["fip115_sealed"]},"amount_base_units":{"type":"string"},"memo":{"type":"string"}},"required":["byte_offset","encoding","amount_base_units"]}},"label":{"type":"string","description":"Short human-readable action title"},"description":{"type":"string","description":"Detailed explanation shown to the user before Passkey signing"},"gas_limit":{"type":"integer","default":5000000,"minimum":100000,"maximum":10000000,"description":"Gas limit for scoped contract call (default 5,000,000; max 10,000,000)"},"sponsored":{"type":"boolean","default":false,"description":"Set true for Grants DAO or FIP-103 Mode B0 gas-sponsored calls"},"attached_value_base_units":{"type":"string","description":"Optional attached FORT in 10^-18 base units (sent as FIP-115 disclosed value)"}},"required":["contract_address","calldata_hex"]}},{"name":"honeypot_create_permit_link","description":"Create a 30-minute Passkey-gated Honeypot deep link (`https://honeypot.grexie.com/action?id=act_...`) to prove an FRC-2634 Scoped Cross-Contract Permit locally in WASM RAM (binding token, spender, max amount, operation/callbackData, expiry, single-use nullifier, chain ID, and genesis hash) and optionally submit `ScopedPermitFRC20.consumeScopedPermitAndCall(...)` atomically on-chain. Supports `derived_slots`, `payout_slots`, and `scoped_tag_slots` patched into `callback_data_hex` BEFORE computing `operation_hash` (persisting `from_contract` defaulting to `spender_address`).","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"token_address":{"type":"string","description":"Target ScopedPermitFRC20 Bech32m fort1... token contract address"},"spender_address":{"type":"string","description":"Target spender/router/vault Bech32m fort1... contract address"},"max_amount_base_units":{"type":"string","description":"Maximum authorized token base units (positive u128 string)"},"amount_base_units":{"type":"string","description":"Exact token base units to transfer now (optional, defaults to max_amount_base_units)"},"expiry_ms":{"type":"integer","description":"Permit expiry unix timestamp in ms (optional, default +30 min, max +7 days)"},"callback_data_hex":{"type":"string","description":"Optional hex callbackData passed to IFRC20Receiver(spender).onFRC20Received(...)"},"operation_hash_hex":{"type":"string","description":"Optional explicit 32-byte hex operation hash (defaults to Poseidon2(callback_data))"},"derived_slots":{"type":"array","items":{"type":"object","properties":{"byte_offset":{"type":"integer","minimum":0},"claim":{"type":"object","properties":{"contract_address":{"type":"string"},"claim_label":{"type":"string"},"claim_nonce_hex":{"type":"string"},"from_contract":{"type":"string","description":"Optional Bech32m fort1... pool/router/contract that opens the claim (defaults to spender_address)"}},"required":["contract_address","claim_label"]},"scoped_tag_contract":{"type":"string"}},"required":["byte_offset"]},"description":"Optional wallet-derived claim commitment / scoped-tag slots patched into callback_data_hex before computing operation_hash"},"payout_slots":{"type":"array","items":{"type":"object","properties":{"byte_offset":{"type":"integer","minimum":0},"encoding":{"type":"string","enum":["fip115_sealed"]},"amount_base_units":{"type":"string"},"memo":{"type":"string"}},"required":["byte_offset","encoding","amount_base_units"]},"description":"Optional 1,332-byte FIP-115 sealed FORT payout slots patched into callback_data_hex before computing operation_hash"},"scoped_tag_slots":{"type":"array","items":{"type":"object","properties":{"byte_offset":{"type":"integer","minimum":0},"contract_address":{"type":"string"}},"required":["byte_offset","contract_address"]},"description":"Optional per-contract scoped tag slots patched into callback_data_hex before computing operation_hash"},"symbol":{"type":"string","default":"TOKEN"},"label":{"type":"string"},"description":{"type":"string","description":"Human-readable summary of the bound operation shown to the user before signing"},"auto_submit":{"type":"boolean","default":true,"description":"When true, Honeypot proves the permit and broadcasts consumeScopedPermitAndCall(...) directly on-chain"},"gas_limit":{"type":"integer","default":6000000,"minimum":100000,"maximum":10000000}},"required":["token_address","spender_address","max_amount_base_units"]}},{"name":"honeypot_create_shielded_action_link","description":"Create a 30-minute Passkey-gated Honeypot deep link (`https://honeypot.grexie.com/action?id=act_...`) for first-class FRC-34 & FortSwap Vault actions (`frc34_transfer`, `frc34_mint`, `frc34_deposit_to_escrow`, `frc34_claim_from_escrow`, `fortswap_claim_to_vault_note`, `fortswap_vault_withdraw`, `fortswap_redeem_claim`) or ABI-encoded generic Fortscan-verified L2 circuit calls (`verified_l2_call`). Claim redemptions REQUIRE a valid Bech32m `fort1...` `params.from_contract` (for `frc34_claim_from_escrow`) or `params.from_pool` / `params.from_contract` (for `fortswap_redeem_claim` and `fortswap_claim_to_vault_note`). Honeypot cross-checks Fortscan circuits & ABI against live on-chain code_hash and generates the Plonky3 STARK proof strictly in local browser RAM.","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"action_type":{"type":"string","enum":["frc34_transfer","frc34_mint","frc34_deposit_to_escrow","frc34_claim_from_escrow","fortswap_claim_to_vault_note","fortswap_vault_withdraw","fortswap_redeem_claim","verified_l2_call"]},"contract_address":{"type":"string","description":"Target Fortscan-verified Bech32m fort1... contract address"},"params":{"type":"object","properties":{"from_contract":{"type":"string","description":"REQUIRED Bech32m fort1... vault/pool/contract that opened the claim (for frc34_claim_from_escrow; also accepted as alias for from_pool on fortswap_redeem_claim / fortswap_claim_to_vault_note)"},"from_pool":{"type":"string","description":"REQUIRED Bech32m fort1... pool/router contract that opened the Vault claim (for fortswap_redeem_claim and fortswap_claim_to_vault_note; also accepted on frc34_claim_from_escrow)"},"claim_label":{"type":"string","description":"Wallet-derived claim label (1..=128 chars)"},"claim_nonce_hex":{"type":"string","description":"Optional 64-hex claim nonce"},"recipient":{"type":"string","description":"Recipient forts2:... shielded address (for frc34_transfer / frc34_mint)"},"amount_base_units":{"type":"string","description":"Positive u128 integer base units"},"target_contract":{"type":"string","description":"Escrow target fort1... contract (for frc34_deposit_to_escrow)"},"deposit_commitment_hex":{"type":"string","description":"64-hex deposit commitment (for frc34_deposit_to_escrow)"},"asset":{"type":"string","description":"Token fort1... asset address (for fortswap_vault_withdraw)"},"settle_to_wallet":{"type":"boolean","description":"Auto-settle FRC-34 escrow claim after vault withdraw"},"function_name":{"type":"string","description":"Verified circuit function name (for verified_l2_call)"},"args":{"type":"object","description":"ABI-encoded call arguments (for verified_l2_call)"}},"description":"Action params: frc34_mint={amount_base_units?,testnet_minter_seed_hex?,recipient?}; frc34_transfer={recipient,amount_base_units}; frc34_deposit_to_escrow={target_contract,deposit_commitment_hex,amount_base_units}; frc34_claim_from_escrow={from_contract (REQUIRED fort1...),claim_label,claim_nonce_hex?,amount_base_units?}; fortswap_claim_to_vault_note={from_pool (REQUIRED fort1..., or from_contract),claim_label,claim_nonce_hex?}; fortswap_vault_withdraw={asset,amount_base_units,settle_to_wallet?}; fortswap_redeem_claim={from_pool (REQUIRED fort1..., or from_contract),claim_label,claim_nonce_hex?}; verified_l2_call={function_name,args (recommended) or calldata_prefix_hex,calldata_slots?,scoped (default true),private_digests,private_u128s,private_bools,private_merkle_paths,public_bytes32,public_u128s,public_u64s}. Supports $wallet.contractSpendSk, $wallet.hash(...), $wallet.compress(a,b), u128:..., $wallet.poseidon2(...), $wallet.scopedTag:..., $wallet.domainSeparator:..., $wallet.claimCommitment:..., nesting depth 8."},"symbol":{"type":"string","default":"FRC-34"},"label":{"type":"string"},"description":{"type":"string"},"gas_limit":{"type":"integer","default":6000000,"minimum":100000,"maximum":10000000}},"required":["action_type","contract_address","params"]}},{"name":"honeypot_create_deploy_link","description":"Generate a Passkey-gated Honeypot contract deployment link for either a single Fortscan deploy intent (`intent_id: dep_...`) OR a multi-step resumable deploy bundle (`bundle_id: bun_...`).","inputSchema":{"type":"object","properties":{"intent_id":{"type":"string","description":"Single Fortscan deploy intent ID (e.g. 'dep_...')"},"bundle_id":{"type":"string","description":"Multi-step Fortscan deploy bundle ID (e.g. 'bun_...')"}}}},{"name":"honeypot_get_action_status","description":"Check whether the user has authorized & completed a Honeypot action deep link (`act_...`), returning status, tx_hash, tx_hashes, settle_tx_hash, public_inputs, claims, claim_result, shielded_balances, permit_artifact, contract_tags, and Fortscan tx_url.","inputSchema":{"type":"object","properties":{"action_id":{"type":"string","description":"Action intent ID (e.g. 'act_...')"}},"required":["action_id"]}}]}"#;
+pub(crate) const MCP_TOOLS_JSON: &str = r#"{"tools":[{"name":"honeypot_list_accounts","description":"List the user's configured Honeypot accounts (labels, active account ID, Fortitude fort1... & shielded forts3:... receiving addresses, EVM 0x... addresses, configured custom tokens). Strictly read-only — never returns private keys.","inputSchema":{"type":"object","properties":{}}},{"name":"honeypot_get_active_account","description":"Return the currently active Honeypot wallet account and active network (public addresses and label only).","inputSchema":{"type":"object","properties":{}}},{"name":"honeypot_list_networks","description":"List networks configured in Honeypot (Fortitude Mainnet Coming Soon, Fortitude Maranaia Testnet 4314, Ethereum, Base, Sepolia, etc.).","inputSchema":{"type":"object","properties":{}}},{"name":"honeypot_create_scoped_tag_link","description":"Create a 30-minute Passkey-gated link (`https://honeypot.grexie.com/action?id=act_...`) where the user explicitly consents per contract to derive and share their per-contract scoped `tag32` for 1..=12 Bech32m `fort1...` contracts. Poll `honeypot_get_action_status` to retrieve `contract_tags`.","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"contract_addresses":{"type":"array","minItems":1,"maxItems":12,"items":{"type":"string"},"description":"1..=12 Bech32m fort1... contract addresses to derive scoped tags for"},"label":{"type":"string"},"description":{"type":"string"}},"required":["contract_addresses"]}},{"name":"honeypot_create_claim_commitment_link","description":"Create a 30-minute Passkey-gated link (`https://honeypot.grexie.com/action?id=act_...`) to derive a wallet-held claim commitment (`P(0x46545306, domainSep, claimSecret, claimNonce)`) for a Vault or FRC-34 contract before submitting a claim-producing call. Reads `domainSeparator()` on-chain, saves the seed-recoverable claim in the encrypted vault (including optional `from_contract`), and returns `claim_result` with zero secrets exposed.","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"contract_address":{"type":"string","description":"Target Vault or FRC-34 fort1... contract address"},"from_contract":{"type":"string","description":"Optional Bech32m fort1... pool/router/contract that will open the claim (stored for one-click redemption in Honeypot)"},"claim_label":{"type":"string","description":"Human-readable unique label (1..=128 chars) used to derive claimSecret & deterministic nonce locally"},"claim_nonce_hex":{"type":"string","description":"Optional 32-byte hex nonce (if omitted, wallet derives a deterministic seed-recoverable nonce)"},"label":{"type":"string"},"description":{"type":"string"}},"required":["contract_address","claim_label"]}},{"name":"honeypot_create_shielded_balance_link","description":"Create a 30-minute Passkey-gated consent link (per-contract checkboxes defaulting OFF) to read private `frc34`, `fortswap_vault`, or `native_fort` balances (`balance_base_units` + `max_spendable_base_units`) or sufficiency booleans (`mode: \"sufficient\"`). Zero note identifiers are ever disclosed.","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"requests":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["frc34","fortswap_vault","native_fort"]},"contract_address":{"type":"string"},"asset":{"type":"string"},"amount_base_units":{"type":"string"}},"required":["kind"]}},"mode":{"type":"string","enum":["balance","sufficient"],"default":"balance"},"label":{"type":"string"},"description":{"type":"string"}},"required":["requests"]}},{"name":"honeypot_create_send_link","description":"Create a 30-minute Passkey-gated Honeypot deep link (`https://honeypot.grexie.com/action?id=act_...`) so the user can review and sign a native FORT or EVM transfer inside Honeypot.","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"to":{"type":"string","description":"Recipient address (forts3:... ML-KEM-1024 shielded address, fort1..., or 0x... EVM address)"},"amount":{"type":"string","description":"Human-readable decimal native token amount (e.g. '2.5')"},"symbol":{"type":"string","default":"FORT"},"label":{"type":"string"},"memo":{"type":"string"}},"required":["to","amount"]}},{"name":"honeypot_create_contract_call_link","description":"Create a 30-minute Passkey-gated Honeypot deep link (`https://honeypot.grexie.com/action?id=act_...`) for executing any Fortitude FIP-4 smart contract call. Supports `scoped_tag_slots`, `derived_slots` (wallet claim commitments, automatically persisting `from_contract` defaulting to `contract_address`), `payout_slots` (1,813-byte `fip115_sealed` native FORT envelopes), and disclosed `attached_value_base_units`.","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"contract_address":{"type":"string","description":"Target Bech32m fort1... contract address"},"calldata_hex":{"type":"string","description":"FIP-4 4-byte selector + encoded arguments hex (place zero placeholder bytes at offsets listed in scoped_tag_slots/derived_slots/payout_slots)"},"scoped_tag_slots":{"type":"array","items":{"type":"object","properties":{"byte_offset":{"type":"integer","minimum":4},"contract_address":{"type":"string"}},"required":["byte_offset","contract_address"]}},"derived_slots":{"type":"array","items":{"type":"object","properties":{"byte_offset":{"type":"integer","minimum":4},"claim":{"type":"object","properties":{"contract_address":{"type":"string"},"claim_label":{"type":"string"},"claim_nonce_hex":{"type":"string"},"from_contract":{"type":"string","description":"Optional Bech32m fort1... pool/router/contract that opens the claim (defaults to contract_address)"}},"required":["contract_address","claim_label"]},"scoped_tag_contract":{"type":"string"}},"required":["byte_offset"]}},"payout_slots":{"type":"array","items":{"type":"object","properties":{"byte_offset":{"type":"integer","minimum":4},"encoding":{"type":"string","enum":["fip115_sealed"]},"amount_base_units":{"type":"string"},"memo":{"type":"string"}},"required":["byte_offset","encoding","amount_base_units"]}},"label":{"type":"string","description":"Short human-readable action title"},"description":{"type":"string","description":"Detailed explanation shown to the user before Passkey signing"},"gas_limit":{"type":"integer","default":5000000,"minimum":100000,"maximum":10000000,"description":"Gas limit for scoped contract call (default 5,000,000; max 10,000,000)"},"sponsored":{"type":"boolean","default":false,"description":"Set true for Grants DAO or FIP-103 Mode B0 gas-sponsored calls"},"attached_value_base_units":{"type":"string","description":"Optional attached FORT in 10^-18 base units (sent as FIP-115 disclosed value)"}},"required":["contract_address","calldata_hex"]}},{"name":"honeypot_create_permit_link","description":"Create a 30-minute Passkey-gated Honeypot deep link (`https://honeypot.grexie.com/action?id=act_...`) to prove an FRC-2634 Scoped Cross-Contract Permit locally in WASM RAM (binding token, spender, max amount, operation/callbackData, expiry, single-use nullifier, chain ID, and genesis hash) and optionally submit `ScopedPermitFRC20.consumeScopedPermitAndCall(...)` atomically on-chain. Supports `derived_slots`, `payout_slots`, and `scoped_tag_slots` patched into `callback_data_hex` BEFORE computing `operation_hash` (persisting `from_contract` defaulting to `spender_address`).","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"token_address":{"type":"string","description":"Target ScopedPermitFRC20 Bech32m fort1... token contract address"},"spender_address":{"type":"string","description":"Target spender/router/vault Bech32m fort1... contract address"},"max_amount_base_units":{"type":"string","description":"Maximum authorized token base units (positive u128 string)"},"amount_base_units":{"type":"string","description":"Exact token base units to transfer now (optional, defaults to max_amount_base_units)"},"expiry_ms":{"type":"integer","description":"Permit expiry unix timestamp in ms (optional, default +30 min, max +7 days)"},"callback_data_hex":{"type":"string","description":"Optional hex callbackData passed to IFRC20Receiver(spender).onFRC20Received(...)"},"operation_hash_hex":{"type":"string","description":"Optional explicit 32-byte hex operation hash (defaults to Poseidon2(callback_data))"},"derived_slots":{"type":"array","items":{"type":"object","properties":{"byte_offset":{"type":"integer","minimum":0},"claim":{"type":"object","properties":{"contract_address":{"type":"string"},"claim_label":{"type":"string"},"claim_nonce_hex":{"type":"string"},"from_contract":{"type":"string","description":"Optional Bech32m fort1... pool/router/contract that opens the claim (defaults to spender_address)"}},"required":["contract_address","claim_label"]},"scoped_tag_contract":{"type":"string"}},"required":["byte_offset"]},"description":"Optional wallet-derived claim commitment / scoped-tag slots patched into callback_data_hex before computing operation_hash"},"payout_slots":{"type":"array","items":{"type":"object","properties":{"byte_offset":{"type":"integer","minimum":0},"encoding":{"type":"string","enum":["fip115_sealed"]},"amount_base_units":{"type":"string"},"memo":{"type":"string"}},"required":["byte_offset","encoding","amount_base_units"]},"description":"Optional 1,813-byte FIP-115 sealed FORT payout slots patched into callback_data_hex before computing operation_hash"},"scoped_tag_slots":{"type":"array","items":{"type":"object","properties":{"byte_offset":{"type":"integer","minimum":0},"contract_address":{"type":"string"}},"required":["byte_offset","contract_address"]},"description":"Optional per-contract scoped tag slots patched into callback_data_hex before computing operation_hash"},"symbol":{"type":"string","default":"TOKEN"},"label":{"type":"string"},"description":{"type":"string","description":"Human-readable summary of the bound operation shown to the user before signing"},"auto_submit":{"type":"boolean","default":true,"description":"When true, Honeypot proves the permit and broadcasts consumeScopedPermitAndCall(...) directly on-chain"},"gas_limit":{"type":"integer","default":6000000,"minimum":100000,"maximum":10000000}},"required":["token_address","spender_address","max_amount_base_units"]}},{"name":"honeypot_create_shielded_action_link","description":"Create a 30-minute Passkey-gated Honeypot deep link (`https://honeypot.grexie.com/action?id=act_...`) for first-class FRC-34 & FortSwap Vault actions (`frc34_transfer`, `frc34_mint`, `frc34_deposit_to_escrow`, `frc34_claim_from_escrow`, `fortswap_claim_to_vault_note`, `fortswap_vault_withdraw`, `fortswap_redeem_claim`) or ABI-encoded generic Fortscan-verified L2 circuit calls (`verified_l2_call`). Claim redemptions REQUIRE a valid Bech32m `fort1...` `params.from_contract` (for `frc34_claim_from_escrow`) or `params.from_pool` / `params.from_contract` (for `fortswap_redeem_claim` and `fortswap_claim_to_vault_note`). Honeypot cross-checks Fortscan circuits & ABI against live on-chain code_hash and generates the Plonky3 STARK proof strictly in local browser RAM.","inputSchema":{"type":"object","properties":{"chain_id":{"type":"integer","default":4314},"action_type":{"type":"string","enum":["frc34_transfer","frc34_mint","frc34_deposit_to_escrow","frc34_claim_from_escrow","fortswap_claim_to_vault_note","fortswap_vault_withdraw","fortswap_redeem_claim","verified_l2_call"]},"contract_address":{"type":"string","description":"Target Fortscan-verified Bech32m fort1... contract address"},"params":{"type":"object","properties":{"from_contract":{"type":"string","description":"REQUIRED Bech32m fort1... vault/pool/contract that opened the claim (for frc34_claim_from_escrow; also accepted as alias for from_pool on fortswap_redeem_claim / fortswap_claim_to_vault_note)"},"from_pool":{"type":"string","description":"REQUIRED Bech32m fort1... pool/router contract that opened the Vault claim (for fortswap_redeem_claim and fortswap_claim_to_vault_note; also accepted on frc34_claim_from_escrow)"},"claim_label":{"type":"string","description":"Wallet-derived claim label (1..=128 chars)"},"claim_nonce_hex":{"type":"string","description":"Optional 64-hex claim nonce"},"recipient":{"type":"string","description":"Recipient forts3:... ML-KEM-1024 shielded address (for frc34_transfer / frc34_mint)"},"amount_base_units":{"type":"string","description":"Positive u128 integer base units"},"target_contract":{"type":"string","description":"Escrow target fort1... contract (for frc34_deposit_to_escrow)"},"deposit_commitment_hex":{"type":"string","description":"64-hex deposit commitment (for frc34_deposit_to_escrow)"},"asset":{"type":"string","description":"Token fort1... asset address (for fortswap_vault_withdraw)"},"settle_to_wallet":{"type":"boolean","description":"Auto-settle FRC-34 escrow claim after vault withdraw"},"function_name":{"type":"string","description":"Verified circuit function name (for verified_l2_call)"},"args":{"type":"object","description":"ABI-encoded call arguments (for verified_l2_call)"}},"description":"Action params: frc34_mint={amount_base_units?,testnet_minter_seed_hex?,recipient?}; frc34_transfer={recipient,amount_base_units}; frc34_deposit_to_escrow={target_contract,deposit_commitment_hex,amount_base_units}; frc34_claim_from_escrow={from_contract (REQUIRED fort1...),claim_label,claim_nonce_hex?,amount_base_units?}; fortswap_claim_to_vault_note={from_pool (REQUIRED fort1..., or from_contract),claim_label,claim_nonce_hex?}; fortswap_vault_withdraw={asset,amount_base_units,settle_to_wallet?}; fortswap_redeem_claim={from_pool (REQUIRED fort1..., or from_contract),claim_label,claim_nonce_hex?}; verified_l2_call={function_name,args (recommended) or calldata_prefix_hex,calldata_slots?,scoped (default true),private_digests,private_u128s,private_bools,private_merkle_paths,public_bytes32,public_u128s,public_u64s}. Supports $wallet.contractSpendSk, $wallet.hash(...), $wallet.compress(a,b), u128:..., $wallet.poseidon2(...), $wallet.scopedTag:..., $wallet.domainSeparator:..., $wallet.claimCommitment:..., nesting depth 8."},"symbol":{"type":"string","default":"FRC-34"},"label":{"type":"string"},"description":{"type":"string"},"gas_limit":{"type":"integer","default":6000000,"minimum":100000,"maximum":10000000}},"required":["action_type","contract_address","params"]}},{"name":"honeypot_create_deploy_link","description":"Generate a Passkey-gated Honeypot contract deployment link for either a single Fortscan deploy intent (`intent_id: dep_...`) OR a multi-step resumable deploy bundle (`bundle_id: bun_...`).","inputSchema":{"type":"object","properties":{"intent_id":{"type":"string","description":"Single Fortscan deploy intent ID (e.g. 'dep_...')"},"bundle_id":{"type":"string","description":"Multi-step Fortscan deploy bundle ID (e.g. 'bun_...')"}}}},{"name":"honeypot_get_action_status","description":"Check whether the user has authorized & completed a Honeypot action deep link (`act_...`), returning status, tx_hash, tx_hashes, settle_tx_hash, public_inputs, claims, claim_result, shielded_balances, permit_artifact, contract_tags, and Fortscan tx_url.","inputSchema":{"type":"object","properties":{"action_id":{"type":"string","description":"Action intent ID (e.g. 'act_...')"}},"required":["action_id"]}}]}"#;

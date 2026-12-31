@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { CheckCircle2, Fingerprint, Lock, ShieldCheck } from "lucide-react";
+import { Fingerprint, Lock, ShieldCheck } from "lucide-react";
 import type { DerivedWalletAccount } from "../crypto/bip";
 import { getFortShieldedAddressString } from "../crypto/fortitude";
 import type { VaultPayload } from "../crypto/passkey";
@@ -14,7 +14,7 @@ export interface McpAuthorizePanelProps {
   derivedAccounts: DerivedWalletAccount[];
   activeNetwork: NetworkConfig;
   onAuthorizeAction: (actionLabel: string) => Promise<void>;
-  onMcpLinked?: () => Promise<void>;
+  onMcpLinked?: (sharedAccountIds: string[]) => Promise<void>;
   onLock: () => void;
   children?: React.ReactNode;
 }
@@ -24,9 +24,29 @@ export async function buildPublicMcpProfile(params: {
   activeAccount: DerivedWalletAccount | null;
   derivedAccounts: DerivedWalletAccount[];
   activeNetwork: NetworkConfig;
+  /** Explicit per-account opt-in IDs (`PRIVACY-004`). Defaults strictly to `[activeAccount.id]` only. */
+  sharedAccountIds?: string[];
 }) {
+  const defaultId = params.activeAccount?.id ?? params.payload.activeAccountId;
+  const optedInSet = new Set(
+    params.sharedAccountIds && params.sharedAccountIds.length > 0
+      ? params.sharedAccountIds
+      : params.payload.mcpSharedAccountIds && params.payload.mcpSharedAccountIds.length > 0
+        ? params.payload.mcpSharedAccountIds
+        : defaultId
+          ? [defaultId]
+          : []
+  );
+  const filteredAccounts = params.derivedAccounts.filter((a) => optedInSet.has(a.id));
+  const accountsToShare =
+    filteredAccounts.length > 0
+      ? filteredAccounts
+      : params.activeAccount
+        ? [params.activeAccount]
+        : params.derivedAccounts.slice(0, 1);
+
   const accounts = await Promise.all(
-    params.derivedAccounts.map(async (a) => {
+    accountsToShare.map(async (a) => {
       let shieldedAddress: string | undefined;
       if (a.fortitude) {
         try {
@@ -85,6 +105,24 @@ export const McpAuthorizePanel: React.FC<McpAuthorizePanelProps> = ({
   const state = qs.get("state") || "";
   const codeChallenge = qs.get("code_challenge") || "";
   const codeChallengeMethod = qs.get("code_challenge_method") || "S256";
+  const requestedScopeTokens = useMemo(() => {
+    const raw = (qs.get("scope") || "accounts:read actions:link").trim();
+    return new Set(raw.split(/\s+/).filter(Boolean));
+  }, [qs]);
+
+  const [grantActionsLink, setGrantActionsLink] = useState(
+    () => requestedScopeTokens.has("actions:link") || !qs.get("scope")
+  );
+  const [sharedAccountIds, setSharedAccountIds] = useState<string[]>(() => {
+    const activeId = activeAccount?.id ?? payload?.activeAccountId;
+    return activeId ? [activeId] : [];
+  });
+  useEffect(() => {
+    const activeId = activeAccount?.id ?? payload?.activeAccountId;
+    if (activeId && sharedAccountIds.length === 0) {
+      setSharedAccountIds([activeId]);
+    }
+  }, [activeAccount?.id, payload?.activeAccountId, sharedAccountIds.length]);
 
   const [clientName, setClientName] = useState("MCP Client");
   const [clientLookup, setClientLookup] = useState<"loading" | "found" | "not_found">(
@@ -134,12 +172,22 @@ export const McpAuthorizePanel: React.FC<McpAuthorizePanelProps> = ({
     setBusy(true);
     setError(null);
     try {
-      await onAuthorizeAction(`Authorize MCP client "${clientName}" (read-only public profile)`);
+      const grantedScope = grantActionsLink ? "accounts:read actions:link" : "accounts:read";
+      const finalSharedIds =
+        sharedAccountIds.length > 0
+          ? sharedAccountIds
+          : activeAccount?.id
+            ? [activeAccount.id]
+            : [];
+      await onAuthorizeAction(
+        `Authorize MCP client "${clientName}" (${grantedScope}, ${finalSharedIds.length} account(s))`
+      );
       const publicProfile = await buildPublicMcpProfile({
         payload,
         activeAccount,
         derivedAccounts,
         activeNetwork,
+        sharedAccountIds: finalSharedIds,
       });
       const res = await fetch("/oauth/approve", {
         method: "POST",
@@ -152,6 +200,7 @@ export const McpAuthorizePanel: React.FC<McpAuthorizePanelProps> = ({
           state,
           code_challenge: codeChallenge,
           code_challenge_method: codeChallengeMethod,
+          scope: grantedScope,
           publicProfile,
         }),
       });
@@ -159,9 +208,9 @@ export const McpAuthorizePanel: React.FC<McpAuthorizePanelProps> = ({
       if (!res.ok || !data?.redirect_to) {
         throw new Error(data?.error || `OAuth approval failed (HTTP ${res.status})`);
       }
-      // Persist MCP opt-in strictly inside THIS vault's encrypted payload (`WALLET-015`)
+      // Persist MCP opt-in strictly inside THIS vault's encrypted payload (`WALLET-015`, `PRIVACY-004`)
       if (onMcpLinked) {
-        await onMcpLinked();
+        await onMcpLinked(finalSharedIds);
       }
       window.location.assign(data.redirect_to);
     } catch (err: any) {
@@ -189,7 +238,7 @@ export const McpAuthorizePanel: React.FC<McpAuthorizePanelProps> = ({
       </header>
 
       <main className="hp-main">
-        <div className="hp-wallet-card" style={{ padding: 22 }}>
+        <div className="hp-wallet-card ph-no-capture" data-pii="true" style={{ padding: 22 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: "1.05rem" }}>
               <ShieldCheck size={18} color="#9340ff" />
@@ -213,23 +262,66 @@ export const McpAuthorizePanel: React.FC<McpAuthorizePanelProps> = ({
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div className="hp-alert">
-                <strong>Read-Only Account Lookup + Deep-Link Deferral.</strong>{" "}
-                <strong>{clientName}</strong> will only see your public account labels and
-                receiving addresses ({derivedAccounts.length} configured account
-                {derivedAccounts.length === 1 ? "" : "s"}). Private keys, viewing keys, and spend
+                <strong>Privacy-Minimized Public Account Sync.</strong>{" "}
+                By default only your active account&apos;s public label and addresses are shared
+                with <strong>{clientName}</strong> ({sharedAccountIds.length} of{" "}
+                {derivedAccounts.length} accounts selected). Private keys, viewing keys, and spend
                 keys <strong>never</strong> leave Honeypot; every destructive action redirects back
                 to Honeypot for your Passkey confirmation.
               </div>
 
               <div className="hp-card-box" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <div style={{ fontWeight: 650, fontSize: "0.84rem" }}>Shared Public Capabilities</div>
-                <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "0.8rem" }}>
-                  <CheckCircle2 size={14} color="var(--success)" />
-                  Look up configured account labels, <code>fort1...</code>, <code>forts3:...</code> &amp; <code>0x...</code> addresses
+                <div style={{ fontWeight: 650, fontSize: "0.84rem" }}>Requested OAuth Scopes</div>
+                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "0.8rem" }}>
+                  <input type="checkbox" checked readOnly />
+                  <span>
+                    <code>accounts:read</code> — Look up approved public account labels, <code>fort1...</code>,{" "}
+                    <code>forts3:...</code> &amp; <code>0x...</code> addresses
+                  </span>
+                </label>
+                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "0.8rem", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={grantActionsLink}
+                    onChange={(e) => setGrantActionsLink(e.target.checked)}
+                  />
+                  <span>
+                    <code>actions:link</code> — Create Passkey-gated Honeypot deep links for transfers,
+                    contract calls &amp; deploys
+                  </span>
+                </label>
+                <div style={{ fontWeight: 650, fontSize: "0.82rem", marginTop: 6 }}>
+                  Accounts to Share (Active Only by Default)
                 </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "0.8rem" }}>
-                  <CheckCircle2 size={14} color="var(--success)" />
-                  Create Passkey-gated Honeypot deep links for transfers, contract calls &amp; deploys
+                <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 140, overflowY: "auto" }}>
+                  {derivedAccounts.map((acc) => {
+                    const checked = sharedAccountIds.includes(acc.id);
+                    const isActive = acc.id === activeAccount?.id;
+                    return (
+                      <label
+                        key={acc.id}
+                        style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "0.78rem", cursor: "pointer" }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            if (e.target.checked) {
+                              setSharedAccountIds((prev) =>
+                                prev.includes(acc.id) ? prev : [...prev, acc.id]
+                              );
+                            } else if (sharedAccountIds.length > 1) {
+                              setSharedAccountIds((prev) => prev.filter((x) => x !== acc.id));
+                            }
+                          }}
+                        />
+                        <span>
+                          {acc.label}
+                          {isActive ? " (Active)" : ""}
+                        </span>
+                      </label>
+                    );
+                  })}
                 </div>
                 <div className="hp-muted hp-mono" style={{ fontSize: "0.71rem", marginTop: 4, wordBreak: "break-all" }}>
                   Callback: {redirectUri}

@@ -269,20 +269,24 @@ export function decryptShieldedNoteViewingOnly(
     let matchedV4 = false;
     if (chainId !== undefined && note.commitmentHex) {
       const cmBytes = hexToBytes(cleanHex(note.commitmentHex));
-      if (cmBytes.length === 32) {
-        const cid = u64le(chainId);
-        etagInput = concatBytes(ETAG_DOMAIN_V4, algByte, sharedSecret, cid, cmBytes, kemCt);
-        const expectedEtag4 = sha3_256(etagInput).subarray(0, 4);
-        if (constantTimeEqual(expectedEtag4, epTag)) {
-          macInput = concatBytes(MAC_DOMAIN_V4, algByte, sharedSecret, cid, cmBytes, kemCt, ct);
-          const expectedMac4 = sha3_256(macInput);
-          if (constantTimeEqual(expectedMac4, mac)) {
-            ksInput = concatBytes(ENC_KEY_DOMAIN_V4, algByte, sharedSecret, cid, cmBytes, kemCt);
-            ks = shake256(ksInput, { dkLen: FIXED_NOTE_PLAINTEXT_LEN });
-            matchedV4 = true;
-          }
-        }
+      if (cmBytes.length !== 32) {
+        return { outputIndex: note.outputIndex, matched: false };
       }
+      const cid = u64le(chainId);
+      etagInput = concatBytes(ETAG_DOMAIN_V4, algByte, sharedSecret, cid, cmBytes, kemCt);
+      const expectedEtag4 = sha3_256(etagInput).subarray(0, 4);
+      if (!constantTimeEqual(expectedEtag4, epTag)) {
+        // Fail closed on v4 AEAD when chainId + commitmentHex are provided (`INTERCHAIN-003`): never fall back to v3!
+        return { outputIndex: note.outputIndex, matched: false };
+      }
+      macInput = concatBytes(MAC_DOMAIN_V4, algByte, sharedSecret, cid, cmBytes, kemCt, ct);
+      const expectedMac4 = sha3_256(macInput);
+      if (!constantTimeEqual(expectedMac4, mac)) {
+        return { outputIndex: note.outputIndex, matched: false };
+      }
+      ksInput = concatBytes(ENC_KEY_DOMAIN_V4, algByte, sharedSecret, cid, cmBytes, kemCt);
+      ks = shake256(ksInput, { dkLen: FIXED_NOTE_PLAINTEXT_LEN });
+      matchedV4 = true;
     }
 
     if (!matchedV4) {
@@ -393,24 +397,25 @@ function decryptSingleNoteForAuditInternal(
     let matchedV4 = false;
     if (chainId !== undefined && note.commitmentHex) {
       const cmBytes = hexToBytes(cleanHex(note.commitmentHex));
-      if (cmBytes.length === 32) {
-        const cid = u64le(chainId);
-        const expectedEtag4 = sha3_256(
-          concatBytes(ETAG_DOMAIN_V4, algByte, sharedSecret, cid, cmBytes, kemCt)
-        ).subarray(0, 4);
-        if (
-          constantTimeEqual(expectedEtag4, epTag) &&
-          constantTimeEqual(
-            sha3_256(concatBytes(MAC_DOMAIN_V4, algByte, sharedSecret, cid, cmBytes, kemCt, ct)),
-            mac
-          )
-        ) {
-          ks = shake256(concatBytes(ENC_KEY_DOMAIN_V4, algByte, sharedSecret, cid, cmBytes, kemCt), {
-            dkLen: FIXED_NOTE_PLAINTEXT_LEN,
-          });
-          matchedV4 = true;
-        }
+      if (cmBytes.length !== 32) return null;
+      const cid = u64le(chainId);
+      const expectedEtag4 = sha3_256(
+        concatBytes(ETAG_DOMAIN_V4, algByte, sharedSecret, cid, cmBytes, kemCt)
+      ).subarray(0, 4);
+      if (
+        !constantTimeEqual(expectedEtag4, epTag) ||
+        !constantTimeEqual(
+          sha3_256(concatBytes(MAC_DOMAIN_V4, algByte, sharedSecret, cid, cmBytes, kemCt, ct)),
+          mac
+        )
+      ) {
+        // Fail closed on v4 AEAD (`INTERCHAIN-003`): never downgrade to v3 when chainId + commitment are bound!
+        return null;
       }
+      ks = shake256(concatBytes(ENC_KEY_DOMAIN_V4, algByte, sharedSecret, cid, cmBytes, kemCt), {
+        dkLen: FIXED_NOTE_PLAINTEXT_LEN,
+      });
+      matchedV4 = true;
     }
     if (!matchedV4) {
       const expectedEtag = sha3_256(concatBytes(ETAG_DOMAIN_V3, algByte, sharedSecret, kemCt)).subarray(0, 4);
@@ -450,7 +455,8 @@ function decryptSingleNoteForAuditInternal(
  *   AND authenticates the locally computed Merkle path against `verifiedNoteRoot`!
  */
 export async function verifyAndBuildAuditReceipt(args: {
-  account: FortitudeAccount;
+  account: Pick<FortitudeAccount, "viewingDk"> & { spendKey?: Uint8Array; spendPk?: Uint8Array };
+  spendPk?: Uint8Array;
   chainId: number;
   txHash: string;
   blockHeight: number;
@@ -467,9 +473,19 @@ export async function verifyAndBuildAuditReceipt(args: {
   const blindingBytes = hexToBytes(opened.blindingHex);
   const assetIdBytes = hexToBytes(opened.assetIdHex);
   let spendPk: Uint8Array | null = null;
+  let derivedSpendPk = false;
   let stealthPkHash: Uint8Array | null = null;
   try {
-    spendPk = zkDeriveSpendPk(args.account.spendKey);
+    if (args.spendPk && args.spendPk.length === 32) {
+      spendPk = args.spendPk;
+    } else if (args.account.spendPk && args.account.spendPk.length === 32) {
+      spendPk = args.account.spendPk;
+    } else if (args.account.spendKey && args.account.spendKey.length === 32) {
+      spendPk = zkDeriveSpendPk(args.account.spendKey);
+      derivedSpendPk = true;
+    } else {
+      throw new Error("Audit receipt verification requires pre-derived spendPk or spendKey.");
+    }
     stealthPkHash = zkDeriveStealthPkHash(spendPk, opened.sharedSecret, blindingBytes);
     const computedCommitment = zkNoteCommitment(
       BigInt(opened.valueBaseUnits),
@@ -528,7 +544,7 @@ export async function verifyAndBuildAuditReceipt(args: {
   } finally {
     opened.sharedSecret.fill(0);
     blindingBytes.fill(0);
-    if (spendPk) spendPk.fill(0);
+    if (spendPk && derivedSpendPk) spendPk.fill(0);
     if (stealthPkHash) stealthPkHash.fill(0);
   }
 }
@@ -695,8 +711,8 @@ export async function decryptShieldedContractActivity(args: {
     if (args.scope?.maxBlockHeight !== undefined && h > args.scope.maxBlockHeight) continue;
     try {
       const raw = hexToBytes(cleanHex(log.dataHex));
-      // Search for `F34\x01` envelope magic inside log data
-      for (let off = 0; off + 1268 <= raw.length; off++) {
+      // Search for `F34\x01` envelope magic inside log data (1,748 B ML-KEM-1024 FRC-34 envelopes — `PQ-003`)
+      for (let off = 0; off + 1748 <= raw.length; off++) {
         if (
           raw[off] === 0x46 &&
           raw[off + 1] === 0x33 &&

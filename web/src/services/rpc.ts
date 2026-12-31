@@ -88,12 +88,27 @@ export async function evmRpcCall<T = any>(
   try {
     data = JSON.parse(text);
   } catch {
+    console.error("[honeypot:rpc] evmRpcCall parse failed", {
+      code: "PARSE_ERROR",
+      status: res.status,
+      reason: method,
+    });
     throw new Error(sanitizeHttpError(`${network.shortName} RPC`, res.status, text));
   }
   if (!res.ok) {
+    console.error("[honeypot:rpc] evmRpcCall failed", {
+      code: "HTTP_ERROR",
+      status: res.status,
+      reason: data?.error || data?.message || method,
+    });
     throw new Error(data?.error || data?.message || `${network.shortName} RPC HTTP ${res.status}`);
   }
   if (data?.error) {
+    console.error("[honeypot:rpc] evmRpcCall jsonrpc error", {
+      code: data.error.code ?? "JSONRPC_ERROR",
+      status: res.status,
+      reason: data.error.message || method,
+    });
     throw new Error(data.error.message || JSON.stringify(data.error));
   }
   return data.result as T;
@@ -273,6 +288,11 @@ export async function fortitudeApi<T = any>(
       const status = Number(err?.status ?? 0);
       // Fail fast on deterministic client/policy/payload-size errors instead of retrying
       if (status === 400 || status === 401 || status === 403 || status === 405 || status === 413) {
+        console.error("[honeypot:rpc] fortitudeApi rejected", {
+          code: "HTTP_CLIENT_ERROR",
+          status,
+          reason: lastErr.message,
+        });
         throw lastErr;
       }
       if (attempt + 1 < maxAttempts) {
@@ -281,6 +301,11 @@ export async function fortitudeApi<T = any>(
       }
     }
   }
+  console.error("[honeypot:rpc] fortitudeApi failed", {
+    code: "RPC_UNAVAILABLE",
+    status: Number((lastErr as any)?.status ?? 0),
+    reason: lastErr?.message || "Fortitude RPC request failed",
+  });
   throw lastErr ?? new Error("Fortitude RPC request failed");
 }
 
@@ -304,27 +329,6 @@ export async function listFortitudeNotes(
   limit = 200
 ): Promise<ShieldedNoteRecord[]> {
   return fortitudeApi<ShieldedNoteRecord[]>(network, `/notes?from=${from}&limit=${limit}`);
-}
-
-export async function getFortitudeNoteMerklePath(
-  network: NetworkConfig,
-  leafIndex: number
-): Promise<{ height?: number; note_root: string; path: NoteMerklePath }> {
-  return fortitudeApi<{ height?: number; note_root: string; path: NoteMerklePath }>(
-    network,
-    `/note-path/${leafIndex}`
-  );
-}
-
-export async function isFortitudeNullifierSpent(
-  network: NetworkConfig,
-  nullifierHex: string
-): Promise<boolean> {
-  const res = await fortitudeApi<{ spent: boolean }>(
-    network,
-    `/nullifier/${encodeURIComponent(nullifierHex.replace(/^0x/i, ""))}`
-  );
-  return Boolean(res?.spent);
 }
 
 interface CompactShieldedNoteRecord {
@@ -1206,6 +1210,11 @@ export async function submitFortitudeTx(
     return res;
   } catch (err: any) {
     const msg = String(err?.message ?? err ?? "");
+    console.error("[honeypot:rpc] submitFortitudeTx failed", {
+      code: Number(err?.status ?? 0) || "TX_SUBMIT_ERROR",
+      status: Number(err?.status ?? 0),
+      reason: msg,
+    });
     if (/double-spend|nullifier already spent/i.test(msg)) {
       await resetCachedPublicNullifiers(network.chainId, network.genesisHash).catch(() => {});
     }
@@ -1314,14 +1323,18 @@ export async function fetchAllTokenBalances(
   };
 
   if (network.kind === "fortitude") {
-    // Decouple shielded sync (native/FRC-34) from per-contract callerTag queries and stagger
-    // public contract reads with randomized jitter to reduce RPC burst correlation (`WALLET-014`).
+    // Decouple shielded sync (native/FRC-34) from per-contract callerTag queries, randomize
+    // query order, and interleave randomized decoy/jitter delays (`PRIVACY-001`, `WALLET-014`).
     const shieldedTokens = tokens.filter((t) => t.kind === "native" || t.kind === "frc34");
-    const publicTokens = tokens.filter((t) => t.kind !== "native" && t.kind !== "frc34");
+    const publicTokens = [...tokens.filter((t) => t.kind !== "native" && t.kind !== "frc34")];
+    for (let i = publicTokens.length - 1; i > 0; i--) {
+      const rand = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1);
+      [publicTokens[i], publicTokens[rand]] = [publicTokens[rand], publicTokens[i]];
+    }
     await Promise.all(shieldedTokens.map(fetchOne));
     for (let i = 0; i < publicTokens.length; i++) {
       if (i > 0) {
-        const jitterMs = 40 + (crypto.getRandomValues(new Uint8Array(1))[0] % 110);
+        const jitterMs = 45 + (crypto.getRandomValues(new Uint8Array(1))[0] % 125);
         await new Promise((r) => setTimeout(r, jitterMs));
       }
       await fetchOne(publicTokens[i]);

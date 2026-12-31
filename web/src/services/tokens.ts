@@ -161,42 +161,53 @@ export function toProxiedIconSrc(rawUrl: string): string {
   return "";
 }
 
+const BUNDLED_NATIVE_ICONS: Readonly<Record<string, string>> = {
+  FORT: "/logo.png",
+};
+
 /**
- * Returns ordered candidate same-origin/data icon URLs for any native, ERC-20, or FRC-20 token.
- * Uses TrustWallet Assets + SmolDapp TokenAssets public repositories for ERC-20 tokens, and
- * contract `iconUrl()` for FRC-20 tokens.
+ * Returns privacy-preserving cached/bundled same-origin/data icon candidates first (`PRIVACY-001`),
+ * only querying remote proxy assets when explicitly allowed (`opts?.allowRemoteProxy === true`).
  */
 export function getTokenIconCandidates(
   token: TokenConfig,
   chainId: number,
-  resolvedFrc20IconUrl?: string | null
+  resolvedFrc20IconUrl?: string | null,
+  opts?: { allowRemoteProxy?: boolean }
 ): string[] {
   const rawUrls: string[] = [];
 
+  if (token.kind === "native") {
+    const localNative = BUNDLED_NATIVE_ICONS[token.symbol.toUpperCase()];
+    if (localNative) rawUrls.push(localNative);
+  }
   if (resolvedFrc20IconUrl) {
     rawUrls.push(resolvedFrc20IconUrl);
   }
-  if (token.iconUrl) {
+  if (opts?.allowRemoteProxy) {
+    if (token.iconUrl) {
+      rawUrls.push(token.iconUrl);
+    }
+    if (token.kind === "erc20" && token.address.startsWith("0x")) {
+      const slug = CHAIN_KEY_TO_TW_SLUG[token.chainKey] ?? CHAIN_ID_TO_TW_SLUG[chainId];
+      let checksummed = token.address;
+      try {
+        checksummed = getAddress(token.address);
+      } catch {
+        // keep raw address
+      }
+      if (slug) {
+        rawUrls.push(`${TW_BASE}/${slug}/assets/${checksummed}/logo.png`);
+      }
+      rawUrls.push(`${SMOLDAPP_BASE}/${chainId}/${token.address.toLowerCase()}/logo-128.png`);
+    } else if (token.kind === "native") {
+      const slug = CHAIN_KEY_TO_TW_SLUG[token.chainKey] ?? CHAIN_ID_TO_TW_SLUG[chainId];
+      if (slug && rawUrls.length === 0) {
+        rawUrls.push(`${TW_BASE}/${slug}/info/logo.png`);
+      }
+    }
+  } else if (token.iconUrl && token.iconUrl.startsWith("/")) {
     rawUrls.push(token.iconUrl);
-  }
-
-  if (token.kind === "erc20" && token.address.startsWith("0x")) {
-    const slug = CHAIN_KEY_TO_TW_SLUG[token.chainKey] ?? CHAIN_ID_TO_TW_SLUG[chainId];
-    let checksummed = token.address;
-    try {
-      checksummed = getAddress(token.address);
-    } catch {
-      // keep raw address
-    }
-    if (slug) {
-      rawUrls.push(`${TW_BASE}/${slug}/assets/${checksummed}/logo.png`);
-    }
-    rawUrls.push(`${SMOLDAPP_BASE}/${chainId}/${token.address.toLowerCase()}/logo-128.png`);
-  } else if (token.kind === "native") {
-    const slug = CHAIN_KEY_TO_TW_SLUG[token.chainKey] ?? CHAIN_ID_TO_TW_SLUG[chainId];
-    if (slug && rawUrls.length === 0) {
-      rawUrls.push(`${TW_BASE}/${slug}/info/logo.png`);
-    }
   }
 
   const out: string[] = [];
