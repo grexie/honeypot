@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import type { NetworkConfig } from "../services/networks";
 import { getTokenIconCandidates, type TokenConfig } from "../services/tokens";
 
@@ -17,6 +17,10 @@ export const TokenIcon: React.FC<TokenIconProps> = ({ token, network, size = 38 
     () => getTokenIconCandidates(token, network.chainId, null, { allowRemoteProxy: false }),
     [token, network.chainId]
   );
+
+  useEffect(() => {
+    setCandidateIdx(0);
+  }, [token.chainKey, token.address, token.symbol]);
 
   const src = candidates[candidateIdx];
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 
 const compiledDir = process.env.HP_WC_TEST_DIR;
@@ -24,7 +25,7 @@ const {
 } = wcGuard;
 const { DEFAULT_NETWORKS } = networks;
 const { deriveTopicFromKeyHex, parseWcUri } = wcCrypto;
-const { toProxiedIconSrc } = tokens;
+const { DEFAULT_TOKENS, getTokenIconCandidates, toProxiedIconSrc } = tokens;
 const { isAllowedLifiRouter } = swapBridge;
 const { hexToBytes } = bip;
 
@@ -306,16 +307,63 @@ test("[v0.5.2 HP-06 + HP-10 + HP-11] LI.FI router allowlist, strict hexToBytes, 
   assert.throws(() => hexToBytes("0x12gg"), /Invalid hex/);
   assert.deepEqual(hexToBytes("0x0aFF"), new Uint8Array([0x0a, 0xff]));
 
-  // HP-11: toProxiedIconSrc blocks SVG data URIs, //, and /api/
+  // HP-11: toProxiedIconSrc blocks SVG data URIs, //, .., and /api/
   assert.equal(toProxiedIconSrc("data:image/svg+xml;base64,PHN2Zz4="), "");
   assert.equal(toProxiedIconSrc("//evil.example/a.png"), "");
+  assert.equal(toProxiedIconSrc("/tokens/../logo.png"), "");
   assert.equal(toProxiedIconSrc("/api/vault/get"), "");
   assert.equal(toProxiedIconSrc("/logo.png"), "/logo.png");
+  assert.equal(toProxiedIconSrc("/tokens/fort.png"), "/tokens/fort.png");
   assert.equal(toProxiedIconSrc("data:image/png;base64,iVBORw0KGgo="), "data:image/png;base64,iVBORw0KGgo=");
   assert.equal(
     toProxiedIconSrc("https://grexie.com/brands/fortitude.png"),
     "/api/icon?url=https%3A%2F%2Fgrexie.com%2Fbrands%2Ffortitude.png"
   );
+});
+
+test("bundled token icons resolve locally for FORT and all curated EVM tokens without remote proxy leakage", () => {
+  const publicDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../public");
+
+  // FORT uses the Fortitude logo (/tokens/fort.png), never Honeypot's /logo.png
+  for (const chainKey of ["fortitude-testnet", "fortitude-mainnet"]) {
+    const fort = DEFAULT_TOKENS.find((t) => t.chainKey === chainKey && t.kind === "native");
+    assert.ok(fort, `${chainKey} native FORT must exist in DEFAULT_TOKENS`);
+    const candidates = getTokenIconCandidates(fort, chainKey === "fortitude-mainnet" ? 4134 : 4314, null, {
+      allowRemoteProxy: false,
+    });
+    assert.deepEqual(candidates, ["/tokens/fort.png"]);
+  }
+
+  // Every curated native and ERC-20 token must have a local bundled PNG on disk and never emit /api/icon
+  for (const tok of DEFAULT_TOKENS) {
+    if (tok.kind === "frc20" || tok.kind === "reputation") continue;
+    const net = DEFAULT_NETWORKS.find((n) => n.key === tok.chainKey);
+    assert.ok(net, `network ${tok.chainKey} must exist`);
+    const candidates = getTokenIconCandidates(tok, net.chainId, null, { allowRemoteProxy: false });
+    assert.ok(candidates.length >= 1, `${tok.chainKey}:${tok.symbol} must resolve a bundled icon`);
+    for (const c of candidates) {
+      assert.match(c, /^\/tokens\/[a-z0-9._-]+\.png$/, `unexpected icon path ${c} for ${tok.chainKey}:${tok.symbol}`);
+      assert.ok(fs.existsSync(path.join(publicDir, c.slice(1))), `missing bundled asset ${c}`);
+    }
+  }
+
+  // PRIVACY-001: unknown user-imported tokens never trigger /api/icon when allowRemoteProxy is false
+  const customCandidates = getTokenIconCandidates(
+    {
+      chainKey: "eth-mainnet",
+      address: "0x000000000000000000000000000000000000dEaD",
+      symbol: "CUSTOM",
+      name: "Custom Token",
+      decimals: 18,
+      kind: "erc20",
+      color: "#d99326",
+      iconUrl: "https://evil.example/custom.png",
+    },
+    1,
+    null,
+    { allowRemoteProxy: false }
+  );
+  assert.deepEqual(customCandidates, []);
 });
 
 test("[FIP-103] validateFortSignTransactionRequest strictly validates sponsored & sponsor_url", () => {

@@ -60,44 +60,66 @@ const CHAIN_ID_TO_TW_SLUG: Record<number, string> = {
 
 export const DEFAULT_TOKENS: TokenConfig[] = [
   // Ethereum Mainnet
-  { chainKey: "eth-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "ETH", name: "Ether", decimals: 18, kind: "native", llamaPriceKey: "coingecko:ethereum", color: "#627eea", iconUrl: `${TW_BASE}/ethereum/info/logo.png` },
-  { chainKey: "eth-mainnet", address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", symbol: "USDC", name: "USD Coin", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca" },
-  { chainKey: "eth-mainnet", address: "0xdAC17F958D2ee523a2206206994597C13D831ec7", symbol: "USDT", name: "Tether USD", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:tether", color: "#26a17b" },
-  { chainKey: "eth-mainnet", address: "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599", symbol: "WBTC", name: "Wrapped BTC", decimals: 8, kind: "erc20", llamaPriceKey: "coingecko:wrapped-bitcoin", color: "#f7931a" },
-  { chainKey: "eth-mainnet", address: "0x6B175474E89094C44Da98b954EedeAC495271d0F", symbol: "DAI", name: "Dai Stablecoin", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:dai", color: "#f5ac37" },
+  { chainKey: "eth-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "ETH", name: "Ether", decimals: 18, kind: "native", llamaPriceKey: "coingecko:ethereum", color: "#627eea", iconUrl: "/tokens/eth.png" },
+  { chainKey: "eth-mainnet", address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", symbol: "USDC", name: "USD Coin", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca", iconUrl: "/tokens/usdc.png" },
+  { chainKey: "eth-mainnet", address: "0xdAC17F958D2ee523a2206206994597C13D831ec7", symbol: "USDT", name: "Tether USD", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:tether", color: "#26a17b", iconUrl: "/tokens/usdt.png" },
+  { chainKey: "eth-mainnet", address: "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599", symbol: "WBTC", name: "Wrapped BTC", decimals: 8, kind: "erc20", llamaPriceKey: "coingecko:wrapped-bitcoin", color: "#f7931a", iconUrl: "/tokens/wbtc.png" },
+  { chainKey: "eth-mainnet", address: "0x6B175474E89094C44Da98b954EedeAC495271d0F", symbol: "DAI", name: "Dai Stablecoin", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:dai", color: "#f5ac37", iconUrl: "/tokens/dai.png" },
 
   // Base
-  { chainKey: "base-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "ETH", name: "Ether", decimals: 18, kind: "native", llamaPriceKey: "coingecko:ethereum", color: "#0052ff", iconUrl: `${TW_BASE}/ethereum/info/logo.png` },
-  { chainKey: "base-mainnet", address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", symbol: "USDC", name: "USD Coin", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca" },
-  { chainKey: "base-mainnet", address: "0x4200000000000000000000000000000000000006", symbol: "WETH", name: "Wrapped Ether", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:weth", color: "#627eea" },
-  { chainKey: "base-mainnet", address: "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf", symbol: "cbBTC", name: "Coinbase Wrapped BTC", decimals: 8, kind: "erc20", llamaPriceKey: "coingecko:coinbase-wrapped-btc", color: "#f7931a" },
+  { chainKey: "base-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "ETH", name: "Ether", decimals: 18, kind: "native", llamaPriceKey: "coingecko:ethereum", color: "#0052ff", iconUrl: "/tokens/eth.png" },
+  { chainKey: "base-mainnet", address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", symbol: "USDC", name: "USD Coin", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca", iconUrl: "/tokens/usdc.png" },
+  { chainKey: "base-mainnet", address: "0x4200000000000000000000000000000000000006", symbol: "WETH", name: "Wrapped Ether", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:weth", color: "#627eea", iconUrl: "/tokens/weth.png" },
+  { chainKey: "base-mainnet", address: "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf", symbol: "cbBTC", name: "Coinbase Wrapped BTC", decimals: 8, kind: "erc20", llamaPriceKey: "coingecko:coinbase-wrapped-btc", color: "#f7931a", iconUrl: "/tokens/cbbtc.png" },
 
   // BSC
-  { chainKey: "bsc-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "BNB", name: "BNB", decimals: 18, kind: "native", llamaPriceKey: "coingecko:binancecoin", color: "#f0b90b", iconUrl: `${TW_BASE}/smartchain/info/logo.png` },
-  { chainKey: "bsc-mainnet", address: "0x55d398326f99059fF775485246999027B3197955", symbol: "USDT", name: "Tether USD", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:tether", color: "#26a17b" },
-  { chainKey: "bsc-mainnet", address: "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", symbol: "USDC", name: "USD Coin", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca" },
-  { chainKey: "bsc-mainnet", address: "0x2170Ed0880ac9A755fd29B2688956BD959F933F8", symbol: "ETH", name: "Binance-Peg ETH", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:ethereum", color: "#627eea" },
+  { chainKey: "bsc-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "BNB", name: "BNB", decimals: 18, kind: "native", llamaPriceKey: "coingecko:binancecoin", color: "#f0b90b", iconUrl: "/tokens/bnb.png" },
+  { chainKey: "bsc-mainnet", address: "0x55d398326f99059fF775485246999027B3197955", symbol: "USDT", name: "Tether USD", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:tether", color: "#26a17b", iconUrl: "/tokens/usdt.png" },
+  { chainKey: "bsc-mainnet", address: "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", symbol: "USDC", name: "USD Coin", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca", iconUrl: "/tokens/usdc.png" },
+  { chainKey: "bsc-mainnet", address: "0x2170Ed0880ac9A755fd29B2688956BD959F933F8", symbol: "ETH", name: "Binance-Peg ETH", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:ethereum", color: "#627eea", iconUrl: "/tokens/eth.png" },
 
   // Polygon
-  { chainKey: "polygon-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "POL", name: "POL (ex-MATIC)", decimals: 18, kind: "native", llamaPriceKey: "coingecko:polygon-ecosystem-token", color: "#8247e5", iconUrl: `${TW_BASE}/polygon/info/logo.png` },
-  { chainKey: "polygon-mainnet", address: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", symbol: "USDC", name: "USD Coin", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca" },
-  { chainKey: "polygon-mainnet", address: "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", symbol: "USDT", name: "Tether USD", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:tether", color: "#26a17b" },
-  { chainKey: "polygon-mainnet", address: "0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619", symbol: "WETH", name: "Wrapped Ether", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:weth", color: "#627eea" },
+  { chainKey: "polygon-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "POL", name: "POL (ex-MATIC)", decimals: 18, kind: "native", llamaPriceKey: "coingecko:polygon-ecosystem-token", color: "#8247e5", iconUrl: "/tokens/pol.png" },
+  { chainKey: "polygon-mainnet", address: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", symbol: "USDC", name: "USD Coin", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca", iconUrl: "/tokens/usdc.png" },
+  { chainKey: "polygon-mainnet", address: "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", symbol: "USDT", name: "Tether USD", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:tether", color: "#26a17b", iconUrl: "/tokens/usdt.png" },
+  { chainKey: "polygon-mainnet", address: "0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619", symbol: "WETH", name: "Wrapped Ether", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:weth", color: "#627eea", iconUrl: "/tokens/weth.png" },
 
   // Arbitrum
-  { chainKey: "arbitrum-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "ETH", name: "Ether", decimals: 18, kind: "native", llamaPriceKey: "coingecko:ethereum", color: "#28a0f0", iconUrl: `${TW_BASE}/ethereum/info/logo.png` },
-  { chainKey: "arbitrum-mainnet", address: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", symbol: "USDC", name: "USD Coin", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca" },
-  { chainKey: "arbitrum-mainnet", address: "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", symbol: "USDT", name: "Tether USD", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:tether", color: "#26a17b" },
-  { chainKey: "arbitrum-mainnet", address: "0x912CE59144191C1204E64559FE8253a0e49E6548", symbol: "ARB", name: "Arbitrum", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:arbitrum", color: "#28a0f0" },
+  { chainKey: "arbitrum-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "ETH", name: "Ether", decimals: 18, kind: "native", llamaPriceKey: "coingecko:ethereum", color: "#28a0f0", iconUrl: "/tokens/eth.png" },
+  { chainKey: "arbitrum-mainnet", address: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", symbol: "USDC", name: "USD Coin", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca", iconUrl: "/tokens/usdc.png" },
+  { chainKey: "arbitrum-mainnet", address: "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", symbol: "USDT", name: "Tether USD", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:tether", color: "#26a17b", iconUrl: "/tokens/usdt.png" },
+  { chainKey: "arbitrum-mainnet", address: "0x912CE59144191C1204E64559FE8253a0e49E6548", symbol: "ARB", name: "Arbitrum", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:arbitrum", color: "#28a0f0", iconUrl: "/tokens/arb.png" },
 
   // Optimism
-  { chainKey: "optimism-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "ETH", name: "Ether", decimals: 18, kind: "native", llamaPriceKey: "coingecko:ethereum", color: "#ff0420", iconUrl: `${TW_BASE}/ethereum/info/logo.png` },
-  { chainKey: "optimism-mainnet", address: "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", symbol: "USDC", name: "USD Coin", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca" },
-  { chainKey: "optimism-mainnet", address: "0x4200000000000000000000000000000000000042", symbol: "OP", name: "Optimism", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:optimism", color: "#ff0420" },
+  { chainKey: "optimism-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "ETH", name: "Ether", decimals: 18, kind: "native", llamaPriceKey: "coingecko:ethereum", color: "#ff0420", iconUrl: "/tokens/eth.png" },
+  { chainKey: "optimism-mainnet", address: "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", symbol: "USDC", name: "USD Coin", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca", iconUrl: "/tokens/usdc.png" },
+  { chainKey: "optimism-mainnet", address: "0x4200000000000000000000000000000000000042", symbol: "OP", name: "Optimism", decimals: 18, kind: "erc20", llamaPriceKey: "coingecko:optimism", color: "#ff0420", iconUrl: "/tokens/op.png" },
 
   // Avalanche
-  { chainKey: "avax-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "AVAX", name: "Avalanche", decimals: 18, kind: "native", llamaPriceKey: "coingecko:avalanche-2", color: "#e84142", iconUrl: `${TW_BASE}/avalanchec/info/logo.png` },
-  { chainKey: "avax-mainnet", address: "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E", symbol: "USDC", name: "USD Coin", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca" },
+  { chainKey: "avax-mainnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "AVAX", name: "Avalanche", decimals: 18, kind: "native", llamaPriceKey: "coingecko:avalanche-2", color: "#e84142", iconUrl: "/tokens/avax.png" },
+  { chainKey: "avax-mainnet", address: "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E", symbol: "USDC", name: "USD Coin", decimals: 6, kind: "erc20", llamaPriceKey: "coingecko:usd-coin", color: "#2775ca", iconUrl: "/tokens/usdc.png" },
+
+  // Fortitude Mainnet
+  {
+    chainKey: "fortitude-mainnet",
+    address: "native",
+    symbol: "FORT",
+    name: "Fortitude",
+    decimals: 18,
+    kind: "native",
+    color: "#9340ff",
+    iconUrl: "/tokens/fort.png",
+  },
+  {
+    chainKey: "fortitude-mainnet",
+    address: FORT_GRANTS_DAO_MAINNET_ADDR,
+    symbol: "REP",
+    name: "Fortitude Grants",
+    decimals: 0,
+    kind: "reputation",
+    nonTransferable: true,
+    color: "#4e2a9e",
+  },
 
   // Fortitude Testnet
   {
@@ -108,7 +130,7 @@ export const DEFAULT_TOKENS: TokenConfig[] = [
     decimals: 18,
     kind: "native",
     color: "#9340ff",
-    iconUrl: "https://grexie.com/brands/fortitude.png",
+    iconUrl: "/tokens/fort.png",
   },
   {
     chainKey: "fortitude-testnet",
@@ -118,7 +140,6 @@ export const DEFAULT_TOKENS: TokenConfig[] = [
     decimals: 18,
     kind: "frc20",
     color: "#c084fc",
-    iconUrl: "https://grexie.com/brands/fortitude.png",
   },
   {
     chainKey: "fortitude-testnet",
@@ -129,14 +150,13 @@ export const DEFAULT_TOKENS: TokenConfig[] = [
     kind: "reputation",
     nonTransferable: true,
     color: "#4e2a9e",
-    iconUrl: "https://grexie.com/brands/fortitude.png",
   },
 
   // EVM Testnets
-  { chainKey: "eth-sepolia", address: "native", lifiAddress: NATIVE_ZERO, symbol: "SepoliaETH", name: "Sepolia Ether", decimals: 18, kind: "native", color: "#627eea", iconUrl: `${TW_BASE}/ethereum/info/logo.png` },
-  { chainKey: "base-sepolia", address: "native", lifiAddress: NATIVE_ZERO, symbol: "ETH", name: "Base Sepolia Ether", decimals: 18, kind: "native", color: "#0052ff", iconUrl: `${TW_BASE}/ethereum/info/logo.png` },
-  { chainKey: "polygon-amoy", address: "native", lifiAddress: NATIVE_ZERO, symbol: "POL", name: "Amoy POL", decimals: 18, kind: "native", color: "#8247e5", iconUrl: `${TW_BASE}/polygon/info/logo.png` },
-  { chainKey: "bsc-testnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "tBNB", name: "BSC Testnet BNB", decimals: 18, kind: "native", color: "#f0b90b", iconUrl: `${TW_BASE}/smartchain/info/logo.png` },
+  { chainKey: "eth-sepolia", address: "native", lifiAddress: NATIVE_ZERO, symbol: "SepoliaETH", name: "Sepolia Ether", decimals: 18, kind: "native", color: "#627eea", iconUrl: "/tokens/eth.png" },
+  { chainKey: "base-sepolia", address: "native", lifiAddress: NATIVE_ZERO, symbol: "ETH", name: "Base Sepolia Ether", decimals: 18, kind: "native", color: "#0052ff", iconUrl: "/tokens/eth.png" },
+  { chainKey: "polygon-amoy", address: "native", lifiAddress: NATIVE_ZERO, symbol: "POL", name: "Amoy POL", decimals: 18, kind: "native", color: "#8247e5", iconUrl: "/tokens/pol.png" },
+  { chainKey: "bsc-testnet", address: "native", lifiAddress: NATIVE_ZERO, symbol: "tBNB", name: "BSC Testnet BNB", decimals: 18, kind: "native", color: "#f0b90b", iconUrl: "/tokens/bnb.png" },
 ];
 
 export function toProxiedIconSrc(rawUrl: string): string {
@@ -150,7 +170,7 @@ export function toProxiedIconSrc(rawUrl: string): string {
     if (u.startsWith("//") || u.startsWith("/api/") || u.includes("..")) {
       return "";
     }
-    if (/^\/[A-Za-z0-9._-]+\.(?:png|webp|ico|jpg|jpeg|gif)$/i.test(u)) {
+    if (/^\/(?:tokens\/)?[A-Za-z0-9._-]+\.(?:png|webp|ico|jpg|jpeg|gif)$/i.test(u)) {
       return u;
     }
     return "";
@@ -162,7 +182,14 @@ export function toProxiedIconSrc(rawUrl: string): string {
 }
 
 const BUNDLED_NATIVE_ICONS: Readonly<Record<string, string>> = {
-  FORT: "/logo.png",
+  FORT: "/tokens/fort.png",
+  ETH: "/tokens/eth.png",
+  SEPOLIAETH: "/tokens/eth.png",
+  BNB: "/tokens/bnb.png",
+  TBNB: "/tokens/bnb.png",
+  POL: "/tokens/pol.png",
+  MATIC: "/tokens/pol.png",
+  AVAX: "/tokens/avax.png",
 };
 
 /**
