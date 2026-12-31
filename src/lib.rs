@@ -173,6 +173,16 @@ pub(crate) mod db {
     }
 
     pub fn transact_write(ops: &[TransactItem]) -> Result<(), String> {
+        let mut seen = std::collections::BTreeSet::new();
+        for ti in ops {
+            let key = match &ti.op {
+                WriteOp::Put(it) => (ti.table.clone(), it.pk.clone(), it.sk.clone().unwrap_or_default()),
+                WriteOp::Delete(k) => (ti.table.clone(), k.pk.clone(), k.sk.clone().unwrap_or_default()),
+            };
+            if !seen.insert(key) {
+                return Err(String::from("TransactionCanceledException: duplicate key in transact_write"));
+            }
+        }
         for ti in ops {
             match &ti.op {
                 WriteOp::Put(it) => put_item(&ti.table, it)?,
@@ -1576,9 +1586,11 @@ pub(crate) fn server_now_ms() -> u64 {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+static MOCK_RNG_CTR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+#[cfg(not(target_arch = "wasm32"))]
 std::thread_local! {
     static MOCK_NOW_MS: core::cell::Cell<u64> = core::cell::Cell::new(1_780_000_000_000);
-    static MOCK_RNG_CTR: core::cell::Cell<u64> = core::cell::Cell::new(1);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1598,11 +1610,7 @@ pub(crate) fn get_random_bytes(len: u64) -> Vec<u8> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn get_random_bytes(len: u64) -> Vec<u8> {
-    let ctr = MOCK_RNG_CTR.with(|c| {
-        let v = c.get();
-        c.set(v.wrapping_add(1));
-        v
-    });
+    let ctr = MOCK_RNG_CTR.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let mut out = Vec::with_capacity(len as usize);
     let mut seed = ctr.to_be_bytes().to_vec();
     while out.len() < len as usize {
@@ -5529,5 +5537,298 @@ mod tests {
         clear_mock_env_vars();
         clear_mock_http_requests();
         set_mock_http_response(None);
+    }
+
+    #[test]
+    fn test_can057_oauth_token_atomic_tombstone_and_concurrent_replay() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Barrier, Mutex};
+
+        db::mock_clear();
+        set_mock_now_ms(1_780_000_000_000);
+
+        // 1. Multi-threaded race on claim_single_winner_linearizable_with admits AT MOST 1 winner
+        let claim_store: Arc<Mutex<HashMap<String, Vec<String>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let threads = 12usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let st = Arc::clone(&claim_store);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                mcp::claim_single_winner_linearizable_with(
+                    "OAUTH_CODE_CLAIM#deadbeef",
+                    &format!("C#worker_{t:02}"),
+                    r#"{"ttlEpochS":1780003600}"#,
+                    |pk, sk, _| {
+                        st.lock().unwrap().entry(pk.to_string()).or_default().push(sk.to_string());
+                        Ok(())
+                    },
+                    |pk| Ok(st.lock().unwrap().get(pk).cloned().unwrap_or_default()),
+                )
+            }));
+        }
+        let wins = handles.into_iter().map(|h| h.join().unwrap().is_ok()).filter(|&ok| ok).count();
+        assert!(wins <= 1, "CAN-057: concurrent OAuth auth-code claim must admit <= 1 winner, got {wins}");
+
+        // 2. End-to-end oauth_token_inner: first redemption succeeds + deletes OAUTH_CODE# + writes
+        //    OAUTH_CODE_USED# tombstone with TTL + MCPTOK# atomically; replay fails closed (400)!
+        let vault_tok = "ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34";
+        create_test_vault(
+            "hp_can057_oauth",
+            vault_tok,
+            "8888888888888888888888888888888888888888888888888888888888888888",
+            1000,
+        );
+        let (rst, rbody) = mcp::oauth_register_inner(
+            r#"{"client_name":"CAN057 Agent","redirect_uris":["http://127.0.0.1:9123/cb"]}"#,
+            Some("198.51.100.57"),
+        );
+        assert_eq!(rst, 201);
+        let client_id = json_get_str(&rbody, "client_id").unwrap();
+
+        let verifier = "can057_verifier_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGH";
+        let dhex = sha256_hex(verifier.as_bytes());
+        let mut raw = [0u8; 32];
+        for i in 0..32 {
+            raw[i] = u8::from_str_radix(&dhex[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        const B64U: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut challenge = String::new();
+        let mut idx = 0;
+        while idx + 3 <= 32 {
+            let n = ((raw[idx] as u32) << 16) | ((raw[idx + 1] as u32) << 8) | (raw[idx + 2] as u32);
+            challenge.push(B64U[((n >> 18) & 63) as usize] as char);
+            challenge.push(B64U[((n >> 12) & 63) as usize] as char);
+            challenge.push(B64U[((n >> 6) & 63) as usize] as char);
+            challenge.push(B64U[(n & 63) as usize] as char);
+            idx += 3;
+        }
+        let n = ((raw[30] as u32) << 16) | ((raw[31] as u32) << 8);
+        challenge.push(B64U[((n >> 18) & 63) as usize] as char);
+        challenge.push(B64U[((n >> 12) & 63) as usize] as char);
+        challenge.push(B64U[((n >> 6) & 63) as usize] as char);
+
+        let approve_body = format!(
+            r#"{{"vaultId":"hp_can057_oauth","authToken":"{}","client_id":"{}","redirect_uri":"http://127.0.0.1:9123/cb","code_challenge":"{}","code_challenge_method":"S256"}}"#,
+            vault_tok, client_id, challenge
+        );
+        let (ast, abody) = mcp::oauth_approve_inner(&approve_body);
+        assert_eq!(ast, 200);
+        let code = json_get_str(&abody, "redirect_to")
+            .unwrap()
+            .split("code=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let code_sha = sha256_hex(code.as_bytes());
+
+        let tok_req = format!(
+            r#"{{"grant_type":"authorization_code","code":"{}","client_id":"{}","redirect_uri":"http://127.0.0.1:9123/cb","code_verifier":"{}"}}"#,
+            code, client_id, verifier
+        );
+        let (st1, body1) = mcp::oauth_token_inner(&tok_req);
+        assert_eq!(st1, 200, "first oauth_token_inner failed: {body1}");
+        let tok1 = json_get_str(&body1, "access_token").unwrap();
+        assert_eq!(mcp::resolve_mcp_vault_token(&tok1).as_deref(), Some("hp_can057_oauth"));
+
+        // Auth code item deleted AND immutable tombstone written with TTL
+        assert!(db::get_item("honeypot_mcp", &db::KeyValue { pk: format!("OAUTH_CODE#{code_sha}"), sk: None }, true).unwrap().is_none());
+        let tombstone = db::get_item("honeypot_mcp", &db::KeyValue { pk: format!("OAUTH_CODE_USED#{code_sha}"), sk: None }, true)
+            .unwrap()
+            .expect("OAUTH_CODE_USED# tombstone must exist");
+        assert!(json_get_u64(&tombstone.attributes_json, "ttlEpochS").unwrap_or(0) > 1_780_000_000);
+
+        // Immediate replay fails closed with 400 invalid_grant
+        let (st2, body2) = mcp::oauth_token_inner(&tok_req);
+        assert_eq!(st2, 400, "duplicate oauth_token_inner must fail closed: {body2}");
+        assert!(body2.contains("already redeemed"));
+
+        // 3. Simulated mid-flight race: a second code has OAUTH_CODE# present and OAUTH_CODE_USED#
+        //    absent, but a competing replica already wrote its claim SK under OAUTH_CODE_CLAIM#.
+        let (ast2, abody2) = mcp::oauth_approve_inner(&approve_body);
+        assert_eq!(ast2, 200);
+        let race_code = json_get_str(&abody2, "redirect_to")
+            .unwrap()
+            .split("code=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let race_sha = sha256_hex(race_code.as_bytes());
+        let _ = db::put_item(
+            "honeypot_mcp",
+            &db::Item {
+                pk: format!("OAUTH_CODE_CLAIM#{race_sha}"),
+                sk: Some("C#competing_replica_winner".to_string()),
+                attributes_json: r#"{"claimedAtMs":1780000000000,"ttlEpochS":1780003600}"#.to_string(),
+            },
+        );
+        let race_req = format!(
+            r#"{{"grant_type":"authorization_code","code":"{}","client_id":"{}","redirect_uri":"http://127.0.0.1:9123/cb","code_verifier":"{}"}}"#,
+            race_code, client_id, verifier
+        );
+        let (rst_race, rbody_race) = mcp::oauth_token_inner(&race_req);
+        assert_eq!(rst_race, 400, "racing oauth_token_inner MUST fail closed via claim guard: {rbody_race}");
+        assert!(!rbody_race.contains("access_token"));
+    }
+
+    #[test]
+    fn test_can057_action_complete_atomic_tombstone_and_race_guard() {
+        db::mock_clear();
+        set_mock_now_ms(1_780_000_000_000);
+        let vault_tok = "cd34ef56cd34ef56cd34ef56cd34ef56cd34ef56cd34ef56cd34ef56cd34ef56";
+        create_test_vault(
+            "hp_can057_act",
+            vault_tok,
+            "9999999999999999999999999999999999999999999999999999999999999999",
+            1000,
+        );
+        let target = test_fort1_addr();
+        let fake_tx = "7777777777777777777777777777777777777777777777777777777777777777";
+        let comp_body = format!(r#"{{"tx_hash":"{}"}}"#, fake_tx);
+
+        // 1. Normal completion writes ACTION_DONE# tombstone with TTL and blocks replay (409)
+        let res1 = mcp::execute_honeypot_tool(
+            "honeypot_create_send_link",
+            &format!(r#"{{"chain_id":4314,"to":"{}","amount":"2.0","symbol":"FORT"}}"#, target),
+            "hp_can057_act",
+            "https://honeypot.grexie.com",
+        );
+        let act_id_1 = json_get_str(json_get_raw(&res1, "structuredContent").unwrap(), "action_id").unwrap();
+        let (st1, _) = mcp::action_complete_inner(&act_id_1, &comp_body, Some("hp_can057_act"), Some(vault_tok));
+        assert_eq!(st1, 200);
+        let done_tombstone = db::get_item("honeypot_mcp", &db::KeyValue { pk: format!("ACTION_DONE#{act_id_1}"), sk: None }, true)
+            .unwrap()
+            .expect("ACTION_DONE# tombstone must exist");
+        assert!(json_get_u64(&done_tombstone.attributes_json, "ttlEpochS").unwrap_or(0) > 1_780_000_000);
+        assert_eq!(
+            mcp::action_complete_inner(&act_id_1, &comp_body, Some("hp_can057_act"), Some(vault_tok)).0,
+            409
+        );
+
+        // 2. Simulated concurrent race: ACTION# is still pending & ACTION_DONE# absent, but a
+        //    competing completion already inserted an ACTION_CLAIM# sort key -> MUST fail closed 409!
+        let res2 = mcp::execute_honeypot_tool(
+            "honeypot_create_send_link",
+            &format!(r#"{{"chain_id":4314,"to":"{}","amount":"3.0","symbol":"FORT"}}"#, target),
+            "hp_can057_act",
+            "https://honeypot.grexie.com",
+        );
+        let act_id_2 = json_get_str(json_get_raw(&res2, "structuredContent").unwrap(), "action_id").unwrap();
+        let _ = db::put_item(
+            "honeypot_mcp",
+            &db::Item {
+                pk: format!("ACTION_CLAIM#{act_id_2}"),
+                sk: Some("C#competing_completion".to_string()),
+                attributes_json: r#"{"claimedAtMs":1780000000000,"ttlEpochS":1780007200}"#.to_string(),
+            },
+        );
+        let (st_race, body_race) = mcp::action_complete_inner(&act_id_2, &comp_body, Some("hp_can057_act"), Some(vault_tok));
+        assert_eq!(st_race, 409, "racing action_complete_inner MUST fail closed 409: {body_race}");
+    }
+
+    #[test]
+    fn test_can057_dcr_per_ip_isolation_no_global_dos_and_x_real_ip_ignored() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Barrier, Mutex};
+
+        db::mock_clear();
+        set_mock_now_ms(1_780_000_000_000);
+
+        // 1. x-real-ip and x-forwarded-for MUST be ignored; only x-solid-client-ip & cf-connecting-ip trusted
+        assert_eq!(
+            mcp::extract_client_ip_from_headers(&[
+                ("x-real-ip", "203.0.113.99"),
+                ("x-forwarded-for", "198.51.100.88"),
+            ]),
+            None,
+            "CAN-057: untrusted x-real-ip and x-forwarded-for must be ignored"
+        );
+        assert_eq!(
+            mcp::extract_client_ip_from_headers(&[
+                ("x-real-ip", "203.0.113.99"),
+                ("cf-connecting-ip", "198.51.100.12"),
+            ]),
+            Some("198.51.100.12".to_string())
+        );
+        assert_eq!(
+            mcp::extract_client_ip_from_headers(&[
+                ("cf-connecting-ip", "198.51.100.12"),
+                ("x-solid-client-ip", "192.0.2.44"),
+            ]),
+            Some("192.0.2.44".to_string())
+        );
+
+        // 2. Exhausting 12 distinct attacker IPs (12 * 30 = 360 > old 300/hr global cap) MUST NOT
+        //    block a clean 13th distinct IP!
+        let dcr_body = r#"{"client_name":"DCR Test","redirect_uris":["http://127.0.0.1:9200/cb"]}"#;
+        for ip_idx in 1..=12u8 {
+            let ip = format!("203.0.113.{ip_idx}");
+            for _ in 0..30 {
+                assert_eq!(
+                    mcp::oauth_register_inner(dcr_body, Some(&ip)).0,
+                    201,
+                    "expected 201 within quota for {ip}"
+                );
+            }
+            assert_eq!(
+                mcp::oauth_register_inner(dcr_body, Some(&ip)).0,
+                429,
+                "expected 429 on 31st registration for {ip}"
+            );
+        }
+        // 361st total registration in the same hour from a fresh IP MUST succeed (no global DoS!)
+        assert_eq!(
+            mcp::oauth_register_inner(dcr_body, Some("198.51.100.200")).0,
+            201,
+            "CAN-057: distinct IP must not be blocked by other IPs exceeding 300 registrations/hr"
+        );
+
+        // 3. Requests with no trusted IP (e.g., spoofed x-real-ip ignored -> None) are tightly
+        //    isolated at 5/hr and cannot block any trusted IP.
+        for _ in 0..5 {
+            assert_eq!(mcp::oauth_register_inner(dcr_body, None).0, 201);
+        }
+        assert_eq!(mcp::oauth_register_inner(dcr_body, None).0, 429);
+        assert_eq!(mcp::oauth_register_inner(dcr_body, Some("198.51.100.200")).0, 201);
+
+        // 4. Multi-threaded concurrency test on commit_dcr_rate_limited_with: 20 concurrent threads
+        //    racing a limit of 5 MUST admit <= 5 and roll back any overflowed client records!
+        let rl_events: Arc<Mutex<HashMap<String, Vec<String>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let clients: Arc<Mutex<std::collections::BTreeSet<String>>> =
+            Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let threads = 20usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let ev = Arc::clone(&rl_events);
+            let cl = Arc::clone(&clients);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let cid = format!("hcid_{t:02}");
+                bar.wait();
+                mcp::commit_dcr_rate_limited_with(
+                    "DCR_RL_IP#deadbeef#100",
+                    5,
+                    |pk, _| Ok(ev.lock().unwrap().get(pk).map(|v| v.len() as u64).unwrap_or(0)),
+                    || {
+                        cl.lock().unwrap().insert(cid.clone());
+                        ev.lock()
+                            .unwrap()
+                            .entry("DCR_RL_IP#deadbeef#100".to_string())
+                            .or_default()
+                            .push(format!("E#{t:02}"));
+                        Ok(())
+                    },
+                    || {
+                        cl.lock().unwrap().remove(&cid);
+                    },
+                )
+            }));
+        }
+        let ok_count = handles.into_iter().map(|h| h.join().unwrap().is_ok()).filter(|&ok| ok).count();
+        assert!(ok_count <= 5, "CAN-057: concurrent DCR burst must admit <= 5, got {ok_count}");
+        assert_eq!(clients.lock().unwrap().len(), ok_count, "rolled-back DCR clients must not linger");
     }
 }

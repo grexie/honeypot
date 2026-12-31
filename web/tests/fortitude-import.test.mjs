@@ -204,10 +204,12 @@ test("scanFortOwnedNotes opens both v4 chainId-bound change notes and v3 legacy 
     { leaf_index: 5, commitment: Array.from(v4.note.commitment), encrypted_note: v4.encrypted },
   ];
 
-  // Without chainId, v4 note cannot open (this caused the Block 836 change-note blindness bug)
+  // FS-V090-3: Without chainId, well-known chain (4314) v4 change notes are still recovered
   const withoutChain = fortitude.scanFortOwnedNotes(account, records);
-  assert.equal(withoutChain.length, 1);
+  assert.equal(withoutChain.length, 2);
   assert.equal(withoutChain[0].leaf_index, 0);
+  assert.equal(withoutChain[1].leaf_index, 5);
+  assert.equal(withoutChain[1].value, 999_999_999_998_000_000_000_000n);
 
   // With chainId = 4314, both v3 genesis and v4 change notes open cleanly
   const withChain = fortitude.scanFortOwnedNotes(account, records, 4314);

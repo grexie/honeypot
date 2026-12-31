@@ -1271,11 +1271,49 @@ export interface TokenBalanceEntry {
   usdPrice: number;
 }
 
+export const FORTITUDE_BALANCE_JITTER_MIN_MS = 120;
+export const FORTITUDE_BALANCE_JITTER_MAX_MS = 480;
+
+export interface FetchAllTokenBalancesOptions {
+  /**
+   * When `false` on Fortitude networks, skips optional non-native contract queries
+   * (FRC-20, FRC-34, and Grants DAO `reputation`) so passive/lazy refreshes only sync
+   * native shielded FORT without broadcasting per-contract `callerTag` queries (`CAN-088`).
+   * Defaults to `true`.
+   */
+  includeOptionalTokens?: boolean;
+  /** Minimum CSPRNG inter-query jitter delay in ms (default: 120 ms). */
+  minJitterMs?: number;
+  /** Maximum CSPRNG inter-query jitter delay in ms (default: 480 ms). */
+  maxJitterMs?: number;
+  /** Optional sleep override (primarily for deterministic unit testing). */
+  sleepFn?: (ms: number) => Promise<void>;
+  /** Optional unsigned 32-bit RNG override (defaults to `crypto.getRandomValues`). */
+  randomU32?: () => number;
+}
+
+function defaultRandomU32(): number {
+  const buf = new Uint32Array(1);
+  crypto.getRandomValues(buf);
+  return buf[0];
+}
+
+function uniformRandomBelow(bound: number, nextU32: () => number): number {
+  if (bound <= 1) return 0;
+  const limit = Math.floor(0x1_0000_0000 / bound) * bound;
+  for (let attempt = 0; attempt < 32; attempt++) {
+    const r = nextU32() >>> 0;
+    if (r < limit) return r % bound;
+  }
+  return (nextU32() >>> 0) % bound;
+}
+
 export async function fetchAllTokenBalances(
   network: NetworkConfig,
   tokens: TokenConfig[],
   evmAddress?: `0x${string}`,
-  fortAccount?: FortitudeAccount
+  fortAccount?: FortitudeAccount,
+  options?: FetchAllTokenBalancesOptions
 ): Promise<{ balances: Record<string, bigint>; errors: Record<string, string> }> {
   const balances: Record<string, bigint> = {};
   const errors: Record<string, string> = {};
@@ -1323,21 +1361,48 @@ export async function fetchAllTokenBalances(
   };
 
   if (network.kind === "fortitude") {
-    // Decouple shielded sync (native/FRC-34) from per-contract callerTag queries, randomize
-    // query order, and interleave randomized decoy/jitter delays (`PRIVACY-001`, `WALLET-014`).
-    const shieldedTokens = tokens.filter((t) => t.kind === "native" || t.kind === "frc34");
-    const publicTokens = [...tokens.filter((t) => t.kind !== "native" && t.kind !== "frc34")];
-    for (let i = publicTokens.length - 1; i > 0; i--) {
-      const rand = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1);
-      [publicTokens[i], publicTokens[rand]] = [publicTokens[rand], publicTokens[i]];
+    // `CAN-088` / `PRIVACY-001` / `WALLET-014`: eliminate coordinated concurrent `Promise.all`
+    // bursts across native, FRC-34, FRC-20, and Grants DAO `callerTag` queries. Shuffle ALL
+    // target tokens together via unbiased Fisher-Yates and execute strictly sequentially
+    // (concurrency = 1) with wide randomized inter-query jitter (120-480 ms by default).
+    const includeOptional = options?.includeOptionalTokens ?? true;
+    const targetTokens = includeOptional
+      ? [...tokens]
+      : tokens.filter((t) => t.kind === "native");
+
+    if (targetTokens.length === 0) {
+      return { balances, errors };
     }
-    await Promise.all(shieldedTokens.map(fetchOne));
-    for (let i = 0; i < publicTokens.length; i++) {
+    if (targetTokens.length === 1) {
+      await fetchOne(targetTokens[0]);
+      return { balances, errors };
+    }
+
+    const nextU32 = options?.randomU32 ?? defaultRandomU32;
+    const minJitter = Math.max(
+      0,
+      Math.floor(options?.minJitterMs ?? FORTITUDE_BALANCE_JITTER_MIN_MS)
+    );
+    const maxJitter = Math.max(
+      minJitter,
+      Math.floor(options?.maxJitterMs ?? FORTITUDE_BALANCE_JITTER_MAX_MS)
+    );
+    const jitterRange = maxJitter - minJitter + 1;
+    const sleep =
+      options?.sleepFn ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+
+    for (let i = targetTokens.length - 1; i > 0; i--) {
+      const rand = uniformRandomBelow(i + 1, nextU32);
+      [targetTokens[i], targetTokens[rand]] = [targetTokens[rand], targetTokens[i]];
+    }
+    for (let i = 0; i < targetTokens.length; i++) {
       if (i > 0) {
-        const jitterMs = 45 + (crypto.getRandomValues(new Uint8Array(1))[0] % 125);
-        await new Promise((r) => setTimeout(r, jitterMs));
+        const jitterMs = minJitter + uniformRandomBelow(jitterRange, nextU32);
+        if (jitterMs > 0) {
+          await sleep(jitterMs);
+        }
       }
-      await fetchOne(publicTokens[i]);
+      await fetchOne(targetTokens[i]);
     }
   } else {
     await Promise.all(tokens.map(fetchOne));

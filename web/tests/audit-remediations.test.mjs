@@ -2285,5 +2285,204 @@ test("Lagging RPC replica never poisons public nullifier cursor, and submitForti
   );
 });
 
+// =========================================================================
+// CAN-088: Wallet RPC balance correlation — Fisher-Yates shuffled sequential
+// staggered queries (concurrency = 1), 120-480 ms jitter, & lazy optional guard
+// =========================================================================
+test("CAN-088: fetchAllTokenBalances shuffles all Fortitude tokens sequentially with 120-480 ms jitter and supports includeOptionalTokens=false", async () => {
+  const CAN088_NET = {
+    ...FORT_TESTNET,
+    chainId: 43140088,
+    genesisHash: "88".repeat(32),
+  };
+  const FRC34_A = libFort.encodeFortAddress(libFort.hexToBytes("a1".repeat(32)));
+  const FRC34_B = libFort.encodeFortAddress(libFort.hexToBytes("a2".repeat(32)));
+  const FRC20_A = libFort.encodeFortAddress(libFort.hexToBytes("b1".repeat(32)));
+  const GRANTS_A = libFort.encodeFortAddress(libFort.hexToBytes("c1".repeat(32)));
+
+  const nextLeafSel = libFort.bytesToHex(libFort.fip4Selector("nextLeafIndex()"));
+  const tokens = [
+    { chainKey: "fortitude-testnet", address: "native", symbol: "FORT", name: "Fortitude", decimals: 18, kind: "native", color: "#9340ff" },
+    { chainKey: "fortitude-testnet", address: FRC34_A, symbol: "sUSDC", name: "Shielded USDC", decimals: 6, kind: "frc34", color: "#2775ca" },
+    { chainKey: "fortitude-testnet", address: FRC34_B, symbol: "sETH", name: "Shielded ETH", decimals: 18, kind: "frc34", color: "#627eea" },
+    { chainKey: "fortitude-testnet", address: FRC20_A, symbol: "tFRC20", name: "Testnet FRC-20", decimals: 18, kind: "frc20", color: "#c084fc" },
+    { chainKey: "fortitude-testnet", address: GRANTS_A, symbol: "REP", name: "Fortitude Grants", decimals: 0, kind: "reputation", color: "#4e2a9e" },
+  ];
+
+  // Track concurrency & per-token call order across repeated runs
+  const observedOrders = new Set();
+  const recordedDelays = [];
+  let maxInFlight = 0;
+
+  for (let run = 0; run < 12; run++) {
+    const runNet = {
+      ...CAN088_NET,
+      chainId: 43140100 + run,
+      genesisHash: run.toString(16).padStart(2, "0").repeat(32),
+    };
+    const runOrder = [];
+    const seenInRun = new Set();
+    let inFlight = 0;
+    const runDelays = [];
+
+    await withMockFetch(
+      async (_url, init) => {
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        // Yield a microtask + short timer tick so any accidental Promise.all burst overlaps!
+        await new Promise((r) => setTimeout(r, 2));
+        try {
+          const body = JSON.parse(String(init?.body ?? "{}"));
+          const p = String(body.path);
+          if (p === "/status") {
+            return jsonResp({ height: 1, finalized_height: 1, note_tree_epoch: 0 });
+          }
+          if (p === "/finality/latest") {
+            if (!seenInRun.has("native")) {
+              seenInRun.add("native");
+              runOrder.push("native");
+            }
+            return jsonResp({ height: 1, note_epoch: 0, note_count: 0 });
+          }
+          if (p.startsWith("/notes?")) {
+            if (!seenInRun.has("native")) {
+              seenInRun.add("native");
+              runOrder.push("native");
+            }
+            return jsonResp({ epoch: 0, from: 0, limit: 256, next_cursor: 0, has_more: false, notes: [] });
+          }
+          if (p.startsWith("/blocks?")) {
+            return jsonResp({ blocks: [{ height: 1, transactions: [] }] });
+          }
+          if (p.startsWith("/logs?")) {
+            return jsonResp([]);
+          }
+          if (p === "/call") {
+            const to = String(body.body?.to ?? "");
+            if (to && !seenInRun.has(to)) {
+              seenInRun.add(to);
+              runOrder.push(to);
+            }
+            const dataHex = String(body.body?.data_hex ?? "").replace(/^0x/i, "").toLowerCase();
+            if (dataHex.slice(0, 8) === nextLeafSel) {
+              return jsonResp({ status: "Success", output_hex: "00".repeat(8) });
+            }
+            if (to === FRC20_A) {
+              // uint256 LE = 777
+              const buf = new Uint8Array(32);
+              buf[0] = 0x09;
+              buf[1] = 0x03; // 777
+              return jsonResp({ status: "Success", output_hex: libFort.bytesToHex(buf) });
+            }
+            if (to === GRANTS_A) {
+              // uint128 LE = 42
+              const buf = new Uint8Array(16);
+              buf[0] = 42;
+              return jsonResp({ status: "Success", output_hex: libFort.bytesToHex(buf) });
+            }
+            return jsonResp({ status: "Success", output_hex: "11".repeat(32) });
+          }
+          return jsonResp({}, 404);
+        } finally {
+          inFlight--;
+        }
+      },
+      async () => {
+        const res = await rpc.fetchAllTokenBalances(runNet, tokens, undefined, FORT_ACCT, {
+          sleepFn: async (ms) => {
+            runDelays.push(ms);
+            recordedDelays.push(ms);
+          },
+        });
+        assert.deepEqual(res.errors, {});
+        assert.equal(res.balances[FRC20_A], 777n);
+        assert.equal(res.balances[GRANTS_A], 42n);
+        assert.equal(res.balances.native, 0n);
+        assert.equal(res.balances[FRC34_A], 0n);
+        assert.equal(res.balances[FRC34_B], 0n);
+      }
+    );
+
+    assert.equal(runOrder.length, 5, "every configured token must be queried exactly once");
+    assert.equal(runDelays.length, 4, "must stagger with tokens.length - 1 inter-query delays");
+    for (const ms of runDelays) {
+      assert.ok(
+        ms >= rpc.FORTITUDE_BALANCE_JITTER_MIN_MS && ms <= rpc.FORTITUDE_BALANCE_JITTER_MAX_MS,
+        `inter-query jitter ${ms}ms must be within [${rpc.FORTITUDE_BALANCE_JITTER_MIN_MS}, ${rpc.FORTITUDE_BALANCE_JITTER_MAX_MS}]ms`
+      );
+    }
+    observedOrders.add(runOrder.join(","));
+  }
+
+  assert.equal(
+    maxInFlight,
+    1,
+    `CAN-088: Fortitude balance queries MUST run strictly sequentially (concurrency = 1), observed ${maxInFlight}`
+  );
+  assert.ok(
+    observedOrders.size > 1,
+    `CAN-088: Fisher-Yates shuffle must randomize query order across runs (saw ${observedOrders.size} distinct orderings)`
+  );
+  assert.ok(
+    new Set(recordedDelays).size > 1,
+    "CAN-088: CSPRNG inter-query jitter must vary across queries"
+  );
+
+  // Fast-path when tokens.length <= 1: ZERO jitter delays!
+  const singleDelays = [];
+  await withMockFetch(
+    async () => jsonResp({ status: "Success", output_hex: "01" + "00".repeat(31) }),
+    async () => {
+      const res = await rpc.fetchAllTokenBalances(CAN088_NET, [tokens[3]], undefined, FORT_ACCT, {
+        sleepFn: async (ms) => {
+          singleDelays.push(ms);
+        },
+      });
+      assert.equal(res.balances[FRC20_A], 1n);
+    }
+  );
+  assert.equal(singleDelays.length, 0, "tokens.length <= 1 must fast-path with zero jitter delays");
+
+  // Optional lazy-refresh guard: includeOptionalTokens: false skips FRC-20 / FRC-34 / Grants queries
+  const lazyNet = { ...CAN088_NET, chainId: 43140089, genesisHash: "89".repeat(32) };
+  const lazyCallContracts = [];
+  const lazyDelays = [];
+  await withMockFetch(
+    async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      const p = String(body.path);
+      if (p === "/status") return jsonResp({ height: 1, finalized_height: 1, note_tree_epoch: 0 });
+      if (p === "/finality/latest") return jsonResp({ height: 1, note_epoch: 0, note_count: 0 });
+      if (p.startsWith("/notes?")) return jsonResp({ epoch: 0, from: 0, limit: 256, next_cursor: 0, has_more: false, notes: [] });
+      if (p.startsWith("/blocks?")) return jsonResp({ blocks: [{ height: 1, transactions: [] }] });
+      if (p === "/call") {
+        lazyCallContracts.push(body.body?.to);
+        return jsonResp({ status: "Success", output_hex: "00".repeat(32) });
+      }
+      return jsonResp({}, 404);
+    },
+    async () => {
+      const res = await rpc.fetchAllTokenBalances(lazyNet, tokens, undefined, FORT_ACCT, {
+        includeOptionalTokens: false,
+        sleepFn: async (ms) => {
+          lazyDelays.push(ms);
+        },
+      });
+      assert.deepEqual(res.errors, {});
+      assert.equal(res.balances.native, 0n);
+      assert.equal(FRC20_A in res.balances, false);
+      assert.equal(GRANTS_A in res.balances, false);
+      assert.equal(FRC34_A in res.balances, false);
+    }
+  );
+  assert.deepEqual(
+    lazyCallContracts,
+    [],
+    "includeOptionalTokens: false must issue ZERO per-contract /call queries"
+  );
+  assert.equal(lazyDelays.length, 0, "native-only lazy refresh fast-paths with zero jitter");
+});
+
+
 
 

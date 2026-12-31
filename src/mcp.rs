@@ -34,7 +34,7 @@ const AUTH_CODE_TTL_MS: u64 = 300_000; // 5 minutes
 const MCP_TOKEN_TTL_MS: u64 = 30 * 86_400 * 1000; // 30 days
 const ACTION_TTL_MS: u64 = 1_800_000; // 30 minutes
 const MAX_DCR_PER_IP_PER_HOUR: u64 = 30;
-const MAX_DCR_GLOBAL_PER_HOUR: u64 = 300;
+const MAX_DCR_UNKNOWN_IP_PER_HOUR: u64 = 5;
 const DCR_RL_TTL_SECONDS: u64 = 7200;
 #[cfg(target_arch = "wasm32")]
 const MAX_MCP_BODY: usize = 64 * 1024;
@@ -831,48 +831,148 @@ pub(crate) fn get_oauth_client_inner(client_id: &str) -> String {
     resp
 }
 
+fn push_u64_padded(out: &mut String, mut n: u64, width: usize) {
+    let mut buf = [b'0'; 20];
+    let mut i = 20usize;
+    while i > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 && 20 - i >= width {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+/// `[CAN-057]` Linearizable single-winner claim over KV `Put` + strongly-consistent `query_page`.
+/// Succeeds ONLY when strongly-consistent query returns strictly `[my_sk]` (`len == 1`),
+/// preventing concurrent replay races even when the underlying `solid:db` `transact_write`
+/// backend retries CAS internally for storage-byte accounting.
+pub(crate) fn claim_single_winner_linearizable_with<W, Q>(
+    pk: &str,
+    my_sk: &str,
+    attrs: &str,
+    mut put_claim: W,
+    mut query_claims: Q,
+) -> Result<(), (u16, &'static str)>
+where
+    W: FnMut(&str, &str, &str) -> Result<(), ()>,
+    Q: FnMut(&str) -> Result<Vec<String>, ()>,
+{
+    put_claim(pk, my_sk, attrs).map_err(|()| (503, "claim storage write failed"))?;
+    let mut sks = query_claims(pk).map_err(|()| (503, "claim storage query failed"))?;
+    if sks.len() == 1 && sks.pop().as_deref() == Some(my_sk) {
+        Ok(())
+    } else {
+        Err((409, "resource already claimed"))
+    }
+}
+
+fn claim_single_winner(pk: &str, ttl_epoch_s: u64) -> Result<(), (u16, &'static str)> {
+    let rnd = get_random_bytes(16);
+    if rnd.len() != 16 {
+        return Err((503, "entropy unavailable"));
+    }
+    let my_sk = prefixed("C#", &bytes_to_hex(&rnd));
+    let mut attrs = String::from(r#"{"claimedAtMs":"#);
+    push_u64(&mut attrs, server_now_ms());
+    attrs.push_str(r#","ttlEpochS":"#);
+    push_u64(&mut attrs, ttl_epoch_s);
+    attrs.push('}');
+    claim_single_winner_linearizable_with(
+        pk,
+        &my_sk,
+        &attrs,
+        |claim_pk, claim_sk, claim_attrs| {
+            db::put_item(
+                TABLE_MCP,
+                &db::Item {
+                    pk: claim_pk.to_string(),
+                    sk: Some(claim_sk.to_string()),
+                    attributes_json: claim_attrs.to_string(),
+                },
+            )
+            .map_err(|_| ())
+        },
+        |claim_pk| {
+            let page = db::query_page(&db::QueryPageRequest {
+                table: TABLE_MCP.to_string(),
+                pk: claim_pk.to_string(),
+                sk_prefix: Some(String::from("C#")),
+                after_sk: None,
+                limit: Some(2),
+                consistent_read: true,
+            })
+            .map_err(|_| ())?;
+            let mut out: Vec<String> = page.items.into_iter().filter_map(|it| it.sk).collect();
+            if page.next_sk.is_some() && out.len() < 2 {
+                out.push(String::from("C#_more"));
+            }
+            Ok(out)
+        },
+    )
+}
+
+/// `[CAN-057]` Linearizable per-IP DCR rate-limit guard: enforces `max_count` under arbitrary
+/// concurrency via unique per-event sort keys committed atomically with `OAUTH_CLIENT#` in
+/// `db::transact_write`, verified by strongly-consistent `query_page` (rolling back the client
+/// record on burst overflow).
+pub(crate) fn commit_dcr_rate_limited_with<Q, W, R>(
+    rl_pk: &str,
+    max_count: u64,
+    mut count_events: Q,
+    mut write_tx: W,
+    mut rollback_client: R,
+) -> Result<(), (u16, &'static str)>
+where
+    Q: FnMut(&str, u64) -> Result<u64, ()>,
+    W: FnMut() -> Result<(), ()>,
+    R: FnMut(),
+{
+    let pre = count_events(rl_pk, max_count)
+        .map_err(|()| (503, "OAuth client registration rate-limit storage unavailable"))?;
+    if pre >= max_count {
+        return Err((429, "OAuth client registration rate limit exceeded for client IP"));
+    }
+    write_tx().map_err(|()| (500, "OAuth client registration storage error"))?;
+    match count_events(rl_pk, max_count) {
+        Ok(post) if post <= max_count => Ok(()),
+        Ok(_) => {
+            rollback_client();
+            Err((429, "OAuth client registration rate limit exceeded for client IP"))
+        }
+        Err(()) => {
+            rollback_client();
+            Err((503, "OAuth client registration rate-limit verification unavailable"))
+        }
+    }
+}
+
+fn count_dcr_rl_events(rl_pk: &str, max_count: u64) -> Result<u64, ()> {
+    let page = db::query_page(&db::QueryPageRequest {
+        table: TABLE_MCP.to_string(),
+        pk: rl_pk.to_string(),
+        sk_prefix: Some(String::from("E#")),
+        after_sk: None,
+        limit: Some(max_count.saturating_add(1).min(500) as u32),
+        consistent_read: true,
+    })
+    .map_err(|_| ())?;
+    let mut n = page.items.len() as u64;
+    if page.next_sk.is_some() && n <= max_count {
+        n = max_count.saturating_add(1);
+    }
+    Ok(n)
+}
+
 pub(crate) fn oauth_register_inner(body_str: &str, client_ip: Option<&str>) -> (u16, String) {
     if !is_valid_json_object(body_str.trim()) {
         return (
             400,
             String::from(r#"{"error":"invalid_client_metadata","error_description":"request body must be a valid JSON object"}"#),
-        );
-    }
-    // Rate-limit Dynamic Client Registration per client IP (30/hr) + global ceiling (300/hr) (`WALLET-009` M3).
-    let now_ms = server_now_ms();
-    let hour_bucket = now_ms / 3_600_000;
-    let ip_norm = client_ip
-        .map(|s| s.split(',').next().unwrap_or(s).trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown");
-    let ip_hash = sha256_hex(ip_norm.as_bytes());
-    let mut ip_rl_pk = String::from("DCR_RL_IP#");
-    ip_rl_pk.push_str(&ip_hash[..16]);
-    ip_rl_pk.push('#');
-    push_u64(&mut ip_rl_pk, hour_bucket);
-    let ip_rl_key = db::KeyValue { pk: ip_rl_pk.clone(), sk: None };
-    let prev_ip_count = match db::get_item(TABLE_MCP, &ip_rl_key, false) {
-        Ok(Some(it)) => json_get_u64(&it.attributes_json, "count").unwrap_or(0),
-        _ => 0,
-    };
-    if prev_ip_count >= MAX_DCR_PER_IP_PER_HOUR {
-        return (
-            429,
-            String::from(r#"{"error":"temporarily_unavailable","error_description":"OAuth client registration rate limit exceeded for client IP"}"#),
-        );
-    }
-
-    let mut global_rl_pk = String::from("DCR_RL_GLOBAL#");
-    push_u64(&mut global_rl_pk, hour_bucket);
-    let global_rl_key = db::KeyValue { pk: global_rl_pk.clone(), sk: None };
-    let prev_global_count = match db::get_item(TABLE_MCP, &global_rl_key, false) {
-        Ok(Some(it)) => json_get_u64(&it.attributes_json, "count").unwrap_or(0),
-        _ => 0,
-    };
-    if prev_global_count >= MAX_DCR_GLOBAL_PER_HOUR {
-        return (
-            429,
-            String::from(r#"{"error":"temporarily_unavailable","error_description":"OAuth client registration global rate limit exceeded"}"#),
         );
     }
 
@@ -904,8 +1004,32 @@ pub(crate) fn oauth_register_inner(body_str: &str, client_ip: Option<&str>) -> (
         }
     }
 
+    // Strict per-IP hourly DCR rate limit (no shared global ceiling that allows cross-user DoS,
+    // and requests without a trusted client IP are isolated in a tight 5/hr unknown bucket) (`CAN-057`).
+    let now_ms = server_now_ms();
+    let hour_bucket = now_ms / 3_600_000;
+    let ip_opt = client_ip
+        .map(|s| s.split(',').next().unwrap_or(s).trim())
+        .filter(|s| !s.is_empty() && s.len() <= 64);
+    let (rl_pk, rl_limit) = match ip_opt {
+        Some(ip_norm) => {
+            let ip_hash = sha256_hex(ip_norm.as_bytes());
+            let mut pk = String::from("DCR_RL_IP#");
+            pk.push_str(&ip_hash[..16]);
+            pk.push('#');
+            push_u64(&mut pk, hour_bucket);
+            (pk, MAX_DCR_PER_IP_PER_HOUR)
+        }
+        None => {
+            let mut pk = String::from("DCR_RL_UNKNOWN#");
+            push_u64(&mut pk, hour_bucket);
+            (pk, MAX_DCR_UNKNOWN_IP_PER_HOUR)
+        }
+    };
+
     let id_bytes = get_random_bytes(12);
-    if id_bytes.len() != 12 {
+    let ev_rnd = get_random_bytes(8);
+    if id_bytes.len() != 12 || ev_rnd.len() != 8 {
         return (500, String::from(r#"{"error":"server_error"}"#));
     }
     let client_id = prefixed("hcid_", &bytes_to_hex(&id_bytes));
@@ -921,35 +1045,71 @@ pub(crate) fn oauth_register_inner(body_str: &str, client_ip: Option<&str>) -> (
     push_u64(&mut doc, now_s);
     doc.push('}');
 
-    let item = db::Item {
-        pk: prefixed("OAUTH_CLIENT#", &client_id),
+    let ttl_epoch_s = now_s.saturating_add(DCR_RL_TTL_SECONDS);
+    let mut ev_sk = String::from("E#");
+    push_u64_padded(&mut ev_sk, now_ms, 13);
+    ev_sk.push('#');
+    ev_sk.push_str(&bytes_to_hex(&ev_rnd));
+
+    let mut ev_doc = String::from(r#"{"client_id":""#);
+    ev_doc.push_str(&client_id);
+    ev_doc.push_str(r#"","createdAtMs":"#);
+    push_u64(&mut ev_doc, now_ms);
+    ev_doc.push_str(r#","ttlEpochS":"#);
+    push_u64(&mut ev_doc, ttl_epoch_s);
+    ev_doc.push('}');
+
+    let client_pk = prefixed("OAUTH_CLIENT#", &client_id);
+    let client_item = db::Item {
+        pk: client_pk.clone(),
         sk: None,
         attributes_json: doc,
     };
-    if db::put_item(TABLE_MCP, &item).is_err() {
-        return (500, String::from(r#"{"error":"server_error"}"#));
+    let rl_item = db::Item {
+        pk: rl_pk.clone(),
+        sk: Some(ev_sk),
+        attributes_json: ev_doc,
+    };
+
+    if let Err((st, desc)) = commit_dcr_rate_limited_with(
+        &rl_pk,
+        rl_limit,
+        count_dcr_rl_events,
+        || {
+            db::transact_write(&[
+                db::TransactItem {
+                    table: TABLE_MCP.to_string(),
+                    op: db::WriteOp::Put(client_item.clone()),
+                },
+                db::TransactItem {
+                    table: TABLE_MCP.to_string(),
+                    op: db::WriteOp::Put(rl_item.clone()),
+                },
+            ])
+            .map_err(|_| ())
+        },
+        || {
+            let _ = db::delete_item(
+                TABLE_MCP,
+                &db::KeyValue {
+                    pk: client_pk.clone(),
+                    sk: None,
+                },
+            );
+        },
+    ) {
+        let err_code = if st == 500 {
+            "server_error"
+        } else {
+            "temporarily_unavailable"
+        };
+        let mut e = String::from(r#"{"error":""#);
+        e.push_str(err_code);
+        e.push_str(r#"","error_description":""#);
+        push_json_escaped(&mut e, desc);
+        e.push_str(r#""}"#);
+        return (st, e);
     }
-
-    let ttl_epoch_s = (now_ms / 1000).saturating_add(DCR_RL_TTL_SECONDS);
-    let mut ip_rl_doc = String::from(r#"{"count":"#);
-    push_u64(&mut ip_rl_doc, prev_ip_count.saturating_add(1));
-    ip_rl_doc.push_str(r#","ttlEpochS":"#);
-    push_u64(&mut ip_rl_doc, ttl_epoch_s);
-    ip_rl_doc.push('}');
-    let _ = db::put_item(
-        TABLE_MCP,
-        &db::Item { pk: ip_rl_pk, sk: None, attributes_json: ip_rl_doc },
-    );
-
-    let mut global_rl_doc = String::from(r#"{"count":"#);
-    push_u64(&mut global_rl_doc, prev_global_count.saturating_add(1));
-    global_rl_doc.push_str(r#","ttlEpochS":"#);
-    push_u64(&mut global_rl_doc, ttl_epoch_s);
-    global_rl_doc.push('}');
-    let _ = db::put_item(
-        TABLE_MCP,
-        &db::Item { pk: global_rl_pk, sk: None, attributes_json: global_rl_doc },
-    );
 
     let mut resp = String::from(r#"{"client_id":""#);
     resp.push_str(&client_id);
@@ -963,14 +1123,37 @@ pub(crate) fn oauth_register_inner(body_str: &str, client_ip: Option<&str>) -> (
     (201, resp)
 }
 
+/// Extracts the trusted client IP from edge-injected headers ONLY (`x-solid-client-ip` taking
+/// priority over `cf-connecting-ip`). Never trusts spoofable `x-real-ip` or `x-forwarded-for` (`CAN-057`).
+pub(crate) fn extract_client_ip_from_headers(headers: &[(&str, &str)]) -> Option<String> {
+    let mut solid_ip: Option<&str> = None;
+    let mut cf_ip: Option<&str> = None;
+    for &(name, value) in headers {
+        if solid_ip.is_none() && name.eq_ignore_ascii_case("x-solid-client-ip") {
+            solid_ip = Some(value);
+        } else if cf_ip.is_none() && name.eq_ignore_ascii_case("cf-connecting-ip") {
+            cf_ip = Some(value);
+        }
+    }
+    solid_ip
+        .or(cf_ip)
+        .map(|raw| raw.split(',').next().unwrap_or(raw).trim())
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+        .map(|s| s.to_string())
+}
+
 #[cfg(target_arch = "wasm32")]
 fn extract_client_ip(request: &IncomingRequest) -> Option<String> {
-    if let Some(ip) = first_header(request, "x-solid-client-ip") {
-        return Some(ip);
+    let solid = first_header(request, "x-solid-client-ip");
+    let cf = first_header(request, "cf-connecting-ip");
+    let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(2);
+    if let Some(ref s) = solid {
+        hdrs.push(("x-solid-client-ip", s.as_str()));
     }
-    first_header(request, "cf-connecting-ip")
-        .or_else(|| first_header(request, "x-real-ip"))
-        .map(|raw| prefixed("untrusted:", raw.split(',').next().unwrap_or(&raw).trim()))
+    if let Some(ref c) = cf {
+        hdrs.push(("cf-connecting-ip", c.as_str()));
+    }
+    extract_client_ip_from_headers(&hdrs)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1618,54 +1801,86 @@ pub(crate) fn oauth_token_inner(body_str: &str) -> (u16, String) {
         pk: prefixed("OAUTH_CODE_USED#", &code_sha256),
         sk: None,
     };
-    if matches!(db::get_item(TABLE_MCP, &used_key, true), Ok(Some(_))) {
-        return (
-            400,
-            String::from(r#"{"error":"invalid_grant","error_description":"authorization code already redeemed"}"#),
-        );
+    match db::get_item(TABLE_MCP, &used_key, true) {
+        Ok(Some(_)) => {
+            return (
+                400,
+                String::from(r#"{"error":"invalid_grant","error_description":"authorization code already redeemed"}"#),
+            );
+        }
+        Err(_) => {
+            return (
+                503,
+                String::from(r#"{"error":"temporarily_unavailable","error_description":"authorization code storage unavailable"}"#),
+            );
+        }
+        Ok(None) => {}
     }
     let key = db::KeyValue {
         pk: prefixed("OAUTH_CODE#", &code_sha256),
         sk: None,
     };
-    let Ok(Some(item)) = db::get_item(TABLE_MCP, &key, true) else {
-        return (
-            400,
-            String::from(r#"{"error":"invalid_grant","error_description":"invalid or consumed code"}"#),
-        );
+    let item = match db::get_item(TABLE_MCP, &key, true) {
+        Ok(Some(it)) => it,
+        Ok(None) => {
+            return (
+                400,
+                String::from(r#"{"error":"invalid_grant","error_description":"invalid or consumed code"}"#),
+            );
+        }
+        Err(_) => {
+            return (
+                503,
+                String::from(r#"{"error":"temporarily_unavailable","error_description":"authorization code storage unavailable"}"#),
+            );
+        }
     };
-    // Single-use code: delete OAUTH_CODE# and tombstone OAUTH_CODE_USED# atomically (`WALLET-003`).
+
+    // `[CAN-057]` Linearizable single-winner claim BEFORE consuming the code so two concurrent
+    // `/oauth/token` calls racing the same code can NEVER both mint tokens.
     let now_ms = server_now_ms();
+    let used_ttl_epoch_s = (now_ms / 1000).saturating_add(3600);
+    let claim_pk = prefixed("OAUTH_CODE_CLAIM#", &code_sha256);
+    if let Err((st, _)) = claim_single_winner(&claim_pk, used_ttl_epoch_s) {
+        if st == 409 {
+            return (
+                400,
+                String::from(r#"{"error":"invalid_grant","error_description":"authorization code already redeemed"}"#),
+            );
+        }
+        return (
+            503,
+            String::from(r#"{"error":"temporarily_unavailable","error_description":"authorization code claim storage unavailable"}"#),
+        );
+    }
+
     let mut used_doc = String::from(r#"{"claimedAtMs":"#);
     push_u64(&mut used_doc, now_ms);
     used_doc.push_str(r#","ttlEpochS":"#);
-    push_u64(&mut used_doc, (now_ms / 1000).saturating_add(3600));
+    push_u64(&mut used_doc, used_ttl_epoch_s);
     used_doc.push('}');
-    if db::transact_write(&[
-        db::TransactItem {
-            table: TABLE_MCP.to_string(),
-            op: db::WriteOp::Delete(key.clone()),
-        },
-        db::TransactItem {
-            table: TABLE_MCP.to_string(),
-            op: db::WriteOp::Put(db::Item {
-                pk: used_key.pk.clone(),
-                sk: None,
-                attributes_json: used_doc,
-            }),
-        },
-    ])
-    .is_err()
-    {
-        return (
-            500,
-            String::from(r#"{"error":"server_error","error_description":"failed to consume authorization code"}"#),
-        );
-    }
+
+    let burn_code = || {
+        let _ = db::transact_write(&[
+            db::TransactItem {
+                table: TABLE_MCP.to_string(),
+                op: db::WriteOp::Delete(key.clone()),
+            },
+            db::TransactItem {
+                table: TABLE_MCP.to_string(),
+                op: db::WriteOp::Put(db::Item {
+                    pk: used_key.pk.clone(),
+                    sk: None,
+                    attributes_json: used_doc.clone(),
+                }),
+            },
+        ]);
+    };
 
     let doc = &item.attributes_json;
     let exp_ms = json_get_u64(doc, "expiresAtMs").unwrap_or(0);
     if now_ms > exp_ms {
+        burn_code();
         return (
             400,
             String::from(r#"{"error":"invalid_grant","error_description":"authorization code expired"}"#),
@@ -1674,6 +1889,7 @@ pub(crate) fn oauth_token_inner(body_str: &str) -> (u16, String) {
     // Always enforce exact redirect_uri & client_id match (`WALLET-009`).
     let stored_redir = json_get_str(doc, "redirect_uri").unwrap_or_default();
     if redirect_uri.is_empty() || redirect_uri != stored_redir {
+        burn_code();
         return (
             400,
             String::from(r#"{"error":"invalid_grant","error_description":"redirect_uri required and must match authorization request"}"#),
@@ -1681,6 +1897,7 @@ pub(crate) fn oauth_token_inner(body_str: &str) -> (u16, String) {
     }
     let stored_client_id = json_get_str(doc, "client_id").unwrap_or_default();
     if stored_client_id.is_empty() || req_client_id != stored_client_id {
+        burn_code();
         return (
             400,
             String::from(r#"{"error":"invalid_grant","error_description":"client_id required and must match authorization request"}"#),
@@ -1688,12 +1905,14 @@ pub(crate) fn oauth_token_inner(body_str: &str) -> (u16, String) {
     }
     let stored_challenge = json_get_str(doc, "code_challenge").unwrap_or_default();
     if !verify_pkce_s256(&verifier, &stored_challenge) {
+        burn_code();
         return (
             400,
             String::from(r#"{"error":"invalid_grant","error_description":"PKCE S256 verification failed"}"#),
         );
     }
     let Some(vault_id) = json_get_str(doc, "vaultId") else {
+        burn_code();
         return (400, String::from(r#"{"error":"invalid_grant"}"#));
     };
     let vault_auth_hash = json_get_str(doc, "vaultAuthHash").unwrap_or_default();
@@ -1702,12 +1921,13 @@ pub(crate) fn oauth_token_inner(body_str: &str) -> (u16, String) {
 
     let tok_bytes = get_random_bytes(24);
     if tok_bytes.len() != 24 {
+        burn_code();
         return (500, String::from(r#"{"error":"server_error"}"#));
     }
     let raw_token = prefixed("hp_mcp_", &bytes_to_hex(&tok_bytes));
     let tok_hash = sha256_hex(raw_token.as_bytes());
-    let now_ms = server_now_ms();
-    let tok_exp_ms = now_ms.saturating_add(MCP_TOKEN_TTL_MS);
+    let tok_now_ms = server_now_ms();
+    let tok_exp_ms = tok_now_ms.saturating_add(MCP_TOKEN_TTL_MS);
     let ttl_epoch_s = (tok_exp_ms / 1000).saturating_add(60);
 
     let mut tdoc = String::from(r#"{"vaultId":""#);
@@ -1719,7 +1939,7 @@ pub(crate) fn oauth_token_inner(body_str: &str) -> (u16, String) {
     tdoc.push_str(r#"","scope":""#);
     push_json_escaped(&mut tdoc, &granted_scope);
     tdoc.push_str(r#"","createdAtMs":"#);
-    push_u64(&mut tdoc, now_ms);
+    push_u64(&mut tdoc, tok_now_ms);
     tdoc.push_str(r#","expiresAtMs":"#);
     push_u64(&mut tdoc, tok_exp_ms);
     tdoc.push_str(r#","ttlEpochS":"#);
@@ -1733,14 +1953,28 @@ pub(crate) fn oauth_token_inner(body_str: &str) -> (u16, String) {
     idx_doc.push_str(r#"","scope":""#);
     push_json_escaped(&mut idx_doc, &granted_scope);
     idx_doc.push_str(r#"","createdAtMs":"#);
-    push_u64(&mut idx_doc, now_ms);
+    push_u64(&mut idx_doc, tok_now_ms);
     idx_doc.push_str(r#","expiresAtMs":"#);
     push_u64(&mut idx_doc, tok_exp_ms);
     idx_doc.push_str(r#","ttlEpochS":"#);
     push_u64(&mut idx_doc, ttl_epoch_s);
     idx_doc.push('}');
 
+    // Single atomic transaction (`CAN-057` / `WALLET-003`): Delete OAUTH_CODE#, Put immutable
+    // OAUTH_CODE_USED# tombstone (with TTL), Put MCPTOK#, and Put MCPTOK_IDX# together.
     if db::transact_write(&[
+        db::TransactItem {
+            table: TABLE_MCP.to_string(),
+            op: db::WriteOp::Delete(key),
+        },
+        db::TransactItem {
+            table: TABLE_MCP.to_string(),
+            op: db::WriteOp::Put(db::Item {
+                pk: used_key.pk,
+                sk: None,
+                attributes_json: used_doc,
+            }),
+        },
         db::TransactItem {
             table: TABLE_MCP.to_string(),
             op: db::WriteOp::Put(db::Item {
@@ -1760,7 +1994,10 @@ pub(crate) fn oauth_token_inner(body_str: &str) -> (u16, String) {
     ])
     .is_err()
     {
-        return (500, String::from(r#"{"error":"server_error"}"#));
+        return (
+            500,
+            String::from(r#"{"error":"server_error","error_description":"failed to consume authorization code"}"#),
+        );
     }
 
     let mut resp = String::from(r#"{"access_token":""#);
@@ -2386,12 +2623,24 @@ pub(crate) fn action_complete_inner(
     let verifier_id_hex = json_get_str(body_str, "verifier_id_hex")
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
 
+    let done_key = db::KeyValue {
+        pk: prefixed("ACTION_DONE#", id),
+        sk: None,
+    };
+    match db::get_item(TABLE_MCP, &done_key, true) {
+        Ok(Some(_)) => return (409, json_err_body("action has already been completed")),
+        Err(_) => return (503, json_err_body("action storage unavailable")),
+        Ok(None) => {}
+    }
+
     let key = db::KeyValue {
         pk: prefixed("ACTION#", id),
         sk: None,
     };
-    let Ok(Some(existing)) = db::get_item(TABLE_MCP, &key, true) else {
-        return (404, json_err_body("action not found"));
+    let existing = match db::get_item(TABLE_MCP, &key, true) {
+        Ok(Some(it)) => it,
+        Ok(None) => return (404, json_err_body("action not found")),
+        Err(_) => return (503, json_err_body("action storage unavailable")),
     };
     let old = &existing.attributes_json;
 
@@ -2557,21 +2806,25 @@ pub(crate) fn action_complete_inner(
     push_u64(&mut next, exp_ms);
     next.push('}');
 
+    let now_done_ms = server_now_ms();
+    let done_ttl = (now_done_ms / 1000).saturating_add(7200);
+    // `[CAN-057]` Linearizable single-winner claim before writing ACTION# + ACTION_DONE# tombstone
+    // so concurrent completion calls racing the same action_id cannot both succeed.
+    let claim_pk = prefixed("ACTION_CLAIM#", id);
+    if let Err((st, msg)) = claim_single_winner(&claim_pk, done_ttl) {
+        if st == 409 {
+            return (409, json_err_body("action has already been completed"));
+        }
+        return (st, json_err_body(msg));
+    }
+
     let item = db::Item {
         pk: prefixed("ACTION#", id),
         sk: None,
         attributes_json: next.clone(),
     };
-    let done_key = db::KeyValue {
-        pk: prefixed("ACTION_DONE#", id),
-        sk: None,
-    };
-    if matches!(db::get_item(TABLE_MCP, &done_key, true), Ok(Some(_))) {
-        return (409, json_err_body("action has already been completed"));
-    }
-    let done_ttl = (server_now_ms() / 1000).saturating_add(7200);
     let mut done_doc = String::from(r#"{"completedAtMs":"#);
-    push_u64(&mut done_doc, server_now_ms());
+    push_u64(&mut done_doc, now_done_ms);
     done_doc.push_str(r#","ttlEpochS":"#);
     push_u64(&mut done_doc, done_ttl);
     done_doc.push('}');

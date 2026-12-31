@@ -49,9 +49,27 @@ const URL_PROPERTY_KEYS = new Set([
 
 const PATH_PROPERTY_KEYS = new Set([
   "$pathname",
+  "$session_entry_pathname",
   "$prev_pageview_pathname",
   "$current_url_path",
   "pathname",
+]);
+
+const PRESERVED_SYSTEM_KEYS = new Set([
+  "$lib",
+  "$lib_version",
+  "$browser",
+  "$browser_version",
+  "$os",
+  "$os_version",
+  "$raw_user_agent",
+  "$session_id",
+  "$window_id",
+  "$device_id",
+  "distinct_id",
+  "$insert_id",
+  "$host",
+  "$session_entry_host",
 ]);
 
 export interface PosthogRuntimeConfig {
@@ -352,13 +370,33 @@ function sanitizeValue(val: unknown, key?: string, depth = 0): unknown {
   return undefined;
 }
 
+let activeProjectToken: string | null = null;
+
 export function sanitizeAnalyticsEvent(
-  event: CaptureResult | null | undefined
+  event: CaptureResult | null | undefined,
+  configuredToken?: string
 ): CaptureResult | null {
   if (!event) return null;
-  const sanitizedProps = event.properties
-    ? (sanitizeValue(event.properties) as Record<string, any>)
+  const expectedToken = configuredToken ?? activeProjectToken;
+  const rawProps = event.properties as Record<string, any> | undefined;
+  const sanitizedProps = rawProps
+    ? (sanitizeValue(rawProps) as Record<string, any>)
     : undefined;
+  if (rawProps && sanitizedProps) {
+    if (
+      typeof rawProps.token === "string" &&
+      (expectedToken
+        ? rawProps.token === expectedToken
+        : /^phc_[A-Za-z0-9_-]{12,}$/.test(rawProps.token))
+    ) {
+      sanitizedProps.token = rawProps.token;
+    }
+    for (const sysKey of PRESERVED_SYSTEM_KEYS) {
+      if (typeof rawProps[sysKey] === "string") {
+        sanitizedProps[sysKey] = rawProps[sysKey];
+      }
+    }
+  }
   const sanitizedSet = event.$set
     ? (sanitizeValue(event.$set) as Record<string, any>)
     : undefined;
@@ -375,6 +413,7 @@ export function sanitizeAnalyticsEvent(
 }
 
 export function buildPosthogInitOptions(cfg: PosthogRuntimeConfig): Partial<PostHogConfig> {
+  activeProjectToken = cfg.token;
   return {
     api_host: cfg.host,
     ...(cfg.uiHost ? { ui_host: cfg.uiHost } : {}),
