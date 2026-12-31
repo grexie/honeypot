@@ -2938,8 +2938,8 @@ export const App: React.FC = () => {
       } catch {}
       flash(
         recipientToCopy
-          ? `Faucet now uses GitHub Gist verification. Copied your ${asset === "FORT" ? "forts3 address" : "tFRC20 owner tag"} and opened fortitude.grexie.com.`
-          : "Faucet uses GitHub Gist verification. Opening fortitude.grexie.com/engineering/faucet/."
+          ? `Faucet uses GitHub login. Copied your ${asset === "FORT" ? "forts3 address" : "tFRC20 owner tag"} and opened fortitude.grexie.com.`
+          : "Faucet uses GitHub login. Opening fortitude.grexie.com/engineering/faucet/."
       );
     };
     try {

@@ -740,16 +740,25 @@ export function validateSlotSpecsForBytes(
 
 /**
  * Determines whether the Honeypot faucet buttons should redirect users to the verified
- * GitHub Gist claim UI on fortitude.grexie.com for both FORT and tFRC20.
+ * GitHub login claim UI on fortitude.grexie.com for both FORT and tFRC20.
  */
 export function shouldRedirectFaucetToGistUi(
   info: { verification?: string } | null | undefined,
   httpErrorMessage?: string
 ): boolean {
-  if (info?.verification === "github-gist-v1") return true;
+  if (info?.verification === "github-oauth-v1" || info?.verification === "github-gist-v1") {
+    return true;
+  }
   if (httpErrorMessage) {
     const lower = httpErrorMessage.toLowerCase();
-    if (lower.includes("gist") || lower.includes("http 403")) return true;
+    if (
+      lower.includes("github login") ||
+      lower.includes("sign in with github") ||
+      lower.includes("gist") ||
+      lower.includes("http 403")
+    ) {
+      return true;
+    }
   }
   return false;
 }

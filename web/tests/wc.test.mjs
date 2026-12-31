@@ -286,9 +286,12 @@ test("validateFortSignTransactionRequest full security matrix", () => {
   );
 });
 
-test("shouldRedirectFaucetToGistUi matches github-gist-v1 and 403/gist errors only", () => {
+test("shouldRedirectFaucetToGistUi matches github-oauth-v1, github-gist-v1, and 403/github login errors only", () => {
+  assert.equal(shouldRedirectFaucetToGistUi({ verification: "github-oauth-v1" }), true);
   assert.equal(shouldRedirectFaucetToGistUi({ verification: "github-gist-v1" }), true);
   assert.equal(shouldRedirectFaucetToGistUi(null, "HTTP 403: verification required"), true);
+  assert.equal(shouldRedirectFaucetToGistUi(null, "Sign in with GitHub to claim from the testnet faucet."), true);
+  assert.equal(shouldRedirectFaucetToGistUi(null, "Faucet now uses GitHub login."), true);
   assert.equal(shouldRedirectFaucetToGistUi(null, "Please submit a GitHub gist"), true);
   assert.equal(shouldRedirectFaucetToGistUi({ verification: "none" }), false);
   assert.equal(shouldRedirectFaucetToGistUi(null, "Cooldown active (HTTP 429)"), false);
