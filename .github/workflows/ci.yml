@@ -50,15 +50,15 @@ jobs:
           npm ci
           npm run build
 
-      - name: Run Rust host tests and check wasm32-wasip2 release target
-        working-directory: honeypot
-        run: |
-          cargo test --locked
-          cargo check --locked --target wasm32-wasip2 --release
-
       - name: Test and build Honeypot web frontend
         working-directory: honeypot/web
         run: |
           npm ci
           npm test
           npm run build
+
+      - name: Run Rust host tests and check wasm32-wasip2 release target
+        working-directory: honeypot
+        run: |
+          cargo test --locked
+          cargo check --locked --target wasm32-wasip2 --release
