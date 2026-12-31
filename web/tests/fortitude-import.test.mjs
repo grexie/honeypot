@@ -179,3 +179,44 @@ test("rejects tampered tokens, legacy ML-KEM-768 forts2: & Goldilocks forts1: ex
   assert.equal(fromRaw.normalizedKeyHex, rawSeed);
   assert.equal(fromRaw.account.address, deriveFortitudeFromMaster32(libFort.hexToBytes(rawSeed), 0).address);
 });
+
+test("scanFortOwnedNotes opens both v4 chainId-bound change notes and v3 legacy notes when chainId is passed", () => {
+  const account = deriveFortitudeFromMaster32(libFort.hexToBytes("22".repeat(32)), 0);
+  const wallet = toLibFortitudeWallet(account);
+  const payAddr = libFort.getWalletShieldedAddress(wallet);
+
+  const v4 = libFort.sealShieldedNote(
+    payAddr,
+    999_999_999_998_000_000_000_000n,
+    libFort.NATIVE_FORT_ASSET_ID,
+    new TextEncoder().encode("change"),
+    4314
+  );
+  const v3 = libFort.sealShieldedNote(
+    payAddr,
+    1_000_000_000_000_000_000n,
+    libFort.NATIVE_FORT_ASSET_ID,
+    new TextEncoder().encode("genesis")
+  );
+
+  const records = [
+    { leaf_index: 0, commitment: Array.from(v3.note.commitment), encrypted_note: v3.encrypted },
+    { leaf_index: 5, commitment: Array.from(v4.note.commitment), encrypted_note: v4.encrypted },
+  ];
+
+  // Without chainId, v4 note cannot open (this caused the Block 836 change-note blindness bug)
+  const withoutChain = fortitude.scanFortOwnedNotes(account, records);
+  assert.equal(withoutChain.length, 1);
+  assert.equal(withoutChain[0].leaf_index, 0);
+
+  // With chainId = 4314, both v3 genesis and v4 change notes open cleanly
+  const withChain = fortitude.scanFortOwnedNotes(account, records, 4314);
+  assert.equal(withChain.length, 2);
+  assert.equal(withChain[0].value, 1_000_000_000_000_000_000n);
+  assert.equal(withChain[1].leaf_index, 5);
+  assert.equal(withChain[1].value, 999_999_999_998_000_000_000_000n);
+
+  // Wrong chainId must NOT open the 4314 v4 note (cross-chain domain separation)
+  const wrongChain = fortitude.scanFortOwnedNotes(account, [records[1]], 4134);
+  assert.equal(wrongChain.length, 0);
+});

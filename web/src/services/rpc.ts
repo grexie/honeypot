@@ -780,7 +780,7 @@ export async function getFortitudeUnspentNotes(
           commitsChanged = true;
         }
       }
-      const newlyOwned = scanFortOwnedNotes(account, page.notes);
+      const newlyOwned = scanFortOwnedNotes(account, page.notes, network.chainId);
       for (const owned of newlyOwned) {
         const noteKey = `${targetEpoch}:${owned.leaf_index}`;
         acctState.ownedNotes.set(noteKey, { ...owned, epoch: targetEpoch });

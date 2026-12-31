@@ -233,9 +233,14 @@ export function parseFortTagHex(input: string): Uint8Array {
 
 export function scanFortOwnedNotes(
   account: FortitudeAccount,
-  records: ShieldedNoteRecord[]
+  records: ShieldedNoteRecord[],
+  chainId?: number
 ): OwnedShieldedNote[] {
-  return scanOwnedNotes(toLibFortitudeWallet(account), records);
+  return scanOwnedNotes(
+    toLibFortitudeWallet(account),
+    records,
+    chainId !== undefined ? { chainId } : undefined
+  );
 }
 
 function requireExplicitFortChainId(chainId: number): number {
