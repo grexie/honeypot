@@ -2,15 +2,18 @@
  * Honeypot — End-to-End Encrypted WalletConnect Cross-Tab & Cloud Relay Service
  *
  * Transport:
- * - Primary real-time channel: Solid Hosted Lambda WebSocket (`wss://<host>/ws/wc`) + browser
- *   `BroadcastChannel` for instant <5ms same-origin tab wakeup.
- * - Guaranteed durable delivery channel: `solid:db` encrypted mailbox (`/api/wc/publish`,
- *   `/api/wc/poll`, `/api/wc/ack`) so cross-origin dApp tabs, mobile devices, and cold-started
- *   wallet tabs NEVER miss a session proposal or transaction signing request!
+ * - Primary real-time channel: Authenticated, topic-scoped, self-healing Solid Hosted Lambda
+ *   WebSocket (`wss://<host>/ws/wc`) + browser `BroadcastChannel` for instant <5ms same-origin
+ *   tab wakeup. Zero idle HTTP polling (`/api/wc/poll` is never called by Honeypot!).
+ * - Guaranteed durable delivery channel: `solid:db` encrypted mailbox persisted on WS `publish`
+ *   (with one-shot HTTP `POST /api/wc/publish` fallback only while disconnected), automatically
+ *   replayed on every WS connect/reconnect via authenticated `subscribe` with `afterSk` cursors.
  *
  * Cryptography:
- * - Every message is E2E encrypted using X25519 ECDH + HKDF-SHA256 + AES-256-GCM (`wcCrypto.ts`).
- * - Relay server ONLY sees opaque `topic` hashes and AES-GCM ciphertexts.
+ * - Every message is E2E encrypted using Hybrid X25519 + ML-KEM-1024 + HKDF-SHA256 + AES-256-GCM
+ *   (`wcCrypto.ts`).
+ * - Relay server ONLY sees opaque `topic` hashes and AES-GCM ciphertexts, and enforces
+ *   topic-scoped HKDF `auth` before subscribing or pushing frames.
  */
 
 import {
@@ -81,13 +84,603 @@ export interface WcPendingRequest {
   ts: number;
 }
 
-interface RelayEnvelope {
+export interface RelayEnvelope {
   id: string;
   topic: string;
   sender: string;
   ciphertext: string;
   ts: number;
   sk?: string;
+}
+
+export interface WebSocketLike {
+  readonly readyState: number;
+  onopen: ((ev: any) => void) | null;
+  onmessage: ((ev: { data: any }) => void) | null;
+  onerror: ((ev: any) => void) | null;
+  onclose: ((ev: any) => void) | null;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+}
+
+export interface SelfHealingRelaySocketOptions {
+  relayOrigin?: string;
+  heartbeatMs?: number;
+  watchdogMs?: number;
+  baseBackoffMs?: number;
+  maxBackoffMs?: number;
+  publishAckTimeoutMs?: number;
+  keepAliveWhenEmpty?: boolean;
+  jitterFn?: (max: number) => number;
+  webSocketFactory?: (url: string) => WebSocketLike;
+  fetchFn?: typeof fetch;
+  eventTargetWindow?: EventTarget | null;
+  eventTargetDocument?: (EventTarget & { visibilityState?: string }) | null;
+}
+
+const WS_CONNECTING = 0;
+const WS_OPEN = 1;
+
+class RelayPublishRejectedError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number
+  ) {
+    super(message);
+    this.name = "RelayPublishRejectedError";
+  }
+}
+
+class RelayTransportUnavailableError extends Error {
+  constructor(message = "WebSocket transport unavailable") {
+    super(message);
+    this.name = "RelayTransportUnavailableError";
+  }
+}
+
+function resolveRelayWsUrl(relayOrigin: string): string | null {
+  try {
+    const base =
+      relayOrigin ||
+      (typeof window !== "undefined" && window.location?.origin ? window.location.origin : "");
+    if (!base) return null;
+    const url = new URL(base);
+    if (url.protocol === "https:") {
+      url.protocol = "wss:";
+    } else if (
+      url.protocol === "http:" &&
+      (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]")
+    ) {
+      url.protocol = "ws:";
+    } else {
+      return null;
+    }
+    url.pathname = "/ws/wc";
+    url.search = "";
+    url.hash = "";
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+interface PendingPublishWaiter {
+  resolve: () => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * Authenticated, topic-scoped, self-healing WalletConnect relay WebSocket client.
+ *
+ * - Exponential backoff with jitter (`400ms` -> `15_000ms`), resetting on `open`.
+ * - Immediate self-heal on `window` `"online"` and `document` `"visibilitychange"` (`"visible"`).
+ * - App-level heartbeat (`{"type":"ping","ts":...}` every `25_000ms`) with a `10_000ms`
+ *   liveness watchdog that force-closes and reconnects silently dead Safari/NAT sockets.
+ * - Tracks `Map<topic, { auth, afterSk? }>` and re-subscribes ALL topics on every `open` /
+ *   reconnect so missed envelopes are replayed automatically in the `subscribed` response frame.
+ * - Publishes & acks directly over WS when open, with one-shot HTTP fallback ONLY if offline.
+ */
+export class SelfHealingRelaySocket {
+  private readonly relayOrigin: string;
+  private readonly wsUrl: string | null;
+  private readonly heartbeatMs: number;
+  private readonly watchdogMs: number;
+  private readonly baseBackoffMs: number;
+  private readonly maxBackoffMs: number;
+  private readonly publishAckTimeoutMs: number;
+  private readonly keepAliveWhenEmpty: boolean;
+  private readonly jitterFn: (max: number) => number;
+  private readonly wsFactory: (url: string) => WebSocketLike;
+  private readonly fetchFn: typeof fetch;
+  private readonly winTarget: EventTarget | null;
+  private readonly docTarget: (EventTarget & { visibilityState?: string }) | null;
+
+  private ws: WebSocketLike | null = null;
+  private topics = new Map<string, { auth: string; afterSk?: string }>();
+  private topicListeners = new Map<string, Set<(env: RelayEnvelope) => void>>();
+  private pendingPublishes = new Map<string, PendingPublishWaiter>();
+  private reconnectAttempt = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  private started = false;
+  private closed = false;
+  private envListenersAttached = false;
+
+  public onMessage?: (env: RelayEnvelope) => void;
+
+  private readonly handleOnline = (): void => {
+    if (this.closed || !this.started) return;
+    if (this.topics.size === 0 && !this.keepAliveWhenEmpty) return;
+    if (this.ws && this.ws.readyState === WS_OPEN) {
+      this.sendPingWithWatchdog(Math.min(this.watchdogMs, 5_000));
+    } else {
+      this.reconnectAttempt = 0;
+      this.forceReconnect();
+    }
+  };
+
+  private readonly handleVisibilityChange = (): void => {
+    if (this.closed || !this.started) return;
+    if (this.docTarget?.visibilityState && this.docTarget.visibilityState !== "visible") return;
+    if (this.topics.size === 0 && !this.keepAliveWhenEmpty) return;
+    if (this.ws && this.ws.readyState === WS_OPEN) {
+      // Probe immediately to heal silently dead Safari background sockets.
+      this.sendPingWithWatchdog(Math.min(this.watchdogMs, 5_000));
+    } else {
+      this.reconnectAttempt = 0;
+      this.forceReconnect();
+    }
+  };
+
+  constructor(options?: SelfHealingRelaySocketOptions) {
+    this.relayOrigin = (
+      options?.relayOrigin ??
+      (typeof window !== "undefined" && window.location?.origin ? window.location.origin : "")
+    ).replace(/\/+$/, "");
+    this.wsUrl = resolveRelayWsUrl(this.relayOrigin);
+    this.heartbeatMs = options?.heartbeatMs ?? 25_000;
+    this.watchdogMs = options?.watchdogMs ?? 10_000;
+    this.baseBackoffMs = options?.baseBackoffMs ?? 400;
+    this.maxBackoffMs = options?.maxBackoffMs ?? 15_000;
+    this.publishAckTimeoutMs = options?.publishAckTimeoutMs ?? 4_000;
+    this.keepAliveWhenEmpty = options?.keepAliveWhenEmpty ?? false;
+    this.jitterFn = options?.jitterFn ?? ((max: number) => Math.random() * max);
+    this.wsFactory =
+      options?.webSocketFactory ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
+    this.fetchFn = options?.fetchFn ?? ((...args) => fetch(...args));
+    this.winTarget =
+      options?.eventTargetWindow !== undefined
+        ? options.eventTargetWindow
+        : typeof window !== "undefined"
+          ? window
+          : null;
+    this.docTarget =
+      options?.eventTargetDocument !== undefined
+        ? options.eventTargetDocument
+        : typeof document !== "undefined"
+          ? document
+          : null;
+  }
+
+  get isOpen(): boolean {
+    return Boolean(this.ws && this.ws.readyState === WS_OPEN);
+  }
+
+  get subscribedTopics(): string[] {
+    return Array.from(this.topics.keys());
+  }
+
+  getCursor(topic: string): string | undefined {
+    return this.topics.get(topic)?.afterSk;
+  }
+
+  setCursor(topic: string, sk: string): void {
+    const entry = this.topics.get(topic);
+    if (!entry || !sk) return;
+    if (!entry.afterSk || sk > entry.afterSk) {
+      entry.afterSk = sk;
+    }
+  }
+
+  addTopicListener(topic: string, listener: (env: RelayEnvelope) => void): () => void {
+    let set = this.topicListeners.get(topic);
+    if (!set) {
+      set = new Set();
+      this.topicListeners.set(topic, set);
+    }
+    set.add(listener);
+    return () => {
+      const cur = this.topicListeners.get(topic);
+      if (!cur) return;
+      cur.delete(listener);
+      if (cur.size === 0) this.topicListeners.delete(topic);
+    };
+  }
+
+  start(): void {
+    if (this.closed) return;
+    this.started = true;
+    this.attachEnvListeners();
+    if (this.topics.size > 0 || this.keepAliveWhenEmpty) {
+      this.ensureConnected();
+    }
+  }
+
+  subscribe(topic: string, auth: string, afterSk?: string): void {
+    if (this.closed) return;
+    const prev = this.topics.get(topic);
+    const effectiveAfterSk =
+      afterSk && (!prev?.afterSk || afterSk > prev.afterSk) ? afterSk : prev?.afterSk;
+    this.topics.set(topic, { auth, afterSk: effectiveAfterSk });
+    this.started = true;
+    this.attachEnvListeners();
+    if (this.ws && this.ws.readyState === WS_OPEN) {
+      this.sendJson({
+        type: "subscribe",
+        topics: [
+          effectiveAfterSk
+            ? { topic, auth, afterSk: effectiveAfterSk }
+            : { topic, auth },
+        ],
+      });
+    } else {
+      this.ensureConnected();
+    }
+  }
+
+  unsubscribe(topic: string): void {
+    if (!this.topics.delete(topic)) return;
+    if (this.ws && this.ws.readyState === WS_OPEN) {
+      this.sendJson({ type: "unsubscribe", topics: [topic] });
+    }
+  }
+
+  disconnectIfIdle(): void {
+    if (this.topics.size > 0 || this.keepAliveWhenEmpty) return;
+    this.clearTimers();
+    const sock = this.ws;
+    this.ws = null;
+    this.failPendingPublishes(new RelayTransportUnavailableError("Socket closed while idle"));
+    if (sock) {
+      try {
+        sock.close(1000, "idle");
+      } catch {}
+    }
+  }
+
+  close(): void {
+    this.closed = true;
+    this.started = false;
+    this.detachEnvListeners();
+    this.clearTimers();
+    this.topics.clear();
+    this.topicListeners.clear();
+    this.failPendingPublishes(new RelayTransportUnavailableError("Socket closed"));
+    const sock = this.ws;
+    this.ws = null;
+    if (sock) {
+      try {
+        sock.close(1000, "closed");
+      } catch {}
+    }
+  }
+
+  async publish(env: RelayEnvelope, auth: string): Promise<void> {
+    if (this.ws && this.ws.readyState === WS_OPEN) {
+      try {
+        await this.publishOverWs(env, auth);
+        return;
+      } catch (err) {
+        if (err instanceof RelayPublishRejectedError) {
+          throw new Error(`WalletConnect relay publish failed: ${err.message} (HTTP ${err.status})`);
+        }
+        // Transport dropped or timed out mid-flight -> fall back once to HTTP POST /api/wc/publish
+      }
+    }
+    await this.publishOverHttp(env, auth);
+  }
+
+  async ack(topic: string, auth: string, sks: string[]): Promise<void> {
+    if (sks.length === 0) return;
+    if (this.ws && this.ws.readyState === WS_OPEN) {
+      if (this.sendJson({ type: "ack", topic, auth, sks })) {
+        return;
+      }
+    }
+    try {
+      await this.fetchFn(`${this.relayOrigin}/api/wc/ack`, {
+        method: "POST",
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "error",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ topic, auth, sks }),
+      });
+    } catch {}
+  }
+
+  private publishOverWs(env: RelayEnvelope, auth: string): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingPublishes.delete(env.id);
+        reject(new RelayTransportUnavailableError("WebSocket publish ack timed out"));
+      }, this.publishAckTimeoutMs);
+      this.pendingPublishes.set(env.id, { resolve, reject, timer });
+      const sent = this.sendJson({
+        type: "publish",
+        id: env.id,
+        topic: env.topic,
+        sender: env.sender,
+        ciphertext: env.ciphertext,
+        ts: env.ts,
+        auth,
+      });
+      if (!sent) {
+        clearTimeout(timer);
+        this.pendingPublishes.delete(env.id);
+        reject(new RelayTransportUnavailableError("WebSocket send failed"));
+      }
+    });
+  }
+
+  private async publishOverHttp(env: RelayEnvelope, auth: string): Promise<void> {
+    const pubRes = await this.fetchFn(`${this.relayOrigin}/api/wc/publish`, {
+      method: "POST",
+      credentials: "omit",
+      cache: "no-store",
+      redirect: "error",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...env, auth }),
+    });
+    if (!pubRes.ok) {
+      let errText = `HTTP ${pubRes.status}`;
+      try {
+        const errJson = (await pubRes.json()) as { error?: string };
+        if (errJson?.error) errText = `${errJson.error} (HTTP ${pubRes.status})`;
+      } catch {}
+      throw new Error(`WalletConnect relay publish failed: ${errText}`);
+    }
+  }
+
+  private attachEnvListeners(): void {
+    if (this.envListenersAttached) return;
+    this.envListenersAttached = true;
+    try {
+      this.winTarget?.addEventListener("online", this.handleOnline);
+    } catch {}
+    try {
+      this.docTarget?.addEventListener("visibilitychange", this.handleVisibilityChange);
+    } catch {}
+  }
+
+  private detachEnvListeners(): void {
+    if (!this.envListenersAttached) return;
+    this.envListenersAttached = false;
+    try {
+      this.winTarget?.removeEventListener("online", this.handleOnline);
+    } catch {}
+    try {
+      this.docTarget?.removeEventListener("visibilitychange", this.handleVisibilityChange);
+    } catch {}
+  }
+
+  private clearTimers(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.watchdogTimer !== null) {
+      clearTimeout(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+  }
+
+  private clearWatchdog(): void {
+    if (this.watchdogTimer !== null) {
+      clearTimeout(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+  }
+
+  private failPendingPublishes(err: Error): void {
+    for (const [, waiter] of this.pendingPublishes.entries()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(err);
+    }
+    this.pendingPublishes.clear();
+  }
+
+  private sendJson(obj: unknown): boolean {
+    if (!this.ws || this.ws.readyState !== WS_OPEN) return false;
+    try {
+      this.ws.send(JSON.stringify(obj));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private sendPingWithWatchdog(timeoutMs?: number): void {
+    if (this.closed || !this.ws || this.ws.readyState !== WS_OPEN) return;
+    const sent = this.sendJson({ type: "ping", ts: Date.now() });
+    if (!sent) {
+      this.forceReconnect();
+      return;
+    }
+    if (this.watchdogTimer === null) {
+      const waitMs = timeoutMs ?? this.watchdogMs;
+      this.watchdogTimer = setTimeout(() => {
+        this.watchdogTimer = null;
+        this.forceReconnect();
+      }, waitMs);
+    }
+  }
+
+  private ensureConnected(): void {
+    if (this.closed || !this.wsUrl) return;
+    if (
+      this.ws &&
+      (this.ws.readyState === WS_OPEN || this.ws.readyState === WS_CONNECTING)
+    ) {
+      return;
+    }
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.openSocket();
+  }
+
+  private forceReconnect(): void {
+    if (this.closed) return;
+    this.clearTimers();
+    const old = this.ws;
+    this.ws = null;
+    this.failPendingPublishes(new RelayTransportUnavailableError("WebSocket reconnecting"));
+    if (old) {
+      try {
+        old.close(4000, "reconnect");
+      } catch {}
+    }
+    if (this.started && (this.topics.size > 0 || this.keepAliveWhenEmpty)) {
+      this.openSocket();
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closed || !this.started) return;
+    if (this.topics.size === 0 && !this.keepAliveWhenEmpty) return;
+    if (this.reconnectTimer !== null) return;
+    const exp = Math.min(this.maxBackoffMs, this.baseBackoffMs * Math.pow(2, this.reconnectAttempt));
+    const jitter = this.jitterFn(Math.max(1, Math.floor(exp * 0.25)));
+    const delay = Math.min(this.maxBackoffMs, Math.max(1, Math.round(exp * 0.85 + jitter)));
+    this.reconnectAttempt = Math.min(this.reconnectAttempt + 1, 10);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.openSocket();
+    }, delay);
+  }
+
+  private openSocket(): void {
+    if (this.closed || !this.wsUrl) return;
+    if (this.topics.size === 0 && !this.keepAliveWhenEmpty) return;
+    let sock: WebSocketLike;
+    try {
+      sock = this.wsFactory(this.wsUrl);
+    } catch {
+      this.scheduleReconnect();
+      return;
+    }
+    this.ws = sock;
+
+    sock.onopen = () => {
+      if (this.ws !== sock || this.closed) return;
+      this.reconnectAttempt = 0;
+      this.clearWatchdog();
+      if (this.heartbeatTimer !== null) clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = setInterval(() => {
+        this.sendPingWithWatchdog();
+      }, this.heartbeatMs);
+
+      if (this.topics.size > 0) {
+        const topicsPayload = Array.from(this.topics.entries()).map(([topic, entry]) =>
+          entry.afterSk
+            ? { topic, auth: entry.auth, afterSk: entry.afterSk }
+            : { topic, auth: entry.auth }
+        );
+        this.sendJson({ type: "subscribe", topics: topicsPayload });
+      }
+    };
+
+    sock.onmessage = (ev) => {
+      if (this.ws !== sock || this.closed) return;
+      this.clearWatchdog();
+      let msg: any;
+      try {
+        msg = JSON.parse(String(ev.data));
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== "object") return;
+
+      if (msg.type === "subscribed") {
+        if (Array.isArray(msg.messages)) {
+          for (const env of msg.messages) {
+            if (env && typeof env === "object") {
+              this.dispatchEnvelope(env as RelayEnvelope);
+            }
+          }
+        }
+        return;
+      }
+      if (msg.type === "message") {
+        if (msg.message && typeof msg.message === "object") {
+          this.dispatchEnvelope(msg.message as RelayEnvelope);
+        }
+        return;
+      }
+      if (msg.type === "published" && typeof msg.id === "string") {
+        const waiter = this.pendingPublishes.get(msg.id);
+        if (waiter) {
+          clearTimeout(waiter.timer);
+          this.pendingPublishes.delete(msg.id);
+          waiter.resolve();
+        }
+        return;
+      }
+      if (msg.type === "error" && msg.action === "publish" && typeof msg.id === "string") {
+        const waiter = this.pendingPublishes.get(msg.id);
+        if (waiter) {
+          clearTimeout(waiter.timer);
+          this.pendingPublishes.delete(msg.id);
+          waiter.reject(
+            new RelayPublishRejectedError(
+              typeof msg.error === "string" ? msg.error : "relay publish rejected",
+              typeof msg.status === "number" ? msg.status : 400
+            )
+          );
+        }
+      }
+    };
+
+    sock.onerror = () => {
+      // Let onclose drive backoff/reconnect cleanly without double scheduling.
+    };
+
+    sock.onclose = () => {
+      if (this.ws !== sock) return;
+      this.ws = null;
+      if (this.heartbeatTimer !== null) {
+        clearInterval(this.heartbeatTimer);
+        this.heartbeatTimer = null;
+      }
+      this.clearWatchdog();
+      this.failPendingPublishes(new RelayTransportUnavailableError("WebSocket closed"));
+      if (!this.closed && this.started && (this.topics.size > 0 || this.keepAliveWhenEmpty)) {
+        this.scheduleReconnect();
+      }
+    };
+  }
+
+  private dispatchEnvelope(env: RelayEnvelope): void {
+    const topicSet = this.topicListeners.get(env.topic);
+    if (topicSet) {
+      for (const fn of Array.from(topicSet)) {
+        try {
+          fn(env);
+        } catch {}
+      }
+    }
+    try {
+      this.onMessage?.(env);
+    } catch {}
+  }
 }
 
 const LEGACY_SESSIONS_STORAGE_KEY = "honeypot:wc_sessions:v1";
@@ -183,6 +776,7 @@ export async function loadSavedWcSessions(): Promise<WcActiveSession[]> {
       localStorage.removeItem(SESSIONS_STORAGE_KEY);
       sessionStorage.removeItem(LEGACY_SESSIONS_STORAGE_KEY);
     } catch {}
+    if (typeof sessionStorage === "undefined") return [];
     const raw = sessionStorage.getItem(SESSIONS_STORAGE_KEY);
     if (!raw) return [];
     const env = JSON.parse(raw) as { v?: number; iv?: string; ct?: string };
@@ -215,6 +809,7 @@ export async function saveWcSessions(sessions: WcActiveSession[]): Promise<void>
     sessionStorage.removeItem(LEGACY_SESSIONS_STORAGE_KEY);
   } catch {}
   try {
+    if (typeof sessionStorage === "undefined") return;
     if (sessions.length === 0) {
       sessionStorage.removeItem(SESSIONS_STORAGE_KEY);
       return;
@@ -255,6 +850,7 @@ function loadSeenReplayIds(): Map<string, number> {
   const out = new Map<string, number>();
   const now = Date.now();
   try {
+    if (typeof sessionStorage === "undefined") return out;
     const raw = sessionStorage.getItem(SEEN_IDS_STORAGE_KEY);
     if (!raw) return out;
     const entries = JSON.parse(raw) as Array<[string, number]>;
@@ -277,7 +873,9 @@ function saveSeenReplayIds(map: Map<string, number>): void {
   }
   const bounded = pruned.slice(-512);
   try {
-    sessionStorage.setItem(SEEN_IDS_STORAGE_KEY, JSON.stringify(bounded));
+    if (typeof sessionStorage !== "undefined") {
+      sessionStorage.setItem(SEEN_IDS_STORAGE_KEY, JSON.stringify(bounded));
+    }
   } catch {}
 }
 
@@ -286,9 +884,8 @@ async function publishEncrypted(
   keyHex: string,
   senderId: string,
   payload: unknown,
-  ws?: WebSocket | null,
-  bc?: BroadcastChannel | null,
-  relayOrigin = ""
+  relay: SelfHealingRelaySocket,
+  bc?: BroadcastChannel | null
 ): Promise<void> {
   const id = generateCsprngId("msg", 12);
   const ts = Date.now();
@@ -305,94 +902,25 @@ async function publishEncrypted(
     bc?.postMessage(env);
   } catch {}
 
-  // 2. Instant Lambda WebSocket notification
-  try {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(env));
-    }
-  } catch {}
-
-  // 3. Durable solid:db encrypted mailbox (guarantees delivery across tabs/devices/replicas)
-  const pubRes = await fetch(`${relayOrigin}/api/wc/publish`, {
-    method: "POST",
-    credentials: "omit",
-    cache: "no-store",
-    redirect: "error",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ ...env, auth }),
-  });
-  if (!pubRes.ok) {
-    let errText = `HTTP ${pubRes.status}`;
-    try {
-      const errJson = (await pubRes.json()) as { error?: string };
-      if (errJson?.error) errText = `${errJson.error} (HTTP ${pubRes.status})`;
-    } catch {}
-    throw new Error(`WalletConnect relay publish failed: ${errText}`);
-  }
-}
-
-async function pollTopic(
-  topic: string,
-  keyHex: string,
-  afterSk?: string,
-  relayOrigin = ""
-): Promise<RelayEnvelope[]> {
-  const auth = await deriveRelayAuthHex(keyHex);
-  const all: RelayEnvelope[] = [];
-  let cursor = afterSk;
-  for (let page = 0; page < 25; page++) {
-    const res = await fetch(`${relayOrigin}/api/wc/poll`, {
-      method: "POST",
-      credentials: "omit",
-      cache: "no-store",
-      redirect: "error",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ topic, auth, afterSk: cursor, limit: 40 }),
-    });
-    if (!res.ok) break;
-    const data = await res.json();
-    const msgs = Array.isArray(data?.messages) ? (data.messages as RelayEnvelope[]) : [];
-    all.push(...msgs);
-    const nextSk = typeof data?.nextSk === "string" && data.nextSk.length > 0 ? data.nextSk : undefined;
-    if (!nextSk || nextSk === cursor) break;
-    cursor = nextSk;
-  }
-  return all;
-}
-
-async function ackTopic(
-  topic: string,
-  keyHex: string,
-  sks: string[],
-  relayOrigin = ""
-): Promise<void> {
-  if (sks.length === 0) return;
-  try {
-    const auth = await deriveRelayAuthHex(keyHex);
-    await fetch(`${relayOrigin}/api/wc/ack`, {
-      method: "POST",
-      credentials: "omit",
-      cache: "no-store",
-      redirect: "error",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ topic, auth, sks }),
-    });
-  } catch {}
+  // 2. Durable solid:db persistence + real-time topic-scoped WS push (with offline HTTP fallback)
+  await relay.publish(env, auth);
 }
 
 const MAX_SEEN_REPLAY_IDS = 2048;
 
 /**
  * Wallet-side E2E WalletConnect Engine (runs inside the Honeypot Wallet tab).
+ * Uses `SelfHealingRelaySocket` exclusively — zero HTTP polling!
  */
 export class HoneypotWcWalletEngine {
   private readonly selfId = generateCsprngId("wallet", 12);
   private sessions = new Map<string, WcActiveSession>();
+  private sessionAuths = new Map<string, string>();
   private seenReplayIds = loadSeenReplayIds();
-  private cursors = new Map<string, string>();
-  private ws: WebSocket | null = null;
+  private bcTopicListeners = new Map<string, Set<(env: RelayEnvelope) => void>>();
+  private readonly relay: SelfHealingRelaySocket;
   private bc: BroadcastChannel | null = null;
-  private pollTimer: number | null = null;
+  private stopped = false;
 
   public onProposal?: (proposal: WcSessionProposal) => void;
   public onRequest?: (req: WcPendingRequest) => void;
@@ -419,61 +947,62 @@ export class HoneypotWcWalletEngine {
     return false;
   }
 
-  constructor() {
+  constructor(options?: { relayOrigin?: string; relaySocket?: SelfHealingRelaySocket }) {
     try {
       localStorage.removeItem(LEGACY_SESSIONS_STORAGE_KEY);
       sessionStorage.removeItem(LEGACY_SESSIONS_STORAGE_KEY);
     } catch {}
+    this.relay =
+      options?.relaySocket ?? new SelfHealingRelaySocket({ relayOrigin: options?.relayOrigin });
+    this.relay.onMessage = (env) => {
+      void this.handleRelaySessionEnvelope(env);
+    };
   }
 
   start(): void {
-    void loadSavedWcSessions().then((saved) => {
-      if (saved.length > 0) {
-        for (const s of saved) {
-          if (!this.sessions.has(s.sessionTopic)) {
-            this.sessions.set(s.sessionTopic, s);
+    this.stopped = false;
+    this.relay.start();
+    void loadSavedWcSessions().then(async (saved) => {
+      if (this.stopped || saved.length === 0) return;
+      for (const s of saved) {
+        if (!this.sessions.has(s.sessionTopic)) {
+          this.sessions.set(s.sessionTopic, s);
+          const auth = await this.getSessionAuth(s);
+          if (!this.stopped) {
+            this.relay.subscribe(s.sessionTopic, auth);
           }
         }
+      }
+      if (!this.stopped) {
         this.onSessionsChanged?.(this.getSessions());
       }
     });
     if (typeof BroadcastChannel !== "undefined") {
       this.bc = new BroadcastChannel("honeypot:wc:e2e:v2");
       this.bc.onmessage = (ev) => {
-        if (ev.data) void this.handleEnvelope(ev.data as RelayEnvelope);
+        if (!ev.data || typeof ev.data !== "object") return;
+        const env = ev.data as RelayEnvelope;
+        const listeners = this.bcTopicListeners.get(env.topic);
+        if (listeners) {
+          for (const fn of Array.from(listeners)) {
+            try {
+              fn(env);
+            } catch {}
+          }
+        }
+        void this.handleEnvelope(env);
       };
     }
-    this.connectWs();
-    this.pollTimer = window.setInterval(() => {
-      void this.pollAllSessions();
-    }, 1800);
   }
 
   stop(): void {
-    if (this.pollTimer) window.clearInterval(this.pollTimer);
-    try {
-      this.ws?.close();
-    } catch {}
+    this.stopped = true;
+    this.bcTopicListeners.clear();
+    this.relay.close();
     try {
       this.bc?.close();
     } catch {}
-  }
-
-  private connectWs(): void {
-    try {
-      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws/wc`);
-      ws.onmessage = (ev) => {
-        try {
-          const env = JSON.parse(String(ev.data)) as RelayEnvelope;
-          void this.handleEnvelope(env);
-        } catch {}
-      };
-      ws.onclose = () => {
-        this.ws = null;
-      };
-      this.ws = ws;
-    } catch {}
+    this.bc = null;
   }
 
   getSessions(): WcActiveSession[] {
@@ -484,40 +1013,78 @@ export class HoneypotWcWalletEngine {
     return this.sessions.get(topic);
   }
 
+  private async getSessionAuth(session: WcActiveSession): Promise<string> {
+    const cached = this.sessionAuths.get(session.sessionTopic);
+    if (cached) return cached;
+    const auth = await deriveRelayAuthHex(session.sessionKeyHex);
+    this.sessionAuths.set(session.sessionTopic, auth);
+    return auth;
+  }
+
+  private addBcTopicListener(topic: string, listener: (env: RelayEnvelope) => void): () => void {
+    let set = this.bcTopicListeners.get(topic);
+    if (!set) {
+      set = new Set();
+      this.bcTopicListeners.set(topic, set);
+    }
+    set.add(listener);
+    return () => {
+      const cur = this.bcTopicListeners.get(topic);
+      if (!cur) return;
+      cur.delete(listener);
+      if (cur.size === 0) this.bcTopicListeners.delete(topic);
+    };
+  }
+
   /**
    * Pairs with a dApp from a `wc:...` URI (either passed via `#wc=`/`?wc=` when opened in a new tab,
    * or pasted/scanned by the user in the WalletConnect modal).
+   * Event-driven over `SelfHealingRelaySocket` + `BroadcastChannel` (zero polling).
    */
-  async pairFromUri(rawUri: string): Promise<WcSessionProposal> {
+  async pairFromUri(rawUri: string, timeoutMs = 15_000): Promise<WcSessionProposal> {
     const parsed = parseWcUri(rawUri);
-    // Notify dApp that the Wallet tab is awake & listening on the pairing topic
-    await publishEncrypted(
-      parsed.topic,
-      parsed.symKey,
-      this.selfId,
-      { type: "wc_wallet_ready", ts: Date.now() },
-      this.ws,
-      this.bc
-    );
+    const pairingAuth = await deriveRelayAuthHex(parsed.symKey);
 
-    // Poll pairing topic for dApp's encrypted session_propose (up to 15s)
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
-      const msgs = await pollTopic(parsed.topic, parsed.symKey);
-      for (const m of msgs) {
-        if (m.sender === this.selfId) continue;
+    let settled = false;
+    const cleanups: Array<() => void> = [];
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const proposalPromise = new Promise<WcSessionProposal>((resolve, reject) => {
+      const finishResolve = (proposal: WcSessionProposal) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) clearTimeout(timer);
+        this.onProposal?.(proposal);
+        resolve(proposal);
+      };
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) clearTimeout(timer);
+        reject(err);
+      };
+
+      const onPairingEnvelope = async (m: RelayEnvelope) => {
+        if (settled || !m || m.topic !== parsed.topic) return;
+        if (m.sender === this.selfId) {
+          if (m.sk) this.relay.setCursor(parsed.topic, m.sk);
+          return;
+        }
         try {
           const dec = await e2eDecrypt<any>(parsed.symKey, m.ciphertext, wcAad(parsed.topic, m.sender));
-          if (!isFreshTimestamp(dec?.ts)) continue;
-          if (dec?.envId !== undefined && dec.envId !== m.id) continue;
+          if (!isFreshTimestamp(dec?.ts)) return;
+          if (dec?.envId !== undefined && dec.envId !== m.id) return;
           if (dec?.type === "wc_session_propose" && dec?.proposerPublicKey) {
             const hasAuthPropId = typeof dec.id === "string" && dec.id.trim().length > 0;
             const propId = hasAuthPropId ? dec.id.trim() : m.id;
             const replayKey = hasAuthPropId
               ? `prop:${parsed.topic}:${propId}`
               : `ct:${parsed.topic}:${m.ciphertext}`;
-            if (this.isReplayOrRemember(replayKey)) continue;
-            if (m.sk) void ackTopic(parsed.topic, parsed.symKey, [m.sk]);
+            if (this.isReplayOrRemember(replayKey)) return;
+            if (m.sk) {
+              this.relay.setCursor(parsed.topic, m.sk);
+              void this.relay.ack(parsed.topic, pairingAuth, [m.sk]);
+            }
             const rawProp = dec.proposer && typeof dec.proposer === "object" ? dec.proposer : null;
             const proposer: WcPeerMeta = {
               name:
@@ -546,9 +1113,12 @@ export class HoneypotWcWalletEngine {
                 ? dec.proposerMlKemEk.trim().replace(/^0x/i, "").toLowerCase()
                 : "";
             if (rawKemEk.length !== 1568 * 2 || !/^[0-9a-f]+$/.test(rawKemEk)) {
-              throw new Error(
-                "Security block (PQ-008): dApp session proposal must include a valid 1,568-byte ML-KEM-1024 encapsulation key (no classical X25519-only fallback)."
+              finishReject(
+                new Error(
+                  "Security block (PQ-008): dApp session proposal must include a valid 1,568-byte ML-KEM-1024 encapsulation key (no classical X25519-only fallback)."
+                )
               );
+              return;
             }
             const proposerMlKemEk = rawKemEk;
             const proposal: WcSessionProposal = {
@@ -565,16 +1135,51 @@ export class HoneypotWcWalletEngine {
               ...(contractTagTargets?.length ? { contractTagTargets } : {}),
               ts: dec.ts ?? m.ts,
             };
-            this.onProposal?.(proposal);
-            return proposal;
+            finishResolve(proposal);
           }
         } catch (err) {
-          if (err instanceof Error && err.message.includes("PQ-008")) throw err;
+          if (err instanceof Error && err.message.includes("PQ-008")) {
+            finishReject(err);
+          }
         }
-      }
-      await new Promise((r) => setTimeout(r, 450));
+      };
+
+      cleanups.push(
+        this.relay.addTopicListener(parsed.topic, (env) => {
+          void onPairingEnvelope(env);
+        }),
+        this.addBcTopicListener(parsed.topic, (env) => {
+          void onPairingEnvelope(env);
+        })
+      );
+
+      timer = setTimeout(() => {
+        finishReject(
+          new Error("Timed out waiting for dApp session proposal on this WalletConnect URI.")
+        );
+      }, timeoutMs);
+    });
+
+    // Subscribe FIRST so any already-published proposal arrives in the `subscribed` reply frame.
+    this.relay.subscribe(parsed.topic, pairingAuth);
+
+    try {
+      // Notify dApp that the Wallet tab is awake & listening on the pairing topic
+      await publishEncrypted(
+        parsed.topic,
+        parsed.symKey,
+        this.selfId,
+        { type: "wc_wallet_ready", ts: Date.now() },
+        this.relay,
+        this.bc
+      );
+      return await proposalPromise;
+    } finally {
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      for (const fn of cleanups) fn();
+      this.relay.unsubscribe(parsed.topic);
     }
-    throw new Error("Timed out waiting for dApp session proposal on this WalletConnect URI.");
   }
 
   /** Approves a dApp session proposal using Hybrid X25519 + ML-KEM-1024 with transcript binding (`PQ-008`, `WALLET-016`). */
@@ -638,8 +1243,15 @@ export class HoneypotWcWalletEngine {
     };
 
     this.sessions.set(sessionTopic, session);
+    const sessionAuth = await this.getSessionAuth(session);
+    this.relay.subscribe(sessionTopic, sessionAuth);
     void saveWcSessions(this.getSessions());
     this.onSessionsChanged?.(this.getSessions());
+
+    const origin =
+      typeof window !== "undefined" && window.location?.origin
+        ? window.location.origin
+        : "https://honeypot.grexie.com";
 
     // Send encrypted session settlement back to dApp on pairing topic
     await publishEncrypted(
@@ -659,12 +1271,12 @@ export class HoneypotWcWalletEngine {
         walletMeta: {
           name: "Honeypot",
           description: "Honeypot - A pot to store your honey",
-          url: window.location.origin,
-          icon: `${window.location.origin}/logo.png`,
+          url: origin,
+          icon: `${origin}/logo.png`,
         },
         ts: Date.now(),
       },
-      this.ws,
+      this.relay,
       this.bc
     );
 
@@ -682,9 +1294,10 @@ export class HoneypotWcWalletEngine {
         reason,
         ts: Date.now(),
       },
-      this.ws,
+      this.relay,
       this.bc
     );
+    this.relay.disconnectIfIdle();
   }
 
   async respondToRequest(
@@ -703,7 +1316,7 @@ export class HoneypotWcWalletEngine {
         ...response,
         ts: Date.now(),
       },
-      this.ws,
+      this.relay,
       this.bc
     );
   }
@@ -716,35 +1329,31 @@ export class HoneypotWcWalletEngine {
         session.sessionKeyHex,
         this.selfId,
         { type: "wc_session_delete", reason: "Disconnected by user", ts: Date.now() },
-        this.ws,
+        this.relay,
         this.bc
       ).catch(() => {});
     }
     this.sessions.delete(sessionTopic);
+    this.sessionAuths.delete(sessionTopic);
+    this.relay.unsubscribe(sessionTopic);
+    this.relay.disconnectIfIdle();
     void saveWcSessions(this.getSessions());
     this.onSessionsChanged?.(this.getSessions());
   }
 
-  private async pollAllSessions(): Promise<void> {
-    for (const session of this.sessions.values()) {
-      const msgs = await pollTopic(
-        session.sessionTopic,
-        session.sessionKeyHex,
-        this.cursors.get(session.sessionTopic)
-      );
-      const ackSks: string[] = [];
-      for (const m of msgs) {
-        if (m.sender === this.selfId) {
-          if (m.sk) this.cursors.set(session.sessionTopic, m.sk);
-          continue;
-        }
-        const decryptedOk = await this.handleEnvelope(m);
-        if (decryptedOk && m.sk) {
-          this.cursors.set(session.sessionTopic, m.sk);
-          ackSks.push(m.sk);
-        }
-      }
-      if (ackSks.length > 0) void ackTopic(session.sessionTopic, session.sessionKeyHex, ackSks);
+  private async handleRelaySessionEnvelope(env: RelayEnvelope): Promise<void> {
+    if (!env || !env.topic) return;
+    const session = this.sessions.get(env.topic);
+    if (!session) return;
+    if (env.sender === this.selfId) {
+      if (env.sk) this.relay.setCursor(env.topic, env.sk);
+      return;
+    }
+    const decryptedOk = await this.handleEnvelope(env);
+    if (decryptedOk && env.sk) {
+      this.relay.setCursor(env.topic, env.sk);
+      const auth = await this.getSessionAuth(session);
+      void this.relay.ack(env.topic, auth, [env.sk]);
     }
   }
 
@@ -788,7 +1397,7 @@ export class HoneypotWcWalletEngine {
         }
         // Focus attention inside the Wallet tab
         try {
-          window.focus();
+          if (typeof window !== "undefined") window.focus();
         } catch {}
         this.onRequest?.({
           id: dec.id.trim(),
@@ -802,6 +1411,9 @@ export class HoneypotWcWalletEngine {
         });
       } else if (dec?.type === "wc_session_delete") {
         this.sessions.delete(session.sessionTopic);
+        this.sessionAuths.delete(session.sessionTopic);
+        this.relay.unsubscribe(session.sessionTopic);
+        this.relay.disconnectIfIdle();
         void saveWcSessions(this.getSessions());
         this.onSessionsChanged?.(this.getSessions());
       }
@@ -815,98 +1427,133 @@ export class HoneypotWcWalletEngine {
 /**
  * dApp-side E2E WalletConnect Client (used by `/dapp` & external dApps).
  * Opens Honeypot in its own tab (`window.open`) and routes all RPC signing/tx requests
- * E2E-encrypted to the Wallet tab for user confirmation.
+ * E2E-encrypted over `SelfHealingRelaySocket` + `BroadcastChannel` (zero HTTP polling).
  */
 export class HoneypotWcDappClient {
   private readonly selfId = generateCsprngId("dapp", 12);
   private readonly relayOrigin: string;
   private readonly walletOrigin: string;
-  private ws: WebSocket | null = null;
+  private readonly relay: SelfHealingRelaySocket;
   private bc: BroadcastChannel | null = null;
+  private bcTopicListeners = new Map<string, Set<(env: RelayEnvelope) => void>>();
   private walletWindow: Window | null = null;
+  private sessionAuth: string | null = null;
   public session: WcActiveSession | null = null;
 
   constructor(
     private readonly dappMeta: WcPeerMeta,
-    options?: { relayOrigin?: string; walletOrigin?: string }
+    options?: {
+      relayOrigin?: string;
+      walletOrigin?: string;
+      relaySocket?: SelfHealingRelaySocket;
+    }
   ) {
-    this.relayOrigin = (options?.relayOrigin ?? window.location.origin).replace(/\/+$/, "");
-    this.walletOrigin = (options?.walletOrigin ?? window.location.origin).replace(/\/+$/, "");
+    const defaultOrigin =
+      typeof window !== "undefined" && window.location?.origin ? window.location.origin : "";
+    this.relayOrigin = (options?.relayOrigin ?? defaultOrigin).replace(/\/+$/, "");
+    this.walletOrigin = (options?.walletOrigin ?? defaultOrigin).replace(/\/+$/, "");
+    this.relay =
+      options?.relaySocket ?? new SelfHealingRelaySocket({ relayOrigin: this.relayOrigin });
     if (typeof BroadcastChannel !== "undefined") {
       this.bc = new BroadcastChannel("honeypot:wc:e2e:v2");
+      this.bc.onmessage = (ev) => {
+        if (!ev.data || typeof ev.data !== "object") return;
+        const env = ev.data as RelayEnvelope;
+        const set = this.bcTopicListeners.get(env.topic);
+        if (set) {
+          for (const fn of Array.from(set)) {
+            try {
+              fn(env);
+            } catch {}
+          }
+        }
+      };
     }
-    try {
-      const wsUrl = new URL(this.relayOrigin);
-      wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
-      wsUrl.pathname = "/ws/wc";
-      wsUrl.search = "";
-      wsUrl.hash = "";
-      this.ws = new WebSocket(wsUrl.toString());
-    } catch {}
+  }
+
+  private addBcTopicListener(topic: string, listener: (env: RelayEnvelope) => void): () => void {
+    let set = this.bcTopicListeners.get(topic);
+    if (!set) {
+      set = new Set();
+      this.bcTopicListeners.set(topic, set);
+    }
+    set.add(listener);
+    return () => {
+      const cur = this.bcTopicListeners.get(topic);
+      if (!cur) return;
+      cur.delete(listener);
+      if (cur.size === 0) this.bcTopicListeners.delete(topic);
+    };
   }
 
   async connectAndOpenWalletTab(
     requiredChains: string[] = ["eip155:1", "eip155:8453", "eip155:11155111", "fortitude:4314"],
-    onUri?: (uri: string, walletUrl: string) => void
+    onUri?: (uri: string, walletUrl: string) => void,
+    timeoutMs = 120_000
   ): Promise<WcActiveSession> {
     const symKey = generateSymKeyHex();
     const pairingTopic = deriveTopicFromKeyHex(symKey);
+    const pairingAuth = await deriveRelayAuthHex(symKey);
     const uri = buildWcUri(symKey);
     const proposerKp = generateX25519Keypair();
     const proposerKem = generateMlKem1024Keypair();
     const proposalId = generateCsprngId("prop", 12);
 
-    // Publish encrypted session proposal with Hybrid X25519 + ML-KEM-1024 keys (`PQ-008`, `WALLET-016`)
-    await publishEncrypted(
-      pairingTopic,
-      symKey,
-      this.selfId,
-      {
-        type: "wc_session_propose",
-        id: proposalId,
-        proposerPublicKey: proposerKp.publicKeyHex,
-        proposerMlKemEk: proposerKem.publicKeyHex,
-        proposer: this.dappMeta,
-        requiredChains,
-        methods: [...DEFAULT_WC_METHODS],
-        ts: Date.now(),
-      },
-      this.ws,
-      this.bc,
-      this.relayOrigin
-    );
+    let settled = false;
+    const cleanups: Array<() => void> = [];
+    let timer: ReturnType<typeof setTimeout> | null = null;
 
-    const walletUrl = `${this.walletOrigin}/#wc=${encodeURIComponent(uri)}`;
-    onUri?.(uri, walletUrl);
+    const settlePromise = new Promise<WcActiveSession>((resolve, reject) => {
+      const finishResolve = (sess: WcActiveSession) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) clearTimeout(timer);
+        resolve(sess);
+      };
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) clearTimeout(timer);
+        reject(err);
+      };
 
-    // Open Honeypot Wallet in its own dedicated tab
-    this.walletWindow = window.open(walletUrl, "honeypot-wallet-tab");
-
-    // Wait for encrypted wc_session_settle (fail closed on missing mlKemCiphertext or mismatched proposalId — `PQ-008`)
-    const deadline = Date.now() + 120_000;
-    while (Date.now() < deadline) {
-      const msgs = await pollTopic(pairingTopic, symKey, undefined, this.relayOrigin);
-      for (const m of msgs) {
-        if (m.sender === this.selfId) continue;
+      const onPairingMessage = async (m: RelayEnvelope) => {
+        if (settled || !m || m.topic !== pairingTopic) return;
+        if (m.sender === this.selfId) {
+          if (m.sk) this.relay.setCursor(pairingTopic, m.sk);
+          return;
+        }
         try {
           const dec = await e2eDecrypt<any>(symKey, m.ciphertext, wcAad(pairingTopic, m.sender));
-          if (!isFreshTimestamp(dec?.ts)) continue;
+          if (!isFreshTimestamp(dec?.ts)) return;
           if (dec?.type === "wc_session_reject" && dec?.proposalId === proposalId) {
-            throw new Error(dec.reason || "Connection rejected in Honeypot Wallet");
+            if (m.sk) {
+              this.relay.setCursor(pairingTopic, m.sk);
+              void this.relay.ack(pairingTopic, pairingAuth, [m.sk]);
+            }
+            finishReject(new Error(dec.reason || "Connection rejected in Honeypot Wallet"));
+            return;
           }
           if (dec?.type === "wc_session_settle") {
             if (dec?.proposalId !== proposalId) {
-              continue;
+              return;
             }
             if (typeof dec.mlKemCiphertext !== "string" || !dec.mlKemCiphertext.trim()) {
-              throw new Error(
-                "Security block (PQ-008): wc_session_settle missing mandatory ML-KEM-1024 mlKemCiphertext."
+              finishReject(
+                new Error(
+                  "Security block (PQ-008): wc_session_settle missing mandatory ML-KEM-1024 mlKemCiphertext."
+                )
               );
+              return;
             }
             if (typeof dec?.responderPublicKey !== "string" || !dec.responderPublicKey.trim()) {
-              throw new Error("wc_session_settle missing responderPublicKey.");
+              finishReject(new Error("wc_session_settle missing responderPublicKey."));
+              return;
             }
-            if (m.sk) void ackTopic(pairingTopic, symKey, [m.sk], this.relayOrigin);
+            if (m.sk) {
+              this.relay.setCursor(pairingTopic, m.sk);
+              void this.relay.ack(pairingTopic, pairingAuth, [m.sk]);
+            }
             const derived = await deriveHybridSessionKeyAsDapp(
               proposerKp.privateKeyHex,
               dec.responderPublicKey,
@@ -915,7 +1562,7 @@ export class HoneypotWcDappClient {
               proposerKem.publicKeyHex,
               { pairingTopic, proposalId }
             );
-            this.session = {
+            const activeSession: WcActiveSession = {
               sessionTopic: derived.sessionTopic,
               sessionKeyHex: derived.sessionKeyHex,
               safetyCode: derived.safetyCode,
@@ -930,85 +1577,191 @@ export class HoneypotWcDappClient {
               accounts: dec.accounts ?? [],
               connectedAt: Date.now(),
             };
-            return this.session;
+            this.session = activeSession;
+            this.sessionAuth = await deriveRelayAuthHex(activeSession.sessionKeyHex);
+            this.relay.subscribe(activeSession.sessionTopic, this.sessionAuth);
+            finishResolve(activeSession);
           }
         } catch (err) {
           if (
             err instanceof Error &&
             (err.message.includes("rejected") || err.message.includes("PQ-008"))
           ) {
-            throw err;
+            finishReject(err);
           }
         }
+      };
+
+      cleanups.push(
+        this.relay.addTopicListener(pairingTopic, (env) => {
+          void onPairingMessage(env);
+        }),
+        this.addBcTopicListener(pairingTopic, (env) => {
+          void onPairingMessage(env);
+        })
+      );
+
+      timer = setTimeout(() => {
+        finishReject(new Error("Timed out waiting for approval in the Honeypot Wallet tab."));
+      }, timeoutMs);
+    });
+
+    // Subscribe to pairingTopic BEFORE publishing so settle/reject pushes arrive immediately.
+    this.relay.subscribe(pairingTopic, pairingAuth);
+
+    try {
+      // Publish encrypted session proposal with Hybrid X25519 + ML-KEM-1024 keys (`PQ-008`, `WALLET-016`)
+      await publishEncrypted(
+        pairingTopic,
+        symKey,
+        this.selfId,
+        {
+          type: "wc_session_propose",
+          id: proposalId,
+          proposerPublicKey: proposerKp.publicKeyHex,
+          proposerMlKemEk: proposerKem.publicKeyHex,
+          proposer: this.dappMeta,
+          requiredChains,
+          methods: [...DEFAULT_WC_METHODS],
+          ts: Date.now(),
+        },
+        this.relay,
+        this.bc
+      );
+
+      const walletUrl = `${this.walletOrigin}/#wc=${encodeURIComponent(uri)}`;
+      onUri?.(uri, walletUrl);
+
+      // Open Honeypot Wallet in its own dedicated tab
+      if (typeof window !== "undefined") {
+        this.walletWindow = window.open(walletUrl, "honeypot-wallet-tab");
       }
-      await new Promise((r) => setTimeout(r, 500));
+
+      return await settlePromise;
+    } finally {
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      for (const fn of cleanups) fn();
+      this.relay.unsubscribe(pairingTopic);
     }
-    throw new Error("Timed out waiting for approval in the Honeypot Wallet tab.");
   }
 
-  async request<T = any>(chainId: string, method: string, params: unknown[]): Promise<T> {
+  async request<T = any>(
+    chainId: string,
+    method: string,
+    params: unknown[],
+    timeoutMs = 120_000
+  ): Promise<T> {
     if (!this.session) throw new Error("Not connected to Honeypot Wallet");
+    const session = this.session;
+    const sessionAuth =
+      this.sessionAuth ?? (this.sessionAuth = await deriveRelayAuthHex(session.sessionKeyHex));
     const reqId = generateCsprngId("req", 12);
 
-    await publishEncrypted(
-      this.session.sessionTopic,
-      this.session.sessionKeyHex,
-      this.selfId,
-      {
-        type: "wc_session_request",
-        id: reqId,
-        chainId,
-        method,
-        params,
-        ts: Date.now(),
-      },
-      this.ws,
-      this.bc,
-      this.relayOrigin
-    );
+    let settled = false;
+    const cleanups: Array<() => void> = [];
+    let timer: ReturnType<typeof setTimeout> | null = null;
 
-    // Bring Wallet tab to front for user confirmation
-    try {
-      this.walletWindow?.focus();
-    } catch {}
+    const responsePromise = new Promise<T>((resolve, reject) => {
+      const finishResolve = (val: T) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) clearTimeout(timer);
+        resolve(val);
+      };
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) clearTimeout(timer);
+        reject(err);
+      };
 
-    const deadline = Date.now() + 120_000;
-    while (Date.now() < deadline) {
-      const msgs = await pollTopic(
-        this.session.sessionTopic,
-        this.session.sessionKeyHex,
-        undefined,
-        this.relayOrigin
-      );
-      for (const m of msgs) {
-        if (m.sender === this.selfId) continue;
+      const onSessionMessage = async (m: RelayEnvelope) => {
+        if (settled || !m || m.topic !== session.sessionTopic) return;
+        if (m.sender === this.selfId) {
+          if (m.sk) this.relay.setCursor(session.sessionTopic, m.sk);
+          return;
+        }
         try {
           const dec = await e2eDecrypt<any>(
-            this.session.sessionKeyHex,
+            session.sessionKeyHex,
             m.ciphertext,
-            wcAad(this.session.sessionTopic, m.sender)
+            wcAad(session.sessionTopic, m.sender)
           );
-          if (!isFreshTimestamp(dec?.ts)) continue;
+          if (!isFreshTimestamp(dec?.ts)) return;
           if (dec?.type === "wc_session_response" && dec?.id === reqId) {
-            if (m.sk) void ackTopic(this.session.sessionTopic, this.session.sessionKeyHex, [m.sk], this.relayOrigin);
-            if (dec.error) throw new Error(dec.error.message || "Request rejected");
-            return dec.result as T;
+            if (m.sk) {
+              this.relay.setCursor(session.sessionTopic, m.sk);
+              void this.relay.ack(session.sessionTopic, sessionAuth, [m.sk]);
+            }
+            if (dec.error) {
+              finishReject(new Error(dec.error.message || "Request rejected"));
+            } else {
+              finishResolve(dec.result as T);
+            }
           }
         } catch (err) {
-          if (err instanceof Error && !err.message.includes("envelope")) throw err;
+          if (err instanceof Error && !err.message.includes("envelope")) {
+            finishReject(err);
+          }
         }
-      }
-      await new Promise((r) => setTimeout(r, 450));
+      };
+
+      cleanups.push(
+        this.relay.addTopicListener(session.sessionTopic, (env) => {
+          void onSessionMessage(env);
+        }),
+        this.addBcTopicListener(session.sessionTopic, (env) => {
+          void onSessionMessage(env);
+        })
+      );
+
+      timer = setTimeout(() => {
+        finishReject(new Error("Timed out waiting for confirmation in the Honeypot Wallet tab."));
+      }, timeoutMs);
+    });
+
+    // Ensure sessionTopic is subscribed before sending the request.
+    if (!this.relay.subscribedTopics.includes(session.sessionTopic)) {
+      this.relay.subscribe(session.sessionTopic, sessionAuth);
     }
-    throw new Error("Timed out waiting for confirmation in the Honeypot Wallet tab.");
+
+    try {
+      await publishEncrypted(
+        session.sessionTopic,
+        session.sessionKeyHex,
+        this.selfId,
+        {
+          type: "wc_session_request",
+          id: reqId,
+          chainId,
+          method,
+          params,
+          ts: Date.now(),
+        },
+        this.relay,
+        this.bc
+      );
+
+      // Bring Wallet tab to front for user confirmation
+      try {
+        this.walletWindow?.focus();
+      } catch {}
+
+      return await responsePromise;
+    } finally {
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      for (const fn of cleanups) fn();
+    }
   }
 
   destroy(): void {
-    try {
-      this.ws?.close();
-    } catch {}
+    this.bcTopicListeners.clear();
+    this.relay.close();
     try {
       this.bc?.close();
     } catch {}
+    this.bc = null;
   }
 }

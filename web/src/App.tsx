@@ -151,6 +151,7 @@ import {
   revokeApiSession,
   saveSessionStorageRecord,
 } from "./services/vaultApi";
+import { SelfHealingFortitudeWs } from "./services/fortitudeWs";
 import {
   clearWcSessions,
   DEFAULT_WC_METHODS,
@@ -988,9 +989,54 @@ export const App: React.FC = () => {
     }
   }, [activeAccount, activeNetwork, activeTokens, balancesScope, flash]);
 
+  const refreshBalancesRef = useRef(refreshBalances);
+  refreshBalancesRef.current = refreshBalances;
+
   useEffect(() => {
     void refreshBalances();
   }, [refreshBalances]);
+
+  // Self-healing Fortitude RPC WebSocket head tracker (zero idle HTTP polling):
+  // refreshes balances/notes ONLY when `note_root` or `nullifier_root` actually changes.
+  const hasFortAccount = Boolean(activeAccount?.fortitude);
+  useEffect(() => {
+    if (
+      !session ||
+      !hasFortAccount ||
+      activeNetwork.kind !== "fortitude" ||
+      activeNetwork.isComingSoon
+    ) {
+      return;
+    }
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const fortWs = new SelfHealingFortitudeWs({
+      rpcUrl: activeNetwork.rpcUrl,
+      expectedChainId: activeNetwork.chainId,
+      onStateRootsChanged: () => {
+        if (debounceTimer !== null) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          debounceTimer = null;
+          void refreshBalancesRef.current();
+        }, 400);
+      },
+    });
+    fortWs.start();
+    return () => {
+      if (debounceTimer !== null) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      fortWs.close();
+    };
+  }, [
+    session?.vaultId,
+    hasFortAccount,
+    activeNetwork.key,
+    activeNetwork.kind,
+    activeNetwork.isComingSoon,
+    activeNetwork.rpcUrl,
+    activeNetwork.chainId,
+  ]);
 
   // Scrub legacy global `honeypot:mcp_linked` localStorage flag on boot so a second vault on the
   // same browser never silently publishes its addresses (`WALLET-015`).

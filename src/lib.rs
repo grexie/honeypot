@@ -491,7 +491,14 @@ const MAX_ICON_RESP: usize = 262_144;
 const MAX_SESSION_SLIDE_SECS: u64 = 3600; // 60 min max inactivity TTL
 const MAX_SESSION_ABS_TTL_MS: u64 = 8 * 3_600 * 1000; // 8-hour hard absolute lifetime (WALLET-012)
 const WC_MSG_TTL_MS: u64 = 10 * 60 * 1000; // 10-minute relay message TTL (WALLET-016)
+const WC_SUB_TTL_MS: u64 = 30 * 60 * 1000; // 30-minute WS topic subscription TTL
+const WC_SUB_REFRESH_THRESHOLD_MS: u64 = 25 * 60 * 1000; // Refresh TTL when <25m remaining
 const MAX_WC_MESSAGES_PER_TOPIC: usize = 64;
+const MAX_WC_SUBSCRIBERS_PER_TOPIC: usize = 16;
+const MAX_WC_TOPICS_PER_CONN: usize = 64;
+const MAX_WS_PUSH_RESP_BYTES: usize = 4 * 1024;
+const WS_PUSH_TIMEOUT_MS: u64 = 1000;
+const MAX_WS_BACKLOG_RESP_BYTES: usize = 384 * 1024;
 const MAX_WC_PUBLISH_PER_MIN: u64 = 60;
 const MAX_WC_GLOBAL_PUBLISH_PER_MIN: u64 = 600;
 
@@ -523,7 +530,7 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
         }
 
         if path.starts_with("/_solid/ws/") {
-            handle_ws(path, &request, response_out);
+            handle_ws(path, &raw_path, &request, response_out);
             return;
         }
 
@@ -1775,24 +1782,327 @@ fn check_wc_global_rate_limit(now_ms: u64) -> Result<(), (u16, &'static str)> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod ws_push_mock {
+    use alloc::string::{String, ToString};
+    use alloc::vec::Vec;
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    struct State {
+        pushed: Vec<(String, String)>,
+        dead: BTreeSet<String>,
+        transient_err: BTreeSet<String>,
+    }
+
+    std::thread_local! {
+        static STATE: RefCell<State> = RefCell::new(State {
+            pushed: Vec::new(),
+            dead: BTreeSet::new(),
+            transient_err: BTreeSet::new(),
+        });
+    }
+
+    pub fn clear() {
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.pushed.clear();
+            st.dead.clear();
+            st.transient_err.clear();
+        });
+    }
+
+    pub fn mark_dead(conn_id: &str) {
+        STATE.with(|s| {
+            s.borrow_mut().dead.insert(conn_id.to_string());
+        });
+    }
+
+    pub fn mark_transient_err(conn_id: &str) {
+        STATE.with(|s| {
+            s.borrow_mut().transient_err.insert(conn_id.to_string());
+        });
+    }
+
+    pub fn take_pushed() -> Vec<(String, String)> {
+        STATE.with(|s| core::mem::take(&mut s.borrow_mut().pushed))
+    }
+
+    pub fn push(conn_id: &str, payload: &[u8]) -> Option<usize> {
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if st.transient_err.contains(conn_id) {
+                return None;
+            }
+            if st.dead.contains(conn_id) {
+                return Some(0);
+            }
+            let text = String::from_utf8_lossy(payload).into_owned();
+            st.pushed.push((conn_id.to_string(), text));
+            Some(1)
+        })
+    }
+}
+
+/// Dedicated in-process Solid Hosted WS push helper targeting ONLY `http://solid-ws.internal/v1/send`.
+/// Never touches or relaxes `parse_safe_https_url` (`[HP-01]`).
+#[cfg(target_arch = "wasm32")]
+fn push_ws_frame_to_connection(conn_id: &str, payload: &[u8]) -> Option<usize> {
+    if !validate_id(conn_id, 128) || payload.len() > MAX_WC_BODY + 2048 {
+        return None;
+    }
+    let mut pq = String::from("/v1/send?connection_id=");
+    push_url_encoded(&mut pq, conn_id);
+    pq.push_str("&opcode=text");
+
+    let headers = Fields::new();
+    let _ = headers.set(&"content-type".to_string(), &[b"application/json".to_vec()]);
+    let _ = headers.set(
+        &"content-length".to_string(),
+        &[u64_to_bytes(payload.len() as u64)],
+    );
+
+    let req = OutgoingRequest::new(headers);
+    req.set_method(&Method::Post).ok()?;
+    req.set_scheme(Some(&Scheme::Http)).ok()?;
+    req.set_authority(Some("solid-ws.internal")).ok()?;
+    req.set_path_with_query(Some(&pq)).ok()?;
+
+    let opts = RequestOptions::new();
+    let ns = WS_PUSH_TIMEOUT_MS.saturating_mul(1_000_000);
+    let _ = opts.set_connect_timeout(Some(ns));
+    let _ = opts.set_first_byte_timeout(Some(ns));
+    let _ = opts.set_between_bytes_timeout(Some(ns));
+
+    let ob = req.body().ok()?;
+    let fut = outgoing_handler::handle(req, Some(opts)).ok()?;
+
+    {
+        let stream = ob.write().ok()?;
+        for chunk in payload.chunks(4096) {
+            stream.blocking_write_and_flush(chunk).ok()?;
+        }
+    }
+    OutgoingBody::finish(ob, None).ok()?;
+
+    fut.subscribe().block();
+    let incoming = fut.get()?.ok()?.ok()?;
+    if incoming.status() != 200 {
+        return None;
+    }
+    let in_body = incoming.consume().ok()?;
+    let stream = in_body.stream().ok()?;
+    let mut out_bytes = Vec::with_capacity(64);
+    loop {
+        match stream.blocking_read(1024) {
+            Ok(chunk) => {
+                if !chunk.is_empty() {
+                    if out_bytes.len().saturating_add(chunk.len()) > MAX_WS_PUSH_RESP_BYTES {
+                        return None;
+                    }
+                    out_bytes.extend_from_slice(&chunk);
+                }
+            }
+            Err(StreamError::Closed) => break,
+            Err(StreamError::LastOperationFailed(_)) => return None,
+        }
+    }
+    let resp_str = core::str::from_utf8(&out_bytes).ok()?;
+    json_get_u64(resp_str, "sent").map(|n| n as usize)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn push_ws_frame_to_connection(conn_id: &str, payload: &[u8]) -> Option<usize> {
+    if !validate_id(conn_id, 128) || payload.len() > MAX_WC_BODY + 2048 {
+        return None;
+    }
+    ws_push_mock::push(conn_id, payload)
+}
+
+fn query_param(raw_path: &str, key: &str) -> Option<String> {
+    let (_, query) = raw_path.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(url_decode(v));
+            }
+        }
+    }
+    None
+}
+
+fn build_wc_sub_doc(conn_id: &str, topic: &str, now_ms: u64) -> String {
+    let exp_ms = now_ms.saturating_add(WC_SUB_TTL_MS);
+    let ttl_epoch_s = (now_ms / 1000).saturating_add(WC_SUB_TTL_MS / 1000);
+    let mut doc = String::from(r#"{"connId":""#);
+    push_json_escaped(&mut doc, conn_id);
+    doc.push_str(r#"","topic":""#);
+    push_json_escaped(&mut doc, topic);
+    doc.push_str(r#"","expiresAtMs":"#);
+    push_u64(&mut doc, exp_ms);
+    doc.push_str(r#","ttlEpochS":"#);
+    push_u64(&mut doc, ttl_epoch_s);
+    doc.push('}');
+    doc
+}
+
+fn put_wc_subscription(conn_id: &str, topic: &str, now_ms: u64) -> Result<(), ()> {
+    let doc = build_wc_sub_doc(conn_id, topic, now_ms);
+    db::put_item(
+        TABLE_WC,
+        &db::Item {
+            pk: prefixed("WCSUB#", topic),
+            sk: Some(conn_id.to_string()),
+            attributes_json: doc.clone(),
+        },
+    )
+    .map_err(|_| ())?;
+    db::put_item(
+        TABLE_WC,
+        &db::Item {
+            pk: prefixed("WCCONN#", conn_id),
+            sk: Some(topic.to_string()),
+            attributes_json: doc,
+        },
+    )
+    .map_err(|_| ())?;
+    Ok(())
+}
+
+fn delete_wc_subscription(conn_id: &str, topic: &str) {
+    let _ = db::delete_item(
+        TABLE_WC,
+        &db::KeyValue {
+            pk: prefixed("WCSUB#", topic),
+            sk: Some(conn_id.to_string()),
+        },
+    );
+    let _ = db::delete_item(
+        TABLE_WC,
+        &db::KeyValue {
+            pk: prefixed("WCCONN#", conn_id),
+            sk: Some(topic.to_string()),
+        },
+    );
+}
+
+fn refresh_conn_subscriptions_if_needed(conn_id: &str, now_ms: u64) {
+    let pk = prefixed("WCCONN#", conn_id);
+    let Ok(page) = db::query_page(&db::QueryPageRequest {
+        table: TABLE_WC.to_string(),
+        pk,
+        sk_prefix: None,
+        after_sk: None,
+        limit: Some((MAX_WC_TOPICS_PER_CONN + 8) as u32),
+        consistent_read: false,
+    }) else {
+        return;
+    };
+    for it in page.items {
+        let Some(topic) = it.sk else { continue };
+        let exp_ms = json_get_u64(&it.attributes_json, "expiresAtMs").unwrap_or(0);
+        if now_ms > exp_ms {
+            delete_wc_subscription(conn_id, &topic);
+        } else if exp_ms.saturating_sub(now_ms) < WC_SUB_REFRESH_THRESHOLD_MS {
+            let _ = put_wc_subscription(conn_id, &topic, now_ms);
+        }
+    }
+}
+
+fn refresh_single_subscription_if_needed(conn_id: &str, topic: &str, now_ms: u64) {
+    let key = db::KeyValue {
+        pk: prefixed("WCCONN#", conn_id),
+        sk: Some(topic.to_string()),
+    };
+    if let Ok(Some(it)) = db::get_item(TABLE_WC, &key, false) {
+        let exp_ms = json_get_u64(&it.attributes_json, "expiresAtMs").unwrap_or(0);
+        if now_ms > exp_ms {
+            delete_wc_subscription(conn_id, topic);
+        } else if exp_ms.saturating_sub(now_ms) < WC_SUB_REFRESH_THRESHOLD_MS {
+            let _ = put_wc_subscription(conn_id, topic, now_ms);
+        }
+    }
+}
+
+/// Pushes an envelope ONLY to authenticated subscribers of `topic` in `WCSUB#<topic>`,
+/// skipping `skip_conn_id` (if publishing over WS) and auto-pruning dead/expired sockets.
+fn fanout_wc_message_to_ws(
+    topic: &str,
+    envelope_json: &str,
+    skip_conn_id: Option<&str>,
+) -> usize {
+    let pk = prefixed("WCSUB#", topic);
+    let Ok(page) = db::query_page(&db::QueryPageRequest {
+        table: TABLE_WC.to_string(),
+        pk,
+        sk_prefix: None,
+        after_sk: None,
+        limit: Some((MAX_WC_SUBSCRIBERS_PER_TOPIC + 8) as u32),
+        consistent_read: true,
+    }) else {
+        return 0;
+    };
+    if page.items.is_empty() {
+        return 0;
+    }
+    let mut frame = String::with_capacity(envelope_json.len() + 32);
+    frame.push_str(r#"{"type":"message","message":"#);
+    frame.push_str(envelope_json);
+    frame.push('}');
+    let now_ms = server_now_ms();
+    let mut delivered = 0usize;
+    for it in page.items {
+        let Some(sub_cid) = it.sk else { continue };
+        let exp_ms = json_get_u64(&it.attributes_json, "expiresAtMs").unwrap_or(0);
+        if now_ms > exp_ms {
+            delete_wc_subscription(&sub_cid, topic);
+            continue;
+        }
+        if skip_conn_id == Some(sub_cid.as_str()) {
+            continue;
+        }
+        match push_ws_frame_to_connection(&sub_cid, frame.as_bytes()) {
+            Some(0) => {
+                // Connection is no longer active across the Solid WS mesh -> auto-prune.
+                delete_wc_subscription(&sub_cid, topic);
+            }
+            Some(n) => {
+                delivered = delivered.saturating_add(n);
+            }
+            None => {}
+        }
+    }
+    delivered
+}
+
 pub(crate) fn wc_publish_inner(body: &str) -> (u16, String) {
     wc_publish_inner_with_ip(body, None)
 }
 
-pub(crate) fn wc_publish_inner_with_ip(body: &str, client_ip: Option<&str>) -> (u16, String) {
+struct StoredWcEnvelope {
+    topic: String,
+    id: String,
+    sk: String,
+    attrs_json: String,
+}
+
+fn wc_publish_store_with_ip(
+    body: &str,
+    client_ip: Option<&str>,
+) -> (u16, String, Option<StoredWcEnvelope>) {
     let Some(topic) = json_get_str(body, "topic").filter(|s| validate_id(s, 128)) else {
-        return (400, json_err_body("invalid topic"));
+        return (400, json_err_body("invalid topic"), None);
     };
     let Some(id) = json_get_str(body, "id").filter(|s| validate_id(s, 64)) else {
-        return (400, json_err_body("invalid id"));
+        return (400, json_err_body("invalid id"), None);
     };
     let Some(auth) = json_get_str(body, "auth") else {
-        return (401, json_err_body("missing relay auth"));
+        return (401, json_err_body("missing relay auth"), None);
     };
     let ts = server_now_ms();
     // WALLET-003: Verify per-topic relay auth & registration BEFORE incrementing global rate limits!
     if let Err((st, msg)) = verify_or_register_wc_auth_with_ip(&topic, &auth, true, true, client_ip) {
-        return (st, json_err_body(msg));
+        return (st, json_err_body(msg), None);
     }
     if client_ip.is_some() {
         let min_bucket = ts / 60_000;
@@ -1806,21 +2116,21 @@ pub(crate) fn wc_publish_inner_with_ip(body: &str, client_ip: Option<&str>) -> (
             300,
             "client relay publish rate limited",
         ) {
-            return (st, json_err_body(msg));
+            return (st, json_err_body(msg), None);
         }
     }
     if let Err((st, msg)) = check_wc_global_rate_limit(ts) {
-        return (st, json_err_body(msg));
+        return (st, json_err_body(msg), None);
     }
     let sender = json_get_str(body, "sender").unwrap_or_default();
     if sender.len() > 128 {
-        return (400, json_err_body("invalid sender"));
+        return (400, json_err_body("invalid sender"), None);
     }
     let Some(ct) = json_get_str(body, "ciphertext") else {
-        return (400, json_err_body("missing ciphertext"));
+        return (400, json_err_body("missing ciphertext"), None);
     };
     if ct.len() > MAX_WC_CIPHERTEXT {
-        return (413, json_err_body("ciphertext too large"));
+        return (413, json_err_body("ciphertext too large"), None);
     }
 
     // Prune expired messages & enforce bounded per-topic message cap (`WALLET-016`).
@@ -1845,7 +2155,7 @@ pub(crate) fn wc_publish_inner_with_ip(body: &str, client_ip: Option<&str>) -> (
             }
         }
         if live_count >= MAX_WC_MESSAGES_PER_TOPIC {
-            return (429, json_err_body("topic message queue full"));
+            return (429, json_err_body("topic message queue full"), None);
         }
     }
 
@@ -1857,9 +2167,9 @@ pub(crate) fn wc_publish_inner_with_ip(body: &str, client_ip: Option<&str>) -> (
 
     let item_key = db::KeyValue { pk: pk.clone(), sk: Some(sk.clone()) };
     match db::get_item(TABLE_WC, &item_key, true) {
-        Ok(Some(_)) => return (409, json_err_body("duplicate message")),
+        Ok(Some(_)) => return (409, json_err_body("duplicate message"), None),
         Ok(None) => {}
-        Err(_) => return (500, json_err_body("relay storage error")),
+        Err(_) => return (500, json_err_body("relay storage error"), None),
     }
 
     let expires_at_ms = ts.saturating_add(WC_MSG_TTL_MS);
@@ -1881,16 +2191,35 @@ pub(crate) fn wc_publish_inner_with_ip(body: &str, client_ip: Option<&str>) -> (
 
     match db::put_item(
         TABLE_WC,
-        &db::Item { pk, sk: Some(sk.clone()), attributes_json: attrs },
+        &db::Item { pk, sk: Some(sk.clone()), attributes_json: attrs.clone() },
     ) {
         Ok(()) => {
             let mut resp = String::from(r#"{"ok":true,"sk":""#);
             push_json_escaped(&mut resp, &sk);
             resp.push_str(r#""}"#);
-            (200, resp)
+            (
+                200,
+                resp,
+                Some(StoredWcEnvelope {
+                    topic,
+                    id,
+                    sk,
+                    attrs_json: attrs,
+                }),
+            )
         }
-        Err(_) => (500, json_err_body("relay storage error")),
+        Err(_) => (500, json_err_body("relay storage error"), None),
     }
+}
+
+pub(crate) fn wc_publish_inner_with_ip(body: &str, client_ip: Option<&str>) -> (u16, String) {
+    let (st, resp, stored) = wc_publish_store_with_ip(body, client_ip);
+    if st == 200 {
+        if let Some(env) = stored {
+            fanout_wc_message_to_ws(&env.topic, &env.attrs_json, None);
+        }
+    }
+    (st, resp)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1993,15 +2322,432 @@ fn handle_wc_ack(body: &str, out: ResponseOutparam) {
     send_wc_bytes(out, st, "application/json; charset=utf-8", resp.as_bytes());
 }
 
+fn ws_json_error(action: Option<&str>, status: u16, id: Option<&str>, msg: &str) -> String {
+    let mut out = String::from(r#"{"type":"error""#);
+    if let Some(act) = action {
+        out.push_str(r#","action":""#);
+        push_json_escaped(&mut out, act);
+        out.push('"');
+    }
+    out.push_str(r#","status":"#);
+    push_u64(&mut out, status as u64);
+    if let Some(mid) = id {
+        out.push_str(r#","id":""#);
+        push_json_escaped(&mut out, mid);
+        out.push('"');
+    }
+    out.push_str(r#","error":""#);
+    push_json_escaped(&mut out, msg);
+    out.push_str(r#""}"#);
+    out
+}
+
+pub(crate) fn ws_connect_inner(raw_path: &str) -> (u16, String) {
+    let Some(conn_id) = query_param(raw_path, "connection_id").filter(|s| validate_id(s, 128))
+    else {
+        return (400, json_err_body("invalid connection_id"));
+    };
+    let _ = conn_id;
+    let Some(decoded_path) = query_param(raw_path, "path") else {
+        return (404, json_err_body("unknown websocket path"));
+    };
+    let ws_route = decoded_path.split('?').next().unwrap_or("");
+    if ws_route != "/ws/wc" && !ws_route.starts_with("/ws/wc/") {
+        return (404, json_err_body("unknown websocket path"));
+    }
+    (200, String::new())
+}
+
+pub(crate) fn ws_disconnect_inner(raw_path: &str) -> (u16, String) {
+    let Some(conn_id) = query_param(raw_path, "connection_id").filter(|s| validate_id(s, 128))
+    else {
+        return (200, String::new());
+    };
+    let pk = prefixed("WCCONN#", &conn_id);
+    let mut after_sk: Option<String> = None;
+    for _ in 0..4 {
+        let Ok(page) = db::query_page(&db::QueryPageRequest {
+            table: TABLE_WC.to_string(),
+            pk: pk.clone(),
+            sk_prefix: None,
+            after_sk: after_sk.clone(),
+            limit: Some((MAX_WC_TOPICS_PER_CONN + 16) as u32),
+            consistent_read: true,
+        }) else {
+            break;
+        };
+        if page.items.is_empty() {
+            break;
+        }
+        for it in page.items {
+            if let Some(topic) = it.sk {
+                delete_wc_subscription(&conn_id, &topic);
+            }
+        }
+        if page.next_sk.is_none() || page.next_sk == after_sk {
+            break;
+        }
+        after_sk = page.next_sk;
+    }
+    (200, String::new())
+}
+
+pub(crate) fn ws_message_inner(
+    raw_path: &str,
+    body: &str,
+    client_ip: Option<&str>,
+) -> (u16, String) {
+    let Some(conn_id) = query_param(raw_path, "connection_id").filter(|s| validate_id(s, 128))
+    else {
+        return (400, json_err_body("invalid connection_id"));
+    };
+    if body.len() > MAX_WC_BODY || !is_valid_json_object(body) {
+        return (200, ws_json_error(None, 400, None, "invalid json frame"));
+    }
+    let msg_type = json_get_str(body, "type").unwrap_or_default();
+    let now_ms = server_now_ms();
+
+    match msg_type.as_str() {
+        "ping" => {
+            refresh_conn_subscriptions_if_needed(&conn_id, now_ms);
+            let ts = json_get_u64(body, "ts").unwrap_or(now_ms);
+            let mut out = String::from(r#"{"type":"pong","ts":"#);
+            push_u64(&mut out, ts);
+            out.push_str(r#","serverTs":"#);
+            push_u64(&mut out, now_ms);
+            out.push('}');
+            (200, out)
+        }
+        "subscribe" => {
+            let Some(topics_raw) = json_get_raw(body, "topics") else {
+                return (
+                    200,
+                    ws_json_error(Some("subscribe"), 400, None, "missing topics array"),
+                );
+            };
+            let Some(topic_objs) = parse_json_object_array(topics_raw, MAX_WC_TOPICS_PER_CONN)
+            else {
+                return (
+                    200,
+                    ws_json_error(Some("subscribe"), 400, None, "invalid topics array"),
+                );
+            };
+
+            // Load and prune existing subscriptions for this connection.
+            let mut live_conn_topics: Vec<String> = Vec::new();
+            if let Ok(conn_page) = db::query_page(&db::QueryPageRequest {
+                table: TABLE_WC.to_string(),
+                pk: prefixed("WCCONN#", &conn_id),
+                sk_prefix: None,
+                after_sk: None,
+                limit: Some((MAX_WC_TOPICS_PER_CONN + 8) as u32),
+                consistent_read: true,
+            }) {
+                for it in conn_page.items {
+                    let Some(t) = it.sk else { continue };
+                    let exp_ms = json_get_u64(&it.attributes_json, "expiresAtMs").unwrap_or(0);
+                    if now_ms > exp_ms {
+                        delete_wc_subscription(&conn_id, &t);
+                    } else {
+                        live_conn_topics.push(t);
+                    }
+                }
+            }
+
+            let mut subscribed: Vec<String> = Vec::new();
+            let mut rejected: Vec<(String, &'static str)> = Vec::new();
+            let mut messages: Vec<String> = Vec::new();
+            let mut backlog_bytes = 0usize;
+
+            for obj in topic_objs {
+                let Some(topic) = json_get_str(obj, "topic").filter(|s| validate_id(s, 128))
+                else {
+                    rejected.push((String::new(), "invalid topic"));
+                    continue;
+                };
+                if subscribed.iter().any(|t| t == &topic) {
+                    continue;
+                }
+                let Some(auth) = json_get_str(obj, "auth") else {
+                    rejected.push((topic, "missing relay auth"));
+                    continue;
+                };
+                let after_sk = json_get_str(obj, "afterSk").unwrap_or_default();
+
+                match verify_or_register_wc_auth_with_ip(&topic, &auth, true, false, client_ip) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        rejected.push((topic, "relay auth verification failed"));
+                        continue;
+                    }
+                    Err((_, msg)) => {
+                        rejected.push((topic, msg));
+                        continue;
+                    }
+                }
+
+                let conn_already_has = live_conn_topics.iter().any(|t| t == &topic);
+                if !conn_already_has && live_conn_topics.len() >= MAX_WC_TOPICS_PER_CONN {
+                    rejected.push((topic, "too many topic subscriptions"));
+                    continue;
+                }
+
+                // Prune expired subscribers on this topic & enforce per-topic subscriber cap.
+                let mut topic_live_subs = 0usize;
+                let mut topic_already_has_conn = false;
+                if let Ok(sub_page) = db::query_page(&db::QueryPageRequest {
+                    table: TABLE_WC.to_string(),
+                    pk: prefixed("WCSUB#", &topic),
+                    sk_prefix: None,
+                    after_sk: None,
+                    limit: Some((MAX_WC_SUBSCRIBERS_PER_TOPIC + 8) as u32),
+                    consistent_read: true,
+                }) {
+                    for it in sub_page.items {
+                        let Some(other_cid) = it.sk else { continue };
+                        let exp_ms = json_get_u64(&it.attributes_json, "expiresAtMs").unwrap_or(0);
+                        if now_ms > exp_ms {
+                            delete_wc_subscription(&other_cid, &topic);
+                        } else {
+                            topic_live_subs += 1;
+                            if other_cid == conn_id {
+                                topic_already_has_conn = true;
+                            }
+                        }
+                    }
+                }
+                if !topic_already_has_conn && topic_live_subs >= MAX_WC_SUBSCRIBERS_PER_TOPIC {
+                    rejected.push((topic, "topic subscriber limit reached"));
+                    continue;
+                }
+
+                if put_wc_subscription(&conn_id, &topic, now_ms).is_err() {
+                    rejected.push((topic, "relay storage error"));
+                    continue;
+                }
+                if !conn_already_has {
+                    live_conn_topics.push(topic.clone());
+                }
+                if !subscribed.iter().any(|t| t == &topic) {
+                    subscribed.push(topic.clone());
+                }
+
+                // Return unread non-expired backlog messages for this authenticated topic.
+                let msg_pk = prefixed("WC#", &topic);
+                if let Ok(msg_page) = db::query_page(&db::QueryPageRequest {
+                    table: TABLE_WC.to_string(),
+                    pk: msg_pk.clone(),
+                    sk_prefix: None,
+                    after_sk: if after_sk.is_empty() {
+                        None
+                    } else {
+                        Some(after_sk.clone())
+                    },
+                    limit: Some(MAX_WC_MESSAGES_PER_TOPIC as u32),
+                    consistent_read: true,
+                }) {
+                    for it in msg_page.items {
+                        let sk = it.sk.unwrap_or_default();
+                        let msg_ts = json_get_u64(&it.attributes_json, "ts").unwrap_or(0);
+                        let exp_ms = json_get_u64(&it.attributes_json, "expiresAtMs")
+                            .unwrap_or_else(|| msg_ts.saturating_add(WC_MSG_TTL_MS));
+                        if now_ms > exp_ms {
+                            let _ = db::delete_item(
+                                TABLE_WC,
+                                &db::KeyValue {
+                                    pk: msg_pk.clone(),
+                                    sk: Some(sk),
+                                },
+                            );
+                            continue;
+                        }
+                        if !after_sk.is_empty() && sk.as_str() <= after_sk.as_str() {
+                            continue;
+                        }
+                        let next_bytes = backlog_bytes
+                            .saturating_add(it.attributes_json.len())
+                            .saturating_add(1);
+                        if next_bytes > MAX_WS_BACKLOG_RESP_BYTES {
+                            break;
+                        }
+                        backlog_bytes = next_bytes;
+                        messages.push(it.attributes_json);
+                    }
+                }
+            }
+
+            let mut out = String::from(r#"{"type":"subscribed","topics":["#);
+            for (i, t) in subscribed.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                push_json_escaped(&mut out, t);
+                out.push('"');
+            }
+            out.push_str(r#"],"messages":["#);
+            for (i, m) in messages.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(m);
+            }
+            out.push(']');
+            if !rejected.is_empty() {
+                out.push_str(r#","rejected":["#);
+                for (i, (t, err)) in rejected.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(r#"{"topic":""#);
+                    push_json_escaped(&mut out, t);
+                    out.push_str(r#"","error":""#);
+                    push_json_escaped(&mut out, err);
+                    out.push_str(r#""}"#);
+                }
+                out.push(']');
+            }
+            out.push('}');
+            (200, out)
+        }
+        "unsubscribe" => {
+            let Some(topics_raw) = json_get_raw(body, "topics") else {
+                return (
+                    200,
+                    ws_json_error(Some("unsubscribe"), 400, None, "missing topics array"),
+                );
+            };
+            if !is_valid_json_array(topics_raw) {
+                return (
+                    200,
+                    ws_json_error(Some("unsubscribe"), 400, None, "invalid topics array"),
+                );
+            }
+            let mut removed: Vec<String> = Vec::new();
+            for topic in parse_json_string_array(topics_raw)
+                .into_iter()
+                .take(MAX_WC_TOPICS_PER_CONN)
+            {
+                if validate_id(&topic, 128) {
+                    delete_wc_subscription(&conn_id, &topic);
+                    removed.push(topic);
+                }
+            }
+            let mut out = String::from(r#"{"type":"unsubscribed","topics":["#);
+            for (i, t) in removed.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                push_json_escaped(&mut out, t);
+                out.push('"');
+            }
+            out.push_str("]}");
+            (200, out)
+        }
+        "publish" => {
+            let req_id = json_get_str(body, "id");
+            let (st, resp, stored) = wc_publish_store_with_ip(body, client_ip);
+            if st == 200 {
+                if let Some(env) = stored {
+                    refresh_single_subscription_if_needed(&conn_id, &env.topic, now_ms);
+                    fanout_wc_message_to_ws(&env.topic, &env.attrs_json, Some(&conn_id));
+                    let mut out = String::from(r#"{"type":"published","ok":true,"id":""#);
+                    push_json_escaped(&mut out, &env.id);
+                    out.push_str(r#"","sk":""#);
+                    push_json_escaped(&mut out, &env.sk);
+                    out.push_str(r#""}"#);
+                    return (200, out);
+                }
+            }
+            let err_msg = json_get_str(&resp, "error")
+                .unwrap_or_else(|| String::from("relay publish failed"));
+            (
+                200,
+                ws_json_error(Some("publish"), st, req_id.as_deref(), &err_msg),
+            )
+        }
+        "ack" => {
+            let (st, resp) = wc_ack_inner(body);
+            if st == 200 {
+                (200, String::from(r#"{"type":"acked","ok":true}"#))
+            } else {
+                let err_msg =
+                    json_get_str(&resp, "error").unwrap_or_else(|| String::from("relay ack failed"));
+                (200, ws_json_error(Some("ack"), st, None, &err_msg))
+            }
+        }
+        _ => (
+            200,
+            ws_json_error(None, 400, None, "unsupported websocket message type"),
+        ),
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
-fn handle_ws(path: &str, _request: &IncomingRequest, out: ResponseOutparam) {
-    if path == "/_solid/ws/connect" || path == "/_solid/ws/disconnect" {
-        send_bytes(out, 200, "application/json", "no-store", b"", false);
+fn handle_ws(path: &str, raw_path: &str, request: &IncomingRequest, out: ResponseOutparam) {
+    if path == "/_solid/ws/connect" {
+        let (st, resp) = ws_connect_inner(raw_path);
+        send_bytes(
+            out,
+            st,
+            "application/json; charset=utf-8",
+            "no-store",
+            resp.as_bytes(),
+            false,
+        );
+        return;
+    }
+    if path == "/_solid/ws/disconnect" {
+        let (st, resp) = ws_disconnect_inner(raw_path);
+        send_bytes(
+            out,
+            st,
+            "application/json; charset=utf-8",
+            "no-store",
+            resp.as_bytes(),
+            false,
+        );
         return;
     }
     if path == "/_solid/ws/message" {
-        // Never broadcast raw frames globally across clients; clients use authenticated /api/wc/poll.
-        send_bytes(out, 200, "application/json; charset=utf-8", "no-store", br#"{"ok":true}"#, false);
+        let body = match read_incoming_body_checked(request, MAX_WC_BODY) {
+            Ok(b) => b,
+            Err(()) => {
+                let err = ws_json_error(None, 413, None, "payload too large");
+                send_bytes(
+                    out,
+                    200,
+                    "application/json; charset=utf-8",
+                    "no-store",
+                    err.as_bytes(),
+                    false,
+                );
+                return;
+            }
+        };
+        let Ok(body_str) = core::str::from_utf8(&body) else {
+            let err = ws_json_error(None, 400, None, "invalid utf-8 frame");
+            send_bytes(
+                out,
+                200,
+                "application/json; charset=utf-8",
+                "no-store",
+                err.as_bytes(),
+                false,
+            );
+            return;
+        };
+        let client_ip = extract_client_ip_trusted(request);
+        let (st, resp) = ws_message_inner(raw_path, body_str, client_ip.as_deref());
+        send_bytes(
+            out,
+            st,
+            "application/json; charset=utf-8",
+            "no-store",
+            resp.as_bytes(),
+            false,
+        );
         return;
     }
     send_bytes(out, 404, "text/plain", "no-store", b"unknown ws hook", false);
@@ -3712,6 +4458,62 @@ fn json_get_u64(json: &str, key: &str) -> Option<u64> {
     Some(val)
 }
 
+fn parse_json_object_array<'a>(arr: &'a str, max_items: usize) -> Option<Vec<&'a str>> {
+    if !is_valid_json_array(arr) {
+        return None;
+    }
+    let trimmed = arr.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'[' || bytes[bytes.len() - 1] != b']' {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = 1usize;
+    let end = bytes.len() - 1;
+    while i < end {
+        while i < end && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b',') {
+            i += 1;
+        }
+        if i >= end {
+            break;
+        }
+        if bytes[i] != b'{' {
+            return None;
+        }
+        let start = i;
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut esc = false;
+        while i < end {
+            let b = bytes[i];
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+            } else if b == b'"' {
+                in_str = true;
+            } else if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if out.len() < max_items {
+                        out.push(&trimmed[start..=i]);
+                    }
+                    i += 1;
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
 fn parse_json_string_array(arr: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = arr.as_bytes();
@@ -3790,7 +4592,7 @@ fn push_u64_padded15(out: &mut String, n: u64) {
     }
 }
 
-pub(crate) const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://p.grexie.com https://hello.grexie.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://hello.grexie.com; img-src 'self' data: blob:; connect-src 'self' https://p.grexie.com https://hello.grexie.com wss://hello.grexie.com wss://honeypot.grexie.com https://fortscan.grexie.com https://fortscan.solid.grexie.com https://grants.fortitude.grexie.com https://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+pub(crate) const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://p.grexie.com https://hello.grexie.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://hello.grexie.com; img-src 'self' data: blob:; connect-src 'self' https://p.grexie.com https://hello.grexie.com wss://hello.grexie.com wss://honeypot.grexie.com https://fortscan.grexie.com https://fortscan.solid.grexie.com https://grants.fortitude.grexie.com https://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 fn is_valid_posthog_meta_token(raw: &str) -> bool {
     !raw.is_empty()
@@ -4507,6 +5309,9 @@ mod tests {
         assert!(connect_src.contains("https://p.grexie.com"));
         assert!(connect_src.contains("https://hello.grexie.com"));
         assert!(connect_src.contains("wss://hello.grexie.com"));
+        assert!(connect_src.contains("wss://honeypot.grexie.com"));
+        assert!(connect_src.contains("wss://rpc.testnet-maranaia.fortitude.grexie.com"));
+        assert!(connect_src.contains("wss://rpc.mainnet.fortitude.grexie.com"));
         assert!(!connect_src.contains("blob:"));
         assert!(!connect_src.contains("'unsafe-inline'"));
         assert!(DEFAULT_CSP.contains("https://fortscan.grexie.com"));
@@ -5830,5 +6635,318 @@ mod tests {
         let ok_count = handles.into_iter().map(|h| h.join().unwrap().is_ok()).filter(|&ok| ok).count();
         assert!(ok_count <= 5, "CAN-057: concurrent DCR burst must admit <= 5, got {ok_count}");
         assert_eq!(clients.lock().unwrap().len(), ok_count, "rolled-back DCR clients must not linger");
+    }
+
+    #[test]
+    fn test_ws_connect_path_and_id_validation() {
+        assert_eq!(
+            ws_connect_inner("/_solid/ws/connect?connection_id=ws_abc123&path=%2Fws%2Fwc").0,
+            200
+        );
+        assert_eq!(
+            ws_connect_inner("/_solid/ws/connect?connection_id=ws_abc123&path=%2Fws%2Fwc%3Fv%3D2").0,
+            200
+        );
+        assert_eq!(
+            ws_connect_inner("/_solid/ws/connect?connection_id=ws_abc123&path=%2Fws%2Fother").0,
+            404
+        );
+        assert_eq!(
+            ws_connect_inner("/_solid/ws/connect?connection_id=ws_abc123&path=%2Fws%2Fwc_evil").0,
+            404
+        );
+        assert_eq!(
+            ws_connect_inner("/_solid/ws/connect?connection_id=ws_abc123").0,
+            404
+        );
+        assert_eq!(
+            ws_connect_inner("/_solid/ws/connect?connection_id=bad/id&path=%2Fws%2Fwc").0,
+            400
+        );
+        assert_eq!(
+            ws_connect_inner("/_solid/ws/connect?path=%2Fws%2Fwc").0,
+            400
+        );
+        // Ensure parse_safe_https_url was NEVER relaxed for solid-ws.internal (`[HP-01]`).
+        assert!(parse_safe_https_url("http://solid-ws.internal/v1/send", 256).is_none());
+        assert!(parse_safe_https_url("https://solid-ws.internal/v1/send", 256).is_none());
+    }
+
+    #[test]
+    fn test_ws_authenticated_subscribe_backlog_and_isolation() {
+        db::mock_clear();
+        ws_push_mock::clear();
+        set_mock_now_ms(1_790_000_000_000);
+
+        let topic_a = "topic_ws_a_001";
+        let topic_b = "topic_ws_b_002";
+        let auth_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let auth_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let wrong_auth = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+        // Publish two backlog messages on topic_a via HTTP before wallet subscribes
+        let pub1 = format!(
+            r#"{{"topic":"{topic_a}","id":"m1","sender":"dapp_1","ciphertext":"CT1","auth":"{auth_a}"}}"#
+        );
+        let (st1, resp1) = wc_publish_inner(&pub1);
+        assert_eq!(st1, 200);
+        let sk1 = json_get_str(&resp1, "sk").unwrap();
+
+        set_mock_now_ms(1_790_000_001_000);
+        let pub2 = format!(
+            r#"{{"topic":"{topic_a}","id":"m2","sender":"dapp_1","ciphertext":"CT2","auth":"{auth_a}"}}"#
+        );
+        let (st2, resp2) = wc_publish_inner(&pub2);
+        assert_eq!(st2, 200);
+        let sk2 = json_get_str(&resp2, "sk").unwrap();
+
+        // Attacker with wrong auth tries to subscribe to topic_a -> rejected, ZERO messages leaked, NO WCSUB written
+        let bad_sub = format!(
+            r#"{{"type":"subscribe","topics":[{{"topic":"{topic_a}","auth":"{wrong_auth}"}}]}}"#
+        );
+        let (bst, bresp) = ws_message_inner(
+            "/_solid/ws/message?connection_id=ws_attacker&opcode=text",
+            &bad_sub,
+            Some("198.51.100.99"),
+        );
+        assert_eq!(bst, 200);
+        assert!(bresp.contains(r#""type":"subscribed""#));
+        assert!(bresp.contains(r#""topics":[]"#));
+        assert!(bresp.contains(r#""messages":[]"#));
+        assert!(!bresp.contains("CT1"));
+        assert!(!bresp.contains("CT2"));
+        assert!(bresp.contains(r#""rejected""#));
+        assert!(db::get_item(
+            TABLE_WC,
+            &db::KeyValue {
+                pk: prefixed("WCSUB#", topic_a),
+                sk: Some("ws_attacker".to_string()),
+            },
+            true
+        )
+        .unwrap()
+        .is_none());
+
+        // Authorized wallet subscribes to topic_a with afterSk = sk1 -> receives ONLY m2 (not m1)
+        let sub_a = format!(
+            r#"{{"type":"subscribe","topics":[{{"topic":"{topic_a}","auth":"{auth_a}","afterSk":"{sk1}"}}]}}"#
+        );
+        let (sst, sresp) = ws_message_inner(
+            "/_solid/ws/message?connection_id=ws_wallet_1&opcode=text",
+            &sub_a,
+            Some("198.51.100.10"),
+        );
+        assert_eq!(sst, 200);
+        assert!(sresp.contains(r#""type":"subscribed""#));
+        assert!(sresp.contains(topic_a));
+        assert!(!sresp.contains("CT1"), "afterSk must exclude m1");
+        assert!(sresp.contains("CT2"), "backlog must include m2");
+        assert!(sresp.contains(&sk2));
+
+        // Second connection subscribes to topic_a (peer dApp) and third connection subscribes to topic_b
+        let sub_peer = format!(
+            r#"{{"type":"subscribe","topics":[{{"topic":"{topic_a}","auth":"{auth_a}"}}]}}"#
+        );
+        let (pst, _) = ws_message_inner(
+            "/_solid/ws/message?connection_id=ws_dapp_1&opcode=text",
+            &sub_peer,
+            Some("198.51.100.11"),
+        );
+        assert_eq!(pst, 200);
+
+        let sub_b = format!(
+            r#"{{"type":"subscribe","topics":[{{"topic":"{topic_b}","auth":"{auth_b}"}}]}}"#
+        );
+        let (sbst, _) = ws_message_inner(
+            "/_solid/ws/message?connection_id=ws_other_topic&opcode=text",
+            &sub_b,
+            Some("198.51.100.12"),
+        );
+        assert_eq!(sbst, 200);
+
+        // Publish over WS from ws_dapp_1 on topic_a -> MUST fan out ONLY to ws_wallet_1 (NOT ws_dapp_1, NOT ws_other_topic!)
+        ws_push_mock::take_pushed();
+        set_mock_now_ms(1_790_000_002_000);
+        let ws_pub = format!(
+            r#"{{"type":"publish","id":"m3","topic":"{topic_a}","sender":"dapp_1","ciphertext":"CT3_WS","auth":"{auth_a}"}}"#
+        );
+        let (wpst, wpresp) = ws_message_inner(
+            "/_solid/ws/message?connection_id=ws_dapp_1&opcode=text",
+            &ws_pub,
+            Some("198.51.100.11"),
+        );
+        assert_eq!(wpst, 200);
+        assert!(wpresp.contains(r#""type":"published""#));
+        assert!(wpresp.contains(r#""ok":true"#));
+        let pushed_ws = ws_push_mock::take_pushed();
+        assert_eq!(pushed_ws.len(), 1, "must push only to other subscriber of topic_a");
+        assert_eq!(pushed_ws[0].0, "ws_wallet_1");
+        assert!(pushed_ws[0].1.contains(r#""type":"message""#));
+        assert!(pushed_ws[0].1.contains("CT3_WS"));
+
+        // Publish over HTTP POST /api/wc/publish on topic_a -> MUST fan out to BOTH ws_wallet_1 and ws_dapp_1 (and NOT ws_other_topic!)
+        set_mock_now_ms(1_790_000_003_000);
+        let http_pub = format!(
+            r#"{{"topic":"{topic_a}","id":"m4","sender":"ext_dapp","ciphertext":"CT4_HTTP","auth":"{auth_a}"}}"#
+        );
+        assert_eq!(wc_publish_inner(&http_pub).0, 200);
+        let pushed_http = ws_push_mock::take_pushed();
+        assert_eq!(pushed_http.len(), 2);
+        let mut cids: Vec<String> = pushed_http.iter().map(|(c, _)| c.clone()).collect();
+        cids.sort();
+        assert_eq!(cids, vec!["ws_dapp_1".to_string(), "ws_wallet_1".to_string()]);
+        assert!(pushed_http.iter().all(|(_, p)| p.contains("CT4_HTTP")));
+
+        // Ack over WS deletes m2 from TABLE_WC
+        let ack_frame = format!(
+            r#"{{"type":"ack","topic":"{topic_a}","auth":"{auth_a}","sks":["{sk2}"]}}"#
+        );
+        let (ast, aresp) = ws_message_inner(
+            "/_solid/ws/message?connection_id=ws_wallet_1&opcode=text",
+            &ack_frame,
+            None,
+        );
+        assert_eq!(ast, 200);
+        assert_eq!(aresp, r#"{"type":"acked","ok":true}"#);
+        assert!(db::get_item(
+            TABLE_WC,
+            &db::KeyValue {
+                pk: prefixed("WC#", topic_a),
+                sk: Some(sk2),
+            },
+            true
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn test_ws_dead_socket_pruning_ping_ttl_refresh_and_disconnect_cleanup() {
+        db::mock_clear();
+        ws_push_mock::clear();
+        let t0 = 1_795_000_000_000u64;
+        set_mock_now_ms(t0);
+
+        let topic = "topic_ws_prune_01";
+        let auth = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+        // Subscribe live + dead + transient-error connections
+        for cid in ["ws_live", "ws_dead", "ws_transient"] {
+            let sub = format!(
+                r#"{{"type":"subscribe","topics":[{{"topic":"{topic}","auth":"{auth}"}}]}}"#
+            );
+            let (st, resp) = ws_message_inner(
+                &format!("/_solid/ws/message?connection_id={cid}&opcode=text"),
+                &sub,
+                Some("198.51.100.50"),
+            );
+            assert_eq!(st, 200);
+            assert!(resp.contains(topic));
+        }
+
+        ws_push_mock::mark_dead("ws_dead");
+        ws_push_mock::mark_transient_err("ws_transient");
+
+        // HTTP publish triggers fanout: ws_live gets message, ws_dead returns Some(0) and is auto-pruned,
+        // ws_transient returns None and stays subscribed!
+        let pub1 = format!(
+            r#"{{"topic":"{topic}","id":"p1","sender":"s1","ciphertext":"HELLO","auth":"{auth}"}}"#
+        );
+        assert_eq!(wc_publish_inner(&pub1).0, 200);
+        let pushed = ws_push_mock::take_pushed();
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0].0, "ws_live");
+
+        // Verify ws_dead was pruned from BOTH WCSUB# and WCCONN#
+        assert!(db::get_item(
+            TABLE_WC,
+            &db::KeyValue {
+                pk: prefixed("WCSUB#", topic),
+                sk: Some("ws_dead".to_string()),
+            },
+            true
+        )
+        .unwrap()
+        .is_none());
+        assert!(db::get_item(
+            TABLE_WC,
+            &db::KeyValue {
+                pk: "WCCONN#ws_dead".to_string(),
+                sk: Some(topic.to_string()),
+            },
+            true
+        )
+        .unwrap()
+        .is_none());
+
+        // Verify ws_transient was NOT pruned on transient push error
+        assert!(db::get_item(
+            TABLE_WC,
+            &db::KeyValue {
+                pk: prefixed("WCSUB#", topic),
+                sk: Some("ws_transient".to_string()),
+            },
+            true
+        )
+        .unwrap()
+        .is_some());
+
+        // Advance clock by 20 minutes; ws_live sends ping -> refreshes TTL to t0 + 50m
+        set_mock_now_ms(t0 + 20 * 60 * 1000);
+        let (pst, presp) = ws_message_inner(
+            "/_solid/ws/message?connection_id=ws_live&opcode=text",
+            r#"{"type":"ping","ts":12345}"#,
+            None,
+        );
+        assert_eq!(pst, 200);
+        assert!(presp.contains(r#""type":"pong""#));
+        assert!(presp.contains(r#""ts":12345"#));
+
+        // Advance to t0 + 35 minutes: ws_transient (un-refreshed 30m TTL) expired, ws_live is STILL active!
+        set_mock_now_ms(t0 + 35 * 60 * 1000);
+        let pub2 = format!(
+            r#"{{"topic":"{topic}","id":"p2","sender":"s1","ciphertext":"STILL_ALIVE","auth":"{auth}"}}"#
+        );
+        assert_eq!(wc_publish_inner(&pub2).0, 200);
+        let pushed2 = ws_push_mock::take_pushed();
+        assert_eq!(pushed2.len(), 1);
+        assert_eq!(pushed2[0].0, "ws_live");
+        // Expired ws_transient was pruned during fanout
+        assert!(db::get_item(
+            TABLE_WC,
+            &db::KeyValue {
+                pk: prefixed("WCSUB#", topic),
+                sk: Some("ws_transient".to_string()),
+            },
+            true
+        )
+        .unwrap()
+        .is_none());
+
+        // $disconnect cleans up ws_live from both WCSUB# and WCCONN#
+        assert_eq!(
+            ws_disconnect_inner("/_solid/ws/disconnect?connection_id=ws_live").0,
+            200
+        );
+        assert!(db::get_item(
+            TABLE_WC,
+            &db::KeyValue {
+                pk: prefixed("WCSUB#", topic),
+                sk: Some("ws_live".to_string()),
+            },
+            true
+        )
+        .unwrap()
+        .is_none());
+        assert!(db::get_item(
+            TABLE_WC,
+            &db::KeyValue {
+                pk: "WCCONN#ws_live".to_string(),
+                sk: Some(topic.to_string()),
+            },
+            true
+        )
+        .unwrap()
+        .is_none());
     }
 }

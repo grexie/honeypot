@@ -22,6 +22,8 @@ try {
     "src/services/frc34.ts",
     "src/services/shieldedActions.ts",
     "src/services/wcGuard.ts",
+    "src/services/walletConnect.ts",
+    "src/services/fortitudeWs.ts",
     "src/services/networks.ts",
     "src/services/tokens.ts",
     "src/services/swapBridge.ts",
