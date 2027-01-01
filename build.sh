@@ -34,5 +34,8 @@ echo "==> 3. Wrapping into supervisor.solid..."
 echo "==> 4. Bundling portable honeypot.solid (with embedded /public VFS)..."
 "$SOLID_BIN" pkg solid.toml --bundle -o honeypot.solid
 
-ls -lh "$ROOT_DIR/supervisor.solid" "$ROOT_DIR/honeypot.solid"
+echo "==> 5. Building Solid Hosted health sidecar..."
+SOLID_BIN="$SOLID_BIN" "$ROOT_DIR/health-sidecar/build.sh"
+
+ls -lh "$ROOT_DIR/supervisor.solid" "$ROOT_DIR/honeypot.solid" "$ROOT_DIR/health-sidecar/health-sidecar.solid"
 echo "✓ Built $ROOT_DIR/honeypot.solid"
