@@ -193,6 +193,17 @@ export interface VaultPayload {
   showTestnets: boolean;
   /** Optional inactivity auto-lock duration in minutes (default 15, min 1, max 60). */
   autoLockMinutes?: number;
+  /** Optional single-chain EVM fee cap overrides persisted after explicit warning + Passkey confirmation (`H2` / `P1-5`). */
+  evmFeeCapOverrides?: Record<
+    number,
+    {
+      chainId: number;
+      maxFeePerGasWei: string;
+      maxPriorityFeePerGasWei: string;
+      maxTotalFeeWei: string;
+      updatedAt: number;
+    }
+  >;
   /** Per-vault opt-in flag indicating MCP public directory sync is authorized for THIS vault (`WALLET-015`). */
   mcpLinked?: boolean;
   /** Explicit per-account opt-in list for MCP directory sync (`PRIVACY-004`, defaults to active account only). */
@@ -420,19 +431,20 @@ export async function authenticateWithPasskey(credentialId?: string): Promise<Pa
 
   let assertion: PublicKeyCredential | null;
   try {
+    const publicKey: PublicKeyCredentialRequestOptions = {
+      rpId,
+      challenge,
+      ...(allowCredentials ? { allowCredentials } : {}),
+      userVerification: "required",
+      timeout: 60_000,
+      extensions: {
+        prf: {
+          eval: { first: PRF_SALT_V1 },
+        },
+      } as AuthenticationExtensionsClientInputs,
+    };
     assertion = (await navigator.credentials.get({
-      publicKey: {
-        rpId,
-        challenge,
-        allowCredentials,
-        userVerification: "required",
-        timeout: 60_000,
-        extensions: {
-          prf: {
-            eval: { first: PRF_SALT_V1 },
-          },
-        } as AuthenticationExtensionsClientInputs,
-      },
+      publicKey,
     })) as PublicKeyCredential | null;
   } catch (err: any) {
     console.error("[honeypot:passkey] authenticateWithPasskey failed", {

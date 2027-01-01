@@ -34,7 +34,7 @@ const consoleMod = await import(
 
 const { bytesToHex, hexToBytes } = bipMod;
 
-const V094_MARANAIA_GENESIS = "9052935d74fd616017059ba7fc7b0806faef44e462da5f7f3a28db51668460ec";
+const V094_MARANAIA_GENESIS = "c75bd28546165c461e1d2d49f44cfd314a4e84cbd72f27852d20c3012bd5f5c7";
 const DAO_4314 = "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h";
 const ADVISORY_4314 = "fort1gwf3n5e83anvjfshezm6emh8lvye54acydph3plw5q08v8q6gasqzww66g";
 const INVESTOR_4314 = "fort12gnftuytx3x4ktqynkrmavq7chvpa3jpe7ceqwc0lssvcyre5d0s5arcxu";

@@ -40,6 +40,7 @@ import {
 import {
   fetchEncryptedVaultFromCloud,
   loadLocalVaultRecord,
+  loadLocalVaultRecordForCredential,
   pushEncryptedVaultToCloud,
   reconcileVaultRecords,
   type StoredVaultRecord,
@@ -249,13 +250,15 @@ export const Onboarding: React.FC<OnboardingProps> = ({
     setError(null);
     setBusy(true);
     try {
-      if (localRec?.envelope?.scheme?.startsWith("passphrase-")) {
+      if (localRec?.envelope?.scheme?.startsWith("passphrase-") && !isWebAuthnSupported()) {
         setFallbackAction("unlock");
         setMode("passphrase-fallback");
         return;
       }
-      setStatus("Authenticate with your Honeypot Passkey...");
-      const auth = await authenticateWithPasskey(localRec?.credentialId);
+      setStatus("Choose your Honeypot Passkey identity...");
+      // Omit allowCredentials so the OS/browser passkey picker lets the user
+      // select between all discoverable Honeypot passkey identities on this device.
+      const auth = await authenticateWithPasskey();
       if (!auth.prfSecret) {
         throw new Error(
           "Authenticator did not return WebAuthn PRF output. You can restore from your 24-word seed phrase."
@@ -268,9 +271,10 @@ export const Onboarding: React.FC<OnboardingProps> = ({
         credentialId: auth.credentialId,
         authToken,
       });
+      const localForCred = loadLocalVaultRecordForCredential(auth.credentialId);
       const { record: rec, needsCloudPush } = reconcileVaultRecords(
         cloudRec,
-        localRec,
+        localForCred,
         auth.credentialId
       );
       if (!rec) {
@@ -284,7 +288,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({
       let cloudSynced = !needsCloudPush;
       let serverUpdatedAt = cloudRec?.updatedAt ?? rec.updatedAt ?? payload.updatedAt ?? 0;
       if (needsCloudPush) {
-        if (cloudRec && localRec && cloudRec.vaultId === localRec.vaultId) {
+        if (cloudRec && localForCred && cloudRec.vaultId === localForCred.vaultId) {
           // Never blindly clobber cloud with a diverging local cache — merge BOTH non-destructively!
           try {
             const cloudPayload = await decryptVaultWithPrf(cloudRec.envelope, auth.prfSecret);
@@ -889,6 +893,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({
             <a href="https://fortscan.grexie.com/">Explorer</a>
             <a href="https://grants.fortitude.grexie.com/">Grants</a>
             <a href="https://vesting.fortitude.grexie.com/">Vesting</a>
+            <a href="https://bounty.fortitude.grexie.com/">Security Bounties</a>
             <a href="https://hello.grexie.com" target="_blank" rel="noopener noreferrer">Support</a>
             <a href="/dapp" target="_blank" rel="noopener noreferrer">WalletConnect Tester</a>
           </div>

@@ -20,6 +20,7 @@ import {
   fortShieldedCallFee,
   fortShieldedDeployFee,
   getFortShieldedContractTag,
+  MAX_FORT_DEPLOY_CODE_BYTES,
 } from "../crypto/fortitude";
 import type { NetworkConfig } from "../services/networks";
 import {
@@ -37,6 +38,13 @@ import {
 } from "../services/accountSelection";
 import { normalizeGenesisHash, resolveLiveFortitudeIdentity } from "../services/wcGuard";
 import { decodeFrc20Calldata } from "../services/calldataDecoders";
+import {
+  assertDisclosureVerifiedForSigning,
+  verifyGithubRationaleDisclosure,
+  type PublicDisclosureInfo,
+  type RationaleVerificationResult,
+} from "../services/githubRationale";
+import { RationaleVerificationCard } from "./RationaleVerificationCard";
 import { simulateFortitudeWriteCall } from "../services/oracleBridge";
 import {
   buildDeployCallbackHeaders,
@@ -225,6 +233,74 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [stepMsg, setStepMsg] = useState<string | null>(null);
+  const [bundleRationaleLoading, setBundleRationaleLoading] = useState(false);
+  const [bundleRationaleResults, setBundleRationaleResults] = useState<
+    Record<string, RationaleVerificationResult>
+  >({});
+  const [bundleRationaleTick, setBundleRationaleTick] = useState(0);
+
+  const bundleDisclosures = useMemo(() => {
+    const out: Record<string, PublicDisclosureInfo> = {};
+    if (!bundle) return out;
+    for (const c of bundle.calls) {
+      if (!c.calldata_hex) continue;
+      const resolvedStepAddr = c.target_ref
+        ? bundle.steps.find((st) => st.id === c.target_ref)?.contract_address
+        : undefined;
+      const decoded = decodeFrc20Calldata(c.calldata_hex, {
+        chainId: bundle.chain_id,
+        contractAddress: c.target_address || resolvedStepAddr || undefined,
+      });
+      if (decoded?.disclosure) {
+        out[c.id] = decoded.disclosure;
+      }
+    }
+    return out;
+  }, [bundle]);
+
+  const bundleDisclosuresKey = useMemo(
+    () =>
+      Object.entries(bundleDisclosures)
+        .map(
+          ([id, d]) =>
+            `${id}:${d.rationaleUrl}|${d.rationaleHashHex}|${d.malformed ? "1" : "0"}`
+        )
+        .join(";"),
+    [bundleDisclosures]
+  );
+
+  useEffect(() => {
+    setBundleRationaleResults({});
+    const entries = Object.entries(bundleDisclosures);
+    if (entries.length === 0) {
+      setBundleRationaleLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setBundleRationaleLoading(true);
+    void Promise.all(
+      entries.map(async ([id, disc]) => [id, await verifyGithubRationaleDisclosure(disc)] as const)
+    )
+      .then((pairs) => {
+        if (cancelled) return;
+        const next: Record<string, RationaleVerificationResult> = {};
+        for (const [id, res] of pairs) next[id] = res;
+        setBundleRationaleResults(next);
+      })
+      .finally(() => {
+        if (!cancelled) setBundleRationaleLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [bundleDisclosuresKey, bundleRationaleTick]);
+
+  const bundleRationaleBlocked = useMemo(() => {
+    const ids = Object.keys(bundleDisclosures);
+    if (ids.length === 0) return false;
+    if (bundleRationaleLoading) return true;
+    return ids.some((id) => !bundleRationaleResults[id]?.ok);
+  }, [bundleDisclosures, bundleRationaleLoading, bundleRationaleResults]);
   const [deployResult, setDeployResult] = useState<{
     txHash: string;
     contractAddress: string;
@@ -361,6 +437,11 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
         }
         if (data.compiled_wasm_base64) {
           const bytes = decodeBase64Bytes(data.compiled_wasm_base64);
+          if (bytes.length > MAX_FORT_DEPLOY_CODE_BYTES) {
+            throw new Error(
+              `Contract bytecode (${bytes.length.toLocaleString()} bytes) exceeds Protocol V18 limit (${MAX_FORT_DEPLOY_CODE_BYTES.toLocaleString()} bytes / 128 KiB).`
+            );
+          }
           const computedHash = bytesToHex(sha3_256(bytes));
           if (computedHash.toLowerCase() !== data.code_hash.toLowerCase()) {
             throw new Error(
@@ -423,6 +504,11 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
         }
       }
 
+      // Fail closed BEFORE executing any deploy steps if ANY follow-up call carries an unverified disclosure!
+      for (const [callId, disc] of Object.entries(bundleDisclosures)) {
+        assertDisclosureVerifiedForSigning(disc, bundleRationaleResults[callId]);
+      }
+
       const fetchSpends = async (needed: bigint) => {
         const prep = await ensureFortNotesForSpend({
           network: targetNetwork,
@@ -479,6 +565,11 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
             throw new Error(iData.error || `Failed to load bytecode for step "${s.id}"`);
           }
           const wasmBytes = decodeBase64Bytes(iData.compiled_wasm_base64);
+          if (wasmBytes.length > MAX_FORT_DEPLOY_CODE_BYTES) {
+            throw new Error(
+              `Step "${s.id}" bytecode (${wasmBytes.length.toLocaleString()} bytes) exceeds Protocol V18 limit (${MAX_FORT_DEPLOY_CODE_BYTES.toLocaleString()} bytes / 128 KiB).`
+            );
+          }
           const computedHash = bytesToHex(sha3_256(wasmBytes));
           if (computedHash.toLowerCase() !== s.code_hash.toLowerCase()) {
             throw new Error(`Bytecode SHA3-256 mismatch on step "${s.id}"!`);
@@ -610,6 +701,16 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
           }
           const derived = await getFortShieldedContractTag(activeAccount.fortitude, slotContract);
           callPayload.set(derived, tagSlot.byte_offset);
+        }
+        const postPatchDecoded = decodeFrc20Calldata(callPayload, {
+          chainId: identity.chainId,
+          contractAddress: targetAddr,
+        });
+        if (postPatchDecoded?.disclosure) {
+          assertDisclosureVerifiedForSigning(
+            postPatchDecoded.disclosure,
+            bundleRationaleResults[c.id]
+          );
         }
         const attached = c.attached_value_base_units ? BigInt(c.attached_value_base_units) : 0n;
         const gasLimit = Math.min(Math.max(c.gas_limit || 5_000_000, 100_000), 10_000_000);
@@ -1075,16 +1176,61 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
                         </div>
                       )}
                       {c.calldata_hex && (() => {
-                        const decoded = decodeFrc20Calldata(c.calldata_hex);
+                        const resolvedStepAddr = c.target_ref
+                          ? bundle.steps.find((st) => st.id === c.target_ref)?.contract_address
+                          : undefined;
+                        const targetContractAddr = c.target_address || resolvedStepAddr || undefined;
+                        const decoded = decodeFrc20Calldata(c.calldata_hex, {
+                          chainId: bundle.chain_id,
+                          contractAddress: targetContractAddr,
+                        });
+                        const highRiskVisual = Boolean(decoded && (decoded.isHighRisk || decoded.isUnlimited));
                         return (
                           <>
+                            {decoded?.criticalBanner && (
+                              <div
+                                style={{
+                                  marginTop: 4,
+                                  padding: "6px 8px",
+                                  borderRadius: 6,
+                                  border: "2px solid #ef4444",
+                                  background: "rgba(239, 68, 68, 0.18)",
+                                  color: "#fca5a5",
+                                  fontWeight: 700,
+                                  fontSize: "0.7rem",
+                                }}
+                              >
+                                <AlertTriangle size={12} style={{ display: "inline", marginRight: 5 }} />
+                                {decoded.criticalBanner}
+                              </div>
+                            )}
                             {decoded && (
-                              <div className="hp-mono" style={{ fontSize: "0.67rem", marginTop: 3, color: decoded.isUnlimited ? "#f87171" : "var(--honey-bright)" }}>
+                              <div
+                                className="hp-mono"
+                                style={{
+                                  fontSize: "0.67rem",
+                                  marginTop: 3,
+                                  color: highRiskVisual ? "#f87171" : "var(--honey-bright)",
+                                }}
+                              >
                                 Decoded: {decoded.action}
+                                {decoded.summary ? ` · ${decoded.summary}` : ""}
+                                {decoded.tag40 ? ` · tag40=${decoded.tag40}` : ""}
+                                {decoded.targetAddress ? ` · target=${decoded.targetAddress}` : ""}
                                 {decoded.rawAmount !== undefined
                                   ? ` · amount=${decoded.isUnlimited ? "UNLIMITED" : decoded.rawAmount.toString()}`
                                   : ""}
+                                {decoded.riskMessage ? ` — ${decoded.riskMessage}` : ""}
                               </div>
+                            )}
+                            {decoded?.disclosure && (
+                              <RationaleVerificationCard
+                                disclosure={decoded.disclosure}
+                                loading={bundleRationaleLoading}
+                                result={bundleRationaleResults[c.id] ?? null}
+                                onRetry={() => setBundleRationaleTick((n) => n + 1)}
+                                compact
+                              />
                             )}
                             <div
                               className="hp-mono"
@@ -1198,7 +1344,12 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
 
                   <button
                     className="hp-btn-primary"
-                    disabled={busy || !activeAccount?.fortitude || Boolean(mcpAccountMismatchErr)}
+                    disabled={
+                      busy ||
+                      !activeAccount?.fortitude ||
+                      Boolean(mcpAccountMismatchErr) ||
+                      bundleRationaleBlocked
+                    }
                     onClick={() => void handleRunBundle()}
                   >
                     <Fingerprint size={16} />

@@ -516,6 +516,21 @@ const MAX_WEBHOOK_RESP_BYTES: usize = 16 * 1024;
 const WEBHOOK_DELIVER_TIMEOUT_MS: u64 = 8_000;
 const MAX_TAG40_DELIVER_PER_IP_PER_MIN: u64 = 30;
 const MAX_TAG40_DELIVER_ANON_PER_MIN: u64 = 10;
+const MAX_RPC_PER_IP_PER_MIN: u64 = 300;
+const MAX_RPC_ANON_PER_MIN: u64 = 60;
+const MAX_SWAP_QUOTE_PER_IP_PER_MIN: u64 = 60;
+const MAX_SWAP_QUOTE_ANON_PER_MIN: u64 = 15;
+const MAX_BRIDGE_STATUS_PER_IP_PER_MIN: u64 = 60;
+const MAX_BRIDGE_STATUS_ANON_PER_MIN: u64 = 15;
+const MAX_PRICES_PER_IP_PER_MIN: u64 = 120;
+const MAX_PRICES_ANON_PER_MIN: u64 = 30;
+const MAX_ICON_PER_IP_PER_MIN: u64 = 120;
+const MAX_ICON_ANON_PER_MIN: u64 = 30;
+const MAX_GITHUB_RATIONALE_PER_IP_PER_MIN: u64 = 30;
+const MAX_GITHUB_RATIONALE_ANON_PER_MIN: u64 = 10;
+const MAX_GITHUB_RATIONALE_BODY: usize = 4 * 1024;
+const MAX_GITHUB_RATIONALE_BYTES: usize = 256 * 1024;
+const GITHUB_RATIONALE_TIMEOUT_MS: u64 = 8_000;
 
 #[cfg(target_arch = "wasm32")]
 struct HoneypotServer;
@@ -538,7 +553,7 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 200,
                 "application/json; charset=utf-8",
                 "no-store",
-                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"0.9.0","fortitude_protocol":"v0.9.4-koalabear-v17","license":"MIT OR Apache-2.0","runtime":"solid-wasip2"}"#,
+                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"0.9.0","fortitude_protocol":"v0.9.5-koalabear-v18","license":"MIT OR Apache-2.0","runtime":"solid-wasip2"}"#,
                 false,
             );
             return;
@@ -575,7 +590,8 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 return;
             }
             if matches!(method, Method::Get) && path == "/api/icon" {
-                handle_icon_proxy(&raw_path, response_out);
+                let icon_client_ip = extract_client_ip_trusted(&request);
+                handle_icon_proxy(&raw_path, icon_client_ip.as_deref(), response_out);
                 return;
             }
             if matches!(method, Method::Get) {
@@ -641,11 +657,14 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 (Method::Post, "/api/wc/publish") => handle_wc_publish(body_str, client_ip.as_deref(), response_out),
                 (Method::Post, "/api/wc/poll") => handle_wc_poll(body_str, response_out),
                 (Method::Post, "/api/wc/ack") => handle_wc_ack(body_str, response_out),
-                (Method::Post, "/api/rpc") => handle_evm_rpc(body_str, response_out),
+                (Method::Post, "/api/rpc") => handle_evm_rpc(body_str, client_ip.as_deref(), response_out),
                 (Method::Post, "/api/fortitude") => handle_fortitude_rpc(body_str, response_out),
-                (Method::Post, "/api/swap/quote") => handle_swap_quote(body_str, response_out),
-                (Method::Post, "/api/bridge/status") => handle_bridge_status(body_str, response_out),
-                (Method::Post, "/api/prices") => handle_prices(body_str, response_out),
+                (Method::Post, "/api/swap/quote") => handle_swap_quote(body_str, client_ip.as_deref(), response_out),
+                (Method::Post, "/api/bridge/status") => handle_bridge_status(body_str, client_ip.as_deref(), response_out),
+                (Method::Post, "/api/prices") => handle_prices(body_str, client_ip.as_deref(), response_out),
+                (Method::Post, "/api/github/rationale") => {
+                    handle_github_rationale(body_str, client_ip.as_deref(), response_out)
+                }
                 (Method::Post, "/api/tag40/deliver") => {
                     handle_tag40_deliver(body_str, client_ip.as_deref(), response_out)
                 }
@@ -3549,15 +3568,137 @@ fn is_valid_slippage(s: &str) -> bool {
     (100..=500_000).contains(&total_micro)
 }
 
-#[cfg(target_arch = "wasm32")]
-fn handle_evm_rpc(body: &str, out: ResponseOutparam) {
+pub(crate) fn check_proxy_rate_limit(
+    prefix: &str,
+    client_ip: Option<&str>,
+    max_per_ip: u64,
+    max_anon: u64,
+    err_msg: &'static str,
+) -> Result<(), (u16, &'static str)> {
+    let minute_bucket = server_now_ms() / 60_000;
+    check_ip_or_anon_rate_limit(
+        TABLE_WC,
+        prefix,
+        minute_bucket,
+        client_ip,
+        max_per_ip,
+        max_anon,
+        180,
+        err_msg,
+    )
+}
+
+/// Detects whether a JSON-RPC 2.0 response (single object or batch array) contains an upstream
+/// `"error"` member (excluding `"error":null`) or malformed/truncated JSON so `handle_evm_rpc`
+/// can fail over to RPC #2 even when RPC #1 returned HTTP 200.
+pub(crate) fn jsonrpc_response_has_error(resp: &[u8]) -> bool {
+    let Ok(s) = core::str::from_utf8(resp) else {
+        return true;
+    };
+    let trimmed = s.trim();
+    if trimmed.starts_with('{') {
+        // F11: Require complete JSON object ending with `}` (truncated JSON triggers failover).
+        if !trimmed.ends_with('}') {
+            return true;
+        }
+        if let Some(raw_err) = json_get_raw(trimmed, "error") {
+            let e = raw_err.trim();
+            return !e.is_empty() && e != "null";
+        }
+        return false;
+    }
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        let bytes = trimmed.as_bytes();
+        let end = bytes.len() - 1;
+        let mut i = 1usize;
+        while i < end {
+            while i < end && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= end {
+                break;
+            }
+            if bytes[i] != b'{' {
+                return true;
+            }
+            let elem_start = i;
+            let mut stack: Vec<u8> = Vec::new();
+            let mut in_str = false;
+            while i < end {
+                let c = bytes[i];
+                if in_str {
+                    if c == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if c == b'"' {
+                        in_str = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if c == b'"' {
+                    in_str = true;
+                } else if c == b'{' {
+                    stack.push(b'}');
+                } else if c == b'[' {
+                    stack.push(b']');
+                } else if c == b'}' || c == b']' {
+                    if stack.pop() != Some(c) {
+                        return true;
+                    }
+                    if stack.is_empty() {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            // F11: Truncated/unclosed element inside batch array -> malformed, fail over!
+            if !stack.is_empty() || in_str {
+                return true;
+            }
+            let elem = trimmed[elem_start..i].trim();
+            if let Some(raw_err) = json_get_raw(elem, "error") {
+                let e = raw_err.trim();
+                if !e.is_empty() && e != "null" {
+                    return true;
+                }
+            }
+            while i < end && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+                i += 1;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+fn jsonrpc_payload_is_batch_array(bytes: &[u8]) -> bool {
+    core::str::from_utf8(bytes)
+        .map(|s| {
+            let t = s.trim();
+            t.starts_with('[') && t.ends_with(']')
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn evm_rpc_execute(body: &str, client_ip: Option<&str>) -> (u16, Vec<u8>) {
+    if let Err((st, msg)) = check_proxy_rate_limit(
+        "RL#RPC#",
+        client_ip,
+        MAX_RPC_PER_IP_PER_MIN,
+        MAX_RPC_ANON_PER_MIN,
+        "RPC rate limit exceeded; retry shortly",
+    ) {
+        return (st, json_err_body(msg).into_bytes());
+    }
     let (urls, payload_raw) = match evm_rpc_validate_and_urls(body) {
         Ok(v) => v,
-        Err((st, msg)) => {
-            send_err(out, st, msg);
-            return;
-        }
+        Err((st, msg)) => return (st, json_err_body(msg).into_bytes()),
     };
+    let request_is_batch = payload_raw.trim_start().starts_with('[');
+    let mut last_jsonrpc_error: Option<Vec<u8>> = None;
     for u in urls.iter().take(2) {
         if let Ok((st, resp)) = forward_http(
             "POST",
@@ -3567,12 +3708,32 @@ fn handle_evm_rpc(body: &str, out: ResponseOutparam) {
             MAX_RPC_RESP,
         ) {
             if (200..300).contains(&st) && !resp.is_empty() {
-                send_bytes(out, 200, "application/json; charset=utf-8", "no-store", &resp, false);
-                return;
+                let resp_is_batch = jsonrpc_payload_is_batch_array(&resp);
+                if !jsonrpc_response_has_error(&resp) && (!request_is_batch || resp_is_batch) {
+                    return (200, resp);
+                }
+                // F11: Never overwrite a valid JSON-RPC batch response from RPC #1 with a
+                // mismatched single-object error (e.g. "batch not supported") from RPC #2!
+                let prev_is_batch = last_jsonrpc_error
+                    .as_ref()
+                    .map(|prev| jsonrpc_payload_is_batch_array(prev))
+                    .unwrap_or(false);
+                if last_jsonrpc_error.is_none() || !request_is_batch || resp_is_batch || !prev_is_batch {
+                    last_jsonrpc_error = Some(resp);
+                }
             }
         }
     }
-    send_err(out, 502, "upstream RPC unavailable");
+    if let Some(err_resp) = last_jsonrpc_error {
+        return (200, err_resp);
+    }
+    (502, json_err_body("upstream RPC unavailable").into_bytes())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn handle_evm_rpc(body: &str, client_ip: Option<&str>, out: ResponseOutparam) {
+    let (st, resp) = evm_rpc_execute(body, client_ip);
+    send_bytes(out, st, "application/json; charset=utf-8", "no-store", &resp, false);
 }
 
 /// O(1) zero-scan fast path for canonical `POST /api/fortitude` envelopes where `"body"` is the
@@ -4440,7 +4601,17 @@ pub(crate) fn validate_swap_quote_params(body: &str) -> Result<(u64, u64, String
 }
 
 #[cfg(target_arch = "wasm32")]
-fn handle_swap_quote(body: &str, out: ResponseOutparam) {
+fn handle_swap_quote(body: &str, client_ip: Option<&str>, out: ResponseOutparam) {
+    if let Err((st, msg)) = check_proxy_rate_limit(
+        "RL#SWAP#",
+        client_ip,
+        MAX_SWAP_QUOTE_PER_IP_PER_MIN,
+        MAX_SWAP_QUOTE_ANON_PER_MIN,
+        "swap quote rate limit exceeded; retry shortly",
+    ) {
+        send_err(out, st, msg);
+        return;
+    }
     let (from_chain, to_chain, from_tok, to_tok, from_amt, from_addr, slip) =
         match validate_swap_quote_params(body) {
             Ok(v) => v,
@@ -4494,7 +4665,17 @@ pub(crate) fn validate_bridge_status_params(body: &str) -> Result<(String, u64, 
 }
 
 #[cfg(target_arch = "wasm32")]
-fn handle_bridge_status(body: &str, out: ResponseOutparam) {
+fn handle_bridge_status(body: &str, client_ip: Option<&str>, out: ResponseOutparam) {
+    if let Err((st, msg)) = check_proxy_rate_limit(
+        "RL#BRIDGE#",
+        client_ip,
+        MAX_BRIDGE_STATUS_PER_IP_PER_MIN,
+        MAX_BRIDGE_STATUS_ANON_PER_MIN,
+        "bridge status rate limit exceeded; retry shortly",
+    ) {
+        send_err(out, st, msg);
+        return;
+    }
     let (tx_hash, from_chain, to_chain, bridge) = match validate_bridge_status_params(body) {
         Ok(v) => v,
         Err((st, msg)) => {
@@ -4624,7 +4805,17 @@ fn handle_fortscan_sources_proxy(addr: &str, raw_path: &str, out: ResponseOutpar
 }
 
 #[cfg(target_arch = "wasm32")]
-fn handle_icon_proxy(raw_path: &str, out: ResponseOutparam) {
+fn handle_icon_proxy(raw_path: &str, client_ip: Option<&str>, out: ResponseOutparam) {
+    if let Err((st, msg)) = check_proxy_rate_limit(
+        "RL#ICON#",
+        client_ip,
+        MAX_ICON_PER_IP_PER_MIN,
+        MAX_ICON_ANON_PER_MIN,
+        "icon proxy rate limit exceeded; retry shortly",
+    ) {
+        send_err(out, st, msg);
+        return;
+    }
     let query = raw_path.split_once('?').map(|(_, q)| q).unwrap_or("");
     let mut target: Option<String> = None;
     for pair in query.split('&') {
@@ -4676,7 +4867,17 @@ fn handle_icon_proxy(raw_path: &str, out: ResponseOutparam) {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn handle_prices(body: &str, out: ResponseOutparam) {
+fn handle_prices(body: &str, client_ip: Option<&str>, out: ResponseOutparam) {
+    if let Err((st, msg)) = check_proxy_rate_limit(
+        "RL#PRICES#",
+        client_ip,
+        MAX_PRICES_PER_IP_PER_MIN,
+        MAX_PRICES_ANON_PER_MIN,
+        "prices rate limit exceeded; retry shortly",
+    ) {
+        send_err(out, st, msg);
+        return;
+    }
     let Some(arr) = json_get_raw(body, "coins") else {
         send_err(out, 400, "missing coins");
         return;
@@ -4697,6 +4898,155 @@ fn handle_prices(body: &str, out: ResponseOutparam) {
         Ok((st, bytes)) => send_bytes(out, st, "application/json; charset=utf-8", "public, max-age=30", &bytes, false),
         Err(e) => send_err(out, 502, e),
     }
+}
+
+/// Strictly validates an immutable commit-pinned GitHub blob URL:
+/// `https://github.com/<owner>/<repo>/blob/<40-lower-hex>/<path>`
+/// and rewrites it safely to `https://raw.githubusercontent.com/<owner>/<repo>/<40-lower-hex>/<path>`.
+pub(crate) fn parse_and_rewrite_github_rationale_url(
+    raw_url: &str,
+) -> Result<String, (u16, &'static str)> {
+    let u = raw_url.trim();
+    if u.len() > 640 || u.bytes().any(|b| b <= 0x20 || b >= 0x7f || b == b'\\' || b == b'%' || b == b'?' || b == b'#' || b == b'@') {
+        return Err((400, "invalid GitHub rationale URL"));
+    }
+    let Some(rest) = u.strip_prefix("https://github.com/") else {
+        return Err((400, "URL must start with https://github.com/"));
+    };
+    let mut parts = rest.splitn(5, '/');
+    let (Some(owner), Some(repo), Some(blob_kw), Some(commit), Some(rel_path)) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err((400, "expected https://github.com/<owner>/<repo>/blob/<40-hex-commit>/<path>"));
+    };
+    if owner.is_empty()
+        || owner.len() > 39
+        || owner.starts_with('-')
+        || owner.ends_with('-')
+        || !owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err((400, "invalid GitHub owner"));
+    }
+    if repo.is_empty()
+        || repo.len() > 100
+        || repo == "."
+        || repo == ".."
+        || !repo.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err((400, "invalid GitHub repository"));
+    }
+    if blob_kw != "blob" {
+        return Err((400, "URL must use /blob/<40-lower-hex>/<path>"));
+    }
+    if commit.len() != 40 || !commit.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err((400, "commit ref must be an exact 40-character lowercase hex SHA-1"));
+    }
+    if rel_path.is_empty() || rel_path.len() > 512 {
+        return Err((400, "invalid rationale file path"));
+    }
+    for seg in rel_path.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err((400, "invalid rationale path segment"));
+        }
+    }
+    let mut out = String::with_capacity(
+        "https://raw.githubusercontent.com/".len() + owner.len() + repo.len() + commit.len() + rel_path.len() + 3,
+    );
+    out.push_str("https://raw.githubusercontent.com/");
+    out.push_str(owner);
+    out.push('/');
+    out.push_str(repo);
+    out.push('/');
+    out.push_str(commit);
+    out.push('/');
+    out.push_str(rel_path);
+    Ok(out)
+}
+
+/// Fetches a commit-pinned GitHub governance/liquidity rationale document (`<= 256 KiB`),
+/// computes NIST FIPS 202 `SHA3-256` server-side via `tag40::sha3_256`, and returns
+/// `{ ok, sha3_256, bytes_len, excerpt }` with zero browser CSP changes.
+pub(crate) fn github_rationale_inner(body: &str, client_ip: Option<&str>) -> (u16, String) {
+    let trimmed = body.trim();
+    if trimmed.len() > MAX_GITHUB_RATIONALE_BODY || !is_valid_json_object(trimmed) {
+        return (400, json_err_body("invalid JSON body"));
+    }
+    if let Err((st, msg)) = check_proxy_rate_limit(
+        "RL#GH_RAT#",
+        client_ip,
+        MAX_GITHUB_RATIONALE_PER_IP_PER_MIN,
+        MAX_GITHUB_RATIONALE_ANON_PER_MIN,
+        "rationale lookup rate limit exceeded; retry shortly",
+    ) {
+        return (st, json_err_body(msg));
+    }
+    let Some(raw_url) = json_get_str(trimmed, "url") else {
+        return (400, json_err_body("missing url"));
+    };
+    let fetch_url = match parse_and_rewrite_github_rationale_url(&raw_url) {
+        Ok(u) => u,
+        Err((st, msg)) => return (st, json_err_body(msg)),
+    };
+    let (status, bytes) = match forward_http_with_timeout(
+        "GET",
+        &fetch_url,
+        None,
+        &[("accept", "text/plain, text/markdown, application/octet-stream")],
+        MAX_GITHUB_RATIONALE_BYTES,
+        Some(GITHUB_RATIONALE_TIMEOUT_MS),
+    ) {
+        Ok(v) => v,
+        Err("upstream response too large") => {
+            return (413, json_err_body("rationale document exceeds 256 KiB limit"));
+        }
+        Err(e) => return (502, json_err_body(e)),
+    };
+    if bytes.len() > MAX_GITHUB_RATIONALE_BYTES {
+        return (413, json_err_body("rationale document exceeds 256 KiB limit"));
+    }
+    if status == 404 {
+        return (404, json_err_body("rationale document not found on GitHub"));
+    }
+    if !(200..300).contains(&status) {
+        return (502, json_err_body("upstream GitHub error"));
+    }
+    let digest = tag40::sha3_256(&bytes);
+    let sha3_hex = tag40::bytes_to_hex_lower(&digest);
+    let full_text = String::from_utf8_lossy(&bytes);
+    let mut excerpt = String::new();
+    for ch in full_text.chars().take(512) {
+        excerpt.push(ch);
+    }
+    let mut resp = String::with_capacity(128 + excerpt.len());
+    resp.push_str(r#"{"ok":true,"sha3_256":""#);
+    resp.push_str(&sha3_hex);
+    resp.push_str(r#"","bytes_len":"#);
+    push_u64(&mut resp, bytes.len() as u64);
+    resp.push_str(r#","excerpt":""#);
+    push_json_escaped(&mut resp, &excerpt);
+    resp.push_str(r#""}"#);
+    (200, resp)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn handle_github_rationale(body: &str, client_ip: Option<&str>, out: ResponseOutparam) {
+    let (st, resp) = github_rationale_inner(body, client_ip);
+    send_bytes(
+        out,
+        st,
+        "application/json; charset=utf-8",
+        if st == 200 { "public, max-age=300" } else { "no-store" },
+        resp.as_bytes(),
+        false,
+    );
 }
 
 /// Validates and delivers a user-approved `ft1...` `tag40` to a verified HTTPS webhook server-side
@@ -5020,13 +5370,28 @@ pub(crate) struct RecordedMockHttpRequest {
 #[cfg(not(target_arch = "wasm32"))]
 std::thread_local! {
     static MOCK_HTTP: std::cell::RefCell<Option<(u16, Vec<u8>)>> = std::cell::RefCell::new(None);
+    static MOCK_HTTP_QUEUE: std::cell::RefCell<alloc::collections::VecDeque<(u16, Vec<u8>)>> =
+        std::cell::RefCell::new(alloc::collections::VecDeque::new());
     static MOCK_HTTP_RECORDINGS: std::cell::RefCell<Vec<RecordedMockHttpRequest>> =
         std::cell::RefCell::new(Vec::new());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn set_mock_http_response(resp: Option<(u16, Vec<u8>)>) {
+    MOCK_HTTP_QUEUE.with(|q| q.borrow_mut().clear());
     MOCK_HTTP.with(|cell| *cell.borrow_mut() = resp);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn set_mock_http_queue(resps: Vec<(u16, Vec<u8>)>) {
+    MOCK_HTTP.with(|cell| *cell.borrow_mut() = None);
+    MOCK_HTTP_QUEUE.with(|q| {
+        let mut guard = q.borrow_mut();
+        guard.clear();
+        for r in resps {
+            guard.push_back(r);
+        }
+    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -5056,7 +5421,7 @@ pub(crate) fn forward_http_with_timeout(
     url: &str,
     body: Option<&[u8]>,
     extra_headers: &[(&str, &str)],
-    _max_resp_bytes: usize,
+    max_resp_bytes: usize,
     timeout_ms: Option<u64>,
 ) -> Result<(u16, Vec<u8>), &'static str> {
     let _ = parse_safe_https_url(url, 4096).ok_or("invalid https url")?;
@@ -5072,11 +5437,14 @@ pub(crate) fn forward_http_with_timeout(
             timeout_ms,
         });
     });
-    MOCK_HTTP.with(|cell| {
-        cell.borrow()
-            .clone()
-            .ok_or("mock http response not configured")
-    })
+    let res = MOCK_HTTP_QUEUE.with(|q| q.borrow_mut().pop_front()).or_else(|| {
+        MOCK_HTTP.with(|cell| cell.borrow().clone())
+    });
+    let (st, bytes) = res.ok_or("mock http response not configured")?;
+    if bytes.len() > max_resp_bytes {
+        return Err("upstream response too large");
+    }
+    Ok((st, bytes))
 }
 
 fn find_json_value_start(json: &str, key: &str) -> Option<usize> {
@@ -9506,5 +9874,223 @@ mod tests {
         assert_eq!(json_get_str(sc_erc20, "symbol").as_deref(), Some("USDC"));
         assert!(sc_erc20.contains(usdc_addr));
         assert!(sc_erc20.contains(r#""decimals":6"#));
+    }
+
+    #[test]
+    fn test_v095_github_rationale_endpoint() {
+        db::mock_clear();
+        clear_mock_http_requests();
+        set_mock_now_ms(1_798_804_800_000);
+
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let good_url = format!(
+            "https://github.com/grexie/fort/blob/{commit}/docs/governance/G1-bootstrap.md"
+        );
+        let expected_raw = format!(
+            "https://raw.githubusercontent.com/grexie/fort/{commit}/docs/governance/G1-bootstrap.md"
+        );
+        assert_eq!(
+            parse_and_rewrite_github_rationale_url(&good_url).unwrap(),
+            expected_raw
+        );
+
+        // Reject branch names, uppercase SHA, short SHA, query/fragment, traversal, non-GitHub hosts
+        for bad in [
+            "https://github.com/grexie/fort/blob/main/docs/G1.md",
+            "https://github.com/grexie/fort/blob/0123456789ABCDEF0123456789abcdef01234567/docs/G1.md",
+            "https://github.com/grexie/fort/blob/0123456789abcdef/docs/G1.md",
+            "https://github.com/grexie/fort/raw/0123456789abcdef0123456789abcdef01234567/docs/G1.md",
+            "https://github.com/grexie/fort/blob/0123456789abcdef0123456789abcdef01234567/docs/../secret.md",
+            "https://github.com/grexie/fort/blob/0123456789abcdef0123456789abcdef01234567/docs/G1.md?raw=1",
+            "https://github.com/grexie/fort/blob/0123456789abcdef0123456789abcdef01234567/docs/G1.md#L1",
+            "https://evil.example/grexie/fort/blob/0123456789abcdef0123456789abcdef01234567/docs/G1.md",
+            "https://raw.githubusercontent.com/grexie/fort/0123456789abcdef0123456789abcdef01234567/docs/G1.md",
+        ] {
+            assert!(
+                parse_and_rewrite_github_rationale_url(bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+
+        // Successful fetch computes NIST FIPS 202 SHA3-256 server-side and returns excerpt
+        let doc = b"# Fortitude G1 Liquidity Bootstrap Rationale\nLine 2 \"quoted\"\n";
+        let expected_sha3 = tag40::bytes_to_hex_lower(&tag40::sha3_256(doc));
+        set_mock_http_response(Some((200, doc.to_vec())));
+        let (st, resp) = github_rationale_inner(
+            &format!(r#"{{"url":"{good_url}"}}"#),
+            Some("198.51.100.11"),
+        );
+        assert_eq!(st, 200, "unexpected status: {resp}");
+        assert!(resp.contains(r#""ok":true"#));
+        assert_eq!(json_get_str(&resp, "sha3_256").as_deref(), Some(expected_sha3.as_str()));
+        assert_eq!(json_get_u64(&resp, "bytes_len"), Some(doc.len() as u64));
+        assert!(resp.contains("Fortitude G1 Liquidity Bootstrap Rationale"));
+
+        let reqs = captured_mock_http_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].url, expected_raw);
+
+        // Oversized (> 256 KiB) document rejected with HTTP 413
+        set_mock_http_response(Some((200, vec![b'A'; MAX_GITHUB_RATIONALE_BYTES + 1])));
+        let (st_big, resp_big) = github_rationale_inner(
+            &format!(r#"{{"url":"{good_url}"}}"#),
+            Some("198.51.100.11"),
+        );
+        assert_eq!(st_big, 413, "expected 413 for >256KiB: {resp_big}");
+
+        // Upstream 404 maps to HTTP 404
+        set_mock_http_response(Some((404, b"Not Found".to_vec())));
+        let (st_404, _) = github_rationale_inner(
+            &format!(r#"{{"url":"{good_url}"}}"#),
+            Some("198.51.100.11"),
+        );
+        assert_eq!(st_404, 404);
+    }
+
+    #[test]
+    fn test_v095_evm_rpc_failover_on_http_200_jsonrpc_error() {
+        db::mock_clear();
+        clear_mock_http_requests();
+        set_mock_now_ms(1_798_804_800_000);
+
+        // 1. RPC #1 returns HTTP 200 with JSON-RPC rate-limit error -> automatically fails over to RPC #2!
+        set_mock_http_queue(vec![
+            (
+                200,
+                br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"limit exceeded"}}"#
+                    .to_vec(),
+            ),
+            (
+                200,
+                br#"{"jsonrpc":"2.0","id":1,"result":"0x010203"}"#.to_vec(),
+            ),
+        ]);
+        let rpc_body = r#"{"chainId":1,"payload":{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}}"#;
+        let (st, resp) = evm_rpc_execute(rpc_body, Some("203.0.113.5"));
+        assert_eq!(st, 200);
+        let resp_str = core::str::from_utf8(&resp).unwrap();
+        assert!(resp_str.contains("0x010203"), "expected failover result from RPC #2, got: {resp_str}");
+        let reqs = captured_mock_http_requests();
+        assert_eq!(reqs.len(), 2, "expected 2 upstream attempts across RPC #1 and RPC #2");
+        assert_ne!(reqs[0].url, reqs[1].url);
+
+        // 2. Batch JSON-RPC failover when one batch item returns an error on RPC #1
+        clear_mock_http_requests();
+        set_mock_http_queue(vec![
+            (
+                200,
+                br#"[{"jsonrpc":"2.0","id":1,"result":"0x1"},{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"rate limited"}}]"#
+                    .to_vec(),
+            ),
+            (
+                200,
+                br#"[{"jsonrpc":"2.0","id":1,"result":"0x1"},{"jsonrpc":"2.0","id":2,"result":"0x2"}]"#
+                    .to_vec(),
+            ),
+        ]);
+        let batch_body = r#"{"chainId":1,"payload":[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}]}"#;
+        let (st_b, resp_b) = evm_rpc_execute(batch_body, Some("203.0.113.5"));
+        assert_eq!(st_b, 200);
+        assert!(core::str::from_utf8(&resp_b).unwrap().contains(r#""result":"0x2""#));
+        assert_eq!(captured_mock_http_requests().len(), 2);
+
+        // 3. When BOTH RPCs return a genuine contract revert JSON-RPC error, return HTTP 200 with error (not 502)
+        clear_mock_http_requests();
+        let revert_err = br#"{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted"}}"#;
+        set_mock_http_queue(vec![(200, revert_err.to_vec()), (200, revert_err.to_vec())]);
+        let (st_r, resp_r) = evm_rpc_execute(rpc_body, Some("203.0.113.5"));
+        assert_eq!(st_r, 200);
+        assert!(core::str::from_utf8(&resp_r).unwrap().contains("execution reverted"));
+
+        // 4. F11: Truncated single object and unclosed batch array elements MUST trigger failover!
+        assert!(jsonrpc_response_has_error(br#"{"jsonrpc":"2.0","id":1,"result":"0x1""#));
+        assert!(jsonrpc_response_has_error(br#"[{"jsonrpc":"2.0","id":1,"result":"0x1""#));
+        assert!(jsonrpc_response_has_error(br#"[{"jsonrpc":"2.0","id":1,"result":"unclosed}]"#));
+        assert!(!jsonrpc_response_has_error(br#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#));
+        assert!(!jsonrpc_response_has_error(br#"[{"jsonrpc":"2.0","id":1,"result":"0x1"}]"#));
+
+        clear_mock_http_requests();
+        set_mock_http_queue(vec![
+            (200, br#"{"jsonrpc":"2.0","id":1,"result":"0x1""#.to_vec()), // truncated!
+            (200, br#"{"jsonrpc":"2.0","id":1,"result":"0xfeed"}"#.to_vec()),
+        ]);
+        let (st_t, resp_t) = evm_rpc_execute(rpc_body, Some("203.0.113.5"));
+        assert_eq!(st_t, 200);
+        assert!(core::str::from_utf8(&resp_t).unwrap().contains("0xfeed"));
+        assert_eq!(captured_mock_http_requests().len(), 2);
+
+        // 5. F11: Batch request where RPC #1 returns valid batch response (with item revert) and
+        // RPC #2 returns a single-object error ("batch not supported") -> MUST keep RPC #1's batch response!
+        clear_mock_http_requests();
+        let rpc1_batch_revert = br#"[{"jsonrpc":"2.0","id":1,"result":"0x1"},{"jsonrpc":"2.0","id":2,"error":{"code":3,"message":"execution reverted"}}]"#;
+        let rpc2_single_obj_err = br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch not supported"}}"#;
+        set_mock_http_queue(vec![
+            (200, rpc1_batch_revert.to_vec()),
+            (200, rpc2_single_obj_err.to_vec()),
+        ]);
+        let (st_keep, resp_keep) = evm_rpc_execute(batch_body, Some("203.0.113.5"));
+        assert_eq!(st_keep, 200);
+        let keep_str = core::str::from_utf8(&resp_keep).unwrap();
+        assert!(keep_str.trim().starts_with('['), "expected batch response preserved, got: {keep_str}");
+        assert!(keep_str.contains("execution reverted"));
+    }
+
+    #[test]
+    fn test_v095_proxy_per_ip_rate_limiting() {
+        db::mock_clear();
+        set_mock_now_ms(1_798_804_800_000);
+
+        // IP A hits ceiling at request 4 when max_per_ip = 3
+        for _ in 0..3 {
+            assert!(check_proxy_rate_limit("RL#TEST#", Some("198.51.100.77"), 3, 2, "rate limited").is_ok());
+        }
+        let blocked = check_proxy_rate_limit("RL#TEST#", Some("198.51.100.77"), 3, 2, "rate limited");
+        assert_eq!(blocked.unwrap_err().0, 429);
+
+        // IP B is completely isolated and unaffected!
+        assert!(check_proxy_rate_limit("RL#TEST#", Some("198.51.100.88"), 3, 2, "rate limited").is_ok());
+
+        // Anonymous callers use stricter anon ceiling (2)
+        assert!(check_proxy_rate_limit("RL#TEST#", None, 3, 2, "rate limited").is_ok());
+        assert!(check_proxy_rate_limit("RL#TEST#", None, 3, 2, "rate limited").is_ok());
+        assert_eq!(
+            check_proxy_rate_limit("RL#TEST#", None, 3, 2, "rate limited").unwrap_err().0,
+            429
+        );
+    }
+
+    #[test]
+    fn test_v095_wave3_liquidity_pool_tag40_and_mcp_resolution() {
+        // Verify exact FIP-119 FortitudeLiquidityPool addresses & issuer tag40s on Mainnet (4134) and Maranaia (4314)
+        let flp_mainnet = "fort1tmu5mxja8grslgllewr44qfrep3jqdjmyzx64q7y4cpvrua24jtq4yvspe";
+        let flp_maranaia = "fort1dna0l5eg33frxtcvzlmwfxhju9qlwz55rj25a78pd4fseq9mwlmqtxfjgh";
+        let issuer_mainnet = "ft14y2nm15gv4mzs959juyrus1k0bx5zqghc2mvjdn6odrx50a91pcd0qmc7s2ern";
+        let issuer_maranaia = "ft14byuwcpn8011ul4hgp8ri52iy5pujfy2z1ls9mkge3t14n8hp5sw28619uaoqf";
+
+        let main_bytes = tag40::decode_fort1_bech32m(flp_mainnet).expect("mainnet FLP fort1");
+        let mara_bytes = tag40::decode_fort1_bech32m(flp_maranaia).expect("maranaia FLP fort1");
+
+        let main_tag = tag40::decode_tag40_base36(issuer_mainnet, 4134, &main_bytes)
+            .expect("mainnet FLP issuer tag40 valid");
+        assert!(tag40::verify_tag40_nonzero(&main_tag, 4134, &main_bytes));
+        assert!(tag40::decode_tag40_base36(issuer_mainnet, 4314, &mara_bytes).is_err());
+
+        let mara_tag = tag40::decode_tag40_base36(issuer_maranaia, 4314, &mara_bytes)
+            .expect("maranaia FLP issuer tag40 valid");
+        assert!(tag40::verify_tag40_nonzero(&mara_tag, 4314, &mara_bytes));
+        assert!(tag40::decode_tag40_base36(issuer_maranaia, 4134, &main_bytes).is_err());
+
+        // Wave 3b: Verify FIP-120 GrexieAuthorityRegistryProxy & FortitudeBugBountyProxy fort1 addresses
+        for addr in [
+            "fort12wvfpwlpfy7xt8cq4444jwk3y0xj4k5s208mrdm4hyl5a6rj7qqsdjjz5c",
+            "fort19x42eyx3wuur2sk8p5a32h8dzxva76k5nstjylprpz8jlnam8fwsqm2jm8",
+            "fort1ja9y5gvgepeukplu5p9s2lwfag47m57u9erugzt69tzsswwcjtjq5a5g96",
+            "fort14u9kp22prsuqd2q6vrau5dpfpvd4du896ypn5rccmsuq9dezds5seykwre",
+        ] {
+            assert!(
+                tag40::decode_fort1_bech32m(addr).is_some(),
+                "invalid FIP-120 genesis proxy address: {addr}"
+            );
+        }
     }
 }

@@ -456,6 +456,12 @@ export function mergeVaultPayloads(
       local.autoLockMinutes,
       hasBase
     ),
+    evmFeeCapOverrides: chooseScalar(
+      base?.evmFeeCapOverrides,
+      remote.evmFeeCapOverrides,
+      local.evmFeeCapOverrides,
+      hasBase
+    ),
     mcpLinked: chooseScalar(base?.mcpLinked, remote.mcpLinked, local.mcpLinked, hasBase),
     mcpSharedAccountIds: chooseScalar(
       base?.mcpSharedAccountIds,

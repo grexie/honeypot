@@ -24,7 +24,16 @@ import {
   upgrade12WordTo24Word,
   type DerivedWalletAccount,
 } from "../crypto/bip";
-import { formatTokenBalance, signEvmTransaction } from "../crypto/evm";
+import { formatTokenBalance, parseTokenAmount, signEvmTransaction } from "../crypto/evm";
+import {
+  DEFAULT_EVM_FEE_CAPS,
+  formatGwei,
+  formatNativeWei,
+  getEffectiveEvmFeeCap,
+  parseAndValidateFeeCapOverride,
+  setActiveEvmFeeCapOverrides,
+  type EvmFeeConfirmation,
+} from "../services/evmFeePolicy";
 import {
   FORT_SHIELDED_TRANSFER_FEE,
   buildFortShieldedTransfer,
@@ -54,6 +63,7 @@ import {
   getFortitudeStatus,
   getFortitudeUnspentNotes,
   submitFortitudeTx,
+  type EvmTxParamsResult,
 } from "../services/rpc";
 import { normalizeGenesisHash, resolveLiveFortitudeIdentity } from "../services/wcGuard";
 
@@ -136,6 +146,93 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // H2 / P1-5: Pre-sign EVM sweep fee preview keyed by legacy mnemonic id
+  const [sweepPreviews, setSweepPreviews] = useState<
+    Record<
+      string,
+      {
+        loading: boolean;
+        error?: string;
+        balanceWei?: bigint;
+        params?: EvmTxParamsResult;
+        netSweepWei?: bigint;
+        fetchedAtMs?: number;
+      }
+    >
+  >({});
+
+  // H2 / P1-5: Single-chain EVM Fee Cap Override settings state (gated by warning + Passkey)
+  const supportedFeeCapChains = useMemo(() => Object.values(DEFAULT_EVM_FEE_CAPS), []);
+  const [feeCapChainId, setFeeCapChainId] = useState<number>(
+    activeNetwork.kind === "evm" && DEFAULT_EVM_FEE_CAPS[activeNetwork.chainId]
+      ? activeNetwork.chainId
+      : 1
+  );
+  const [feeCapMaxGwei, setFeeCapMaxGwei] = useState("");
+  const [feeCapPriorityGwei, setFeeCapPriorityGwei] = useState("");
+  const [feeCapMaxTotalNative, setFeeCapMaxTotalNative] = useState("");
+  const [feeCapOverrideAck, setFeeCapOverrideAck] = useState(false);
+
+  useEffect(() => {
+    const { cap } = getEffectiveEvmFeeCap(feeCapChainId, payload.evmFeeCapOverrides, true);
+    if (!cap) return;
+    setFeeCapMaxGwei((Number(cap.maxFeePerGasWei) / 1e9).toString());
+    setFeeCapPriorityGwei((Number(cap.maxPriorityFeePerGasWei) / 1e9).toString());
+    setFeeCapMaxTotalNative(formatTokenBalance(cap.maxTotalFeeWei, 18, 6));
+    setFeeCapOverrideAck(false);
+  }, [feeCapChainId, payload.evmFeeCapOverrides]);
+
+  const refreshEvmSweepPreview = async (legId: string, legacyMnemonic: string) => {
+    if (activeNetwork.kind !== "evm" || !primaryAccount.evmAddress) return;
+    setSweepPreviews((prev) => ({ ...prev, [legId]: { loading: true } }));
+    let legacyAcct: DerivedWalletAccount | null = null;
+    try {
+      legacyAcct = deriveAccountAt(legacyMnemonic, 0, { source: "legacy12" });
+      if (!legacyAcct.evmAddress) {
+        throw new Error("Legacy 12-word account has no EVM address.");
+      }
+      const bal = await getEvmNativeBalance(activeNetwork, legacyAcct.evmAddress);
+      const params = await getEvmTxParams(
+        activeNetwork,
+        legacyAcct.evmAddress,
+        { to: primaryAccount.evmAddress, value: 1n },
+        { txType: "sweep", throwOnCapExceeded: false, allowRevertFallback: true }
+      );
+      const netSweepWei = bal > params.maxFeeWei ? bal - params.maxFeeWei : 0n;
+      setSweepPreviews((prev) => ({
+        ...prev,
+        [legId]: {
+          loading: false,
+          balanceWei: bal,
+          params,
+          netSweepWei,
+          fetchedAtMs: Date.now(),
+        },
+      }));
+    } catch (e: any) {
+      setSweepPreviews((prev) => ({
+        ...prev,
+        [legId]: {
+          loading: false,
+          error: e?.message || "Failed to preview sweep fee.",
+        },
+      }));
+    } finally {
+      if (legacyAcct?.fortitude) {
+        legacyAcct.fortitude.secretKey.fill(0);
+        legacyAcct.fortitude.viewingDk.fill(0);
+        legacyAcct.fortitude.spendKey.fill(0);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (tab !== "upgrade12" || activeNetwork.kind !== "evm" || !primaryAccount.evmAddress) return;
+    for (const leg of payload.legacyMnemonics) {
+      void refreshEvmSweepPreview(leg.id, leg.mnemonic);
+    }
+  }, [tab, activeNetwork.key, primaryAccount.evmAddress, payload.legacyMnemonics]);
 
   // Derive public addresses for archived legacy 12w seeds once in memo and immediately zeroize secret buffers ([HP-09]).
   const legacyDisplayAddrs = useMemo(() => {
@@ -574,10 +671,31 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
   };
 
   /** 1-Click sweep native funds from an archived 12-word account into the upgraded 24-word primary account */
-  const handleSweepLegacy = async (legacyMnemonic: string) => {
-    setBusy(true);
+  const handleSweepLegacy = async (legId: string, legacyMnemonic: string) => {
     setError(null);
     setMessage(null);
+    const evmPreview = activeNetwork.kind === "evm" ? sweepPreviews[legId] : undefined;
+    if (activeNetwork.kind === "evm") {
+      if (!evmPreview || evmPreview.loading || !evmPreview.params) {
+        setError("Wait for the EVM sweep fee preview before sweeping.");
+        return;
+      }
+      if (!evmPreview.params.feeCheck.ok) {
+        setError(`Blocked by EVM fee policy: ${evmPreview.params.feeCheck.violations.join(" ")}`);
+        return;
+      }
+      if ((evmPreview.balanceWei ?? 0n) <= evmPreview.params.maxFeeWei) {
+        setError(
+          `Legacy 12w balance on ${activeNetwork.shortName} is zero or below max network fee.`
+        );
+        return;
+      }
+    }
+    const confirmedAtMs = Date.now();
+    const confirmedMaxFeeWei = evmPreview?.params?.maxFeeWei ?? 0n;
+    const confirmedOverrideAllowed = evmPreview?.params?.feeCheck.overrideUsed ?? false;
+
+    setBusy(true);
     let legacyAcct: DerivedWalletAccount | null = null;
     try {
       await onAuthorizeAction("Sweep legacy 12-word wallet");
@@ -644,26 +762,50 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
           throw new Error("Primary account has no EVM address to sweep into.");
         }
         const bal = await getEvmNativeBalance(activeNetwork, legacyAcct.evmAddress);
-        const params = await getEvmTxParams(activeNetwork, legacyAcct.evmAddress, {
-          to: primaryAccount.evmAddress,
-          value: 1n,
-        });
-        const maxGasCost = params.gas * params.maxFeePerGas;
+        const params = await getEvmTxParams(
+          activeNetwork,
+          legacyAcct.evmAddress,
+          { to: primaryAccount.evmAddress, value: 1n },
+          { txType: "sweep" }
+        );
+        if (params.maxFeeWei > confirmedMaxFeeWei) {
+          void refreshEvmSweepPreview(legId, legacyMnemonic);
+          throw new Error(
+            `Sweep network fee increased from ${formatNativeWei(confirmedMaxFeeWei, activeNetwork.symbol)} to ${formatNativeWei(params.maxFeeWei, activeNetwork.symbol)}. Review the updated fee and confirm again.`
+          );
+        }
+        const maxGasCost = params.maxFeeWei;
         if (bal <= maxGasCost) {
           throw new Error(
             `Legacy 12w balance on ${activeNetwork.shortName} (${formatTokenBalance(bal, 18)} ${activeNetwork.symbol}) is zero or below gas cost.`
           );
         }
         const sendVal = bal - maxGasCost;
-        const signed = await signEvmTransaction(legacyAcct.evmPrivateKeyHex, {
+        const feeConfirmation: EvmFeeConfirmation = {
+          confirmedMaxFeeWei,
           chainId: activeNetwork.chainId,
-          to: primaryAccount.evmAddress,
-          value: sendVal,
-          nonce: params.nonce,
-          gas: params.gas,
-          maxFeePerGas: params.maxFeePerGas,
-          maxPriorityFeePerGas: params.maxPriorityFeePerGas,
-        });
+          confirmedAtMs,
+          txType: "sweep",
+          overrideAllowed: confirmedOverrideAllowed || params.feeCheck.overrideUsed,
+        };
+        const signed = await signEvmTransaction(
+          legacyAcct.evmPrivateKeyHex,
+          {
+            chainId: activeNetwork.chainId,
+            to: primaryAccount.evmAddress,
+            value: sendVal,
+            nonce: params.nonce,
+            gas: params.gas,
+            ...(params.feeType === "eip1559"
+              ? {
+                  maxFeePerGas: params.maxFeePerGas,
+                  maxPriorityFeePerGas: params.maxPriorityFeePerGas,
+                }
+              : { gasPrice: params.gasPrice ?? params.maxFeePerGas }),
+            l1DataFeeWei: params.l1DataFeeWei,
+          },
+          feeConfirmation
+        );
         const txHash = await broadcastEvmRawTx(activeNetwork, signed);
         setMessage(
           `Swept ${formatTokenBalance(sendVal, 18)} ${activeNetwork.symbol} on ${activeNetwork.shortName} to your 24-word account! Tx: ${txHash}`
@@ -1166,6 +1308,15 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                   <div className="hp-label">Linked Legacy 12-Word Seeds (Sweep to 24w)</div>
                   {payload.legacyMnemonics.map((leg) => {
                     const display = legacyDisplayAddrs.get(leg.id);
+                    const preview = sweepPreviews[leg.id];
+                    const evmSweepBlocked =
+                      activeNetwork.kind === "evm" &&
+                      (!preview ||
+                        preview.loading ||
+                        Boolean(preview.error) ||
+                        !preview.params ||
+                        !preview.params.feeCheck.ok ||
+                        (preview.netSweepWei ?? 0n) <= 0n);
                     return (
                       <div key={leg.id} className="hp-card-box">
                         <div className="hp-row" style={{ marginBottom: 6 }}>
@@ -1177,10 +1328,72 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                           <br />
                           FORT: {display?.fortAddress ? `${display.fortAddress.slice(0, 14)}…${display.fortAddress.slice(-6)}` : "-"}
                         </div>
+                        {activeNetwork.kind === "evm" && (
+                          <div
+                            style={{
+                              marginBottom: 8,
+                              padding: "7px 9px",
+                              borderRadius: 6,
+                              background: "var(--bg-surface-soft)",
+                              border: "1px solid var(--border)",
+                              fontSize: "0.72rem",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 3,
+                            }}
+                          >
+                            <div className="hp-row">
+                              <strong>Sweep Fee Preview ({activeNetwork.shortName})</strong>
+                              <button
+                                type="button"
+                                style={{
+                                  background: "none",
+                                  border: "none",
+                                  color: "var(--honey-bright)",
+                                  fontSize: "0.7rem",
+                                  cursor: "pointer",
+                                  fontWeight: 600,
+                                }}
+                                onClick={() => void refreshEvmSweepPreview(leg.id, leg.mnemonic)}
+                                disabled={preview?.loading}
+                              >
+                                {preview?.loading ? "Estimating…" : "Refresh"}
+                              </button>
+                            </div>
+                            {preview?.error && <div style={{ color: "#f87171" }}>{preview.error}</div>}
+                            {preview?.params && (
+                              <>
+                                <div className="hp-row hp-muted">
+                                  <span>Legacy Balance</span>
+                                  <span className="hp-mono">
+                                    {formatNativeWei(preview.balanceWei ?? 0n, activeNetwork.symbol)}
+                                  </span>
+                                </div>
+                                <div className="hp-row hp-muted">
+                                  <span>Max Sweep Fee</span>
+                                  <span className="hp-mono">
+                                    {formatNativeWei(preview.params.maxFeeWei, activeNetwork.symbol)} ({formatGwei(preview.params.maxFeePerGas)})
+                                  </span>
+                                </div>
+                                <div className="hp-row" style={{ fontWeight: 700 }}>
+                                  <span>Net Sweep Amount</span>
+                                  <span className="hp-mono">
+                                    {formatNativeWei(preview.netSweepWei ?? 0n, activeNetwork.symbol)}
+                                  </span>
+                                </div>
+                                {!preview.params.feeCheck.ok && (
+                                  <div className="hp-alert error" style={{ margin: "4px 0 0", fontSize: "0.7rem" }}>
+                                    <strong>Blocked:</strong> {preview.params.feeCheck.violations.join(" ")}
+                                  </div>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        )}
                         <button
                           className="hp-btn-secondary"
-                          disabled={busy}
-                          onClick={() => handleSweepLegacy(leg.mnemonic)}
+                          disabled={busy || evmSweepBlocked}
+                          onClick={() => handleSweepLegacy(leg.id, leg.mnemonic)}
                           style={{ padding: "8px 12px", fontSize: "0.8rem" }}
                         >
                           <RefreshCw size={14} />
@@ -1273,6 +1486,171 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                   <option value={30}>30 minutes</option>
                   <option value={60}>60 minutes</option>
                 </select>
+              </div>
+
+              {/* H2 / P1-5: Single-Chain EVM Fee Cap Override UI (gated by explicit warning + Passkey) */}
+              <div className="hp-card-box" style={{ marginBottom: 14, fontSize: "0.76rem" }}>
+                <div className="hp-row" style={{ marginBottom: 6 }}>
+                  <strong>EVM Network Fee Caps (Per-Chain Override)</strong>
+                  {payload.evmFeeCapOverrides?.[feeCapChainId] ? (
+                    <span className="hp-badge" style={{ color: "#f59e0b" }}>Custom Override</span>
+                  ) : (
+                    <span className="hp-badge green">Safe Default</span>
+                  )}
+                </div>
+                <div className="hp-field" style={{ marginBottom: 8 }}>
+                  <label className="hp-label">Target EVM Network (Scoped to Single Chain)</label>
+                  <select
+                    className="hp-select"
+                    value={feeCapChainId}
+                    disabled={busy}
+                    onChange={(e) => setFeeCapChainId(Number(e.target.value))}
+                  >
+                    {supportedFeeCapChains.map((c) => (
+                      <option key={c.chainId} value={c.chainId}>
+                        {c.chainName} (Chain {c.chainId})
+                        {payload.evmFeeCapOverrides?.[c.chainId] ? " — Overridden" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {(() => {
+                  const defCap = DEFAULT_EVM_FEE_CAPS[feeCapChainId];
+                  if (!defCap) return null;
+                  return (
+                    <>
+                      <div className="hp-muted" style={{ fontSize: "0.71rem", marginBottom: 8 }}>
+                        Default safe cap for {defCap.chainName}: maxFeePerGas{" "}
+                        <span className="hp-mono">{formatGwei(defCap.maxFeePerGasWei)}</span>, tip{" "}
+                        <span className="hp-mono">{formatGwei(defCap.maxPriorityFeePerGasWei)}</span>,
+                        maxTotalFee{" "}
+                        <span className="hp-mono">{formatNativeWei(defCap.maxTotalFeeWei, defCap.symbol)}</span>.
+                      </div>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 6, marginBottom: 8 }}>
+                        <div>
+                          <label className="hp-label" style={{ fontSize: "0.69rem" }}>Max Fee (gwei)</label>
+                          <input
+                            className="hp-input hp-mono"
+                            style={{ fontSize: "0.75rem", padding: "6px 8px" }}
+                            value={feeCapMaxGwei}
+                            onChange={(e) => setFeeCapMaxGwei(e.target.value)}
+                          />
+                        </div>
+                        <div>
+                          <label className="hp-label" style={{ fontSize: "0.69rem" }}>Max Tip (gwei)</label>
+                          <input
+                            className="hp-input hp-mono"
+                            style={{ fontSize: "0.75rem", padding: "6px 8px" }}
+                            value={feeCapPriorityGwei}
+                            onChange={(e) => setFeeCapPriorityGwei(e.target.value)}
+                          />
+                        </div>
+                        <div>
+                          <label className="hp-label" style={{ fontSize: "0.69rem" }}>Max Total ({defCap.symbol})</label>
+                          <input
+                            className="hp-input hp-mono"
+                            style={{ fontSize: "0.75rem", padding: "6px 8px" }}
+                            value={feeCapMaxTotalNative}
+                            onChange={(e) => setFeeCapMaxTotalNative(e.target.value)}
+                          />
+                        </div>
+                      </div>
+                      <div className="hp-alert error" style={{ marginBottom: 8, fontSize: "0.71rem" }}>
+                        <div>
+                          <strong>Security Warning:</strong> Raising fee caps allows higher gas
+                          payments to be signed on <strong>{defCap.chainName}</strong> only. A
+                          compromised RPC could drain up to your configured cap per transaction.
+                        </div>
+                        <label style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6, cursor: "pointer" }}>
+                          <input
+                            type="checkbox"
+                            checked={feeCapOverrideAck}
+                            onChange={(e) => setFeeCapOverrideAck(e.target.checked)}
+                          />
+                          I understand the gas-drain risk and want to update caps for {defCap.chainName}
+                        </label>
+                      </div>
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <button
+                          type="button"
+                          className="hp-btn-secondary"
+                          disabled={busy || !feeCapOverrideAck}
+                          style={{ flex: 1, fontSize: "0.75rem", padding: "7px 10px" }}
+                          onClick={async () => {
+                            setError(null);
+                            setMessage(null);
+                            setBusy(true);
+                            try {
+                              const maxFeeWei = parseTokenAmount(feeCapMaxGwei.trim(), 9);
+                              const maxPrioWei = parseTokenAmount(feeCapPriorityGwei.trim(), 9);
+                              const maxTotalWei = parseTokenAmount(feeCapMaxTotalNative.trim(), 18);
+                              const validated = parseAndValidateFeeCapOverride(feeCapChainId, {
+                                maxFeePerGasWei: maxFeeWei,
+                                maxPriorityFeePerGasWei: maxPrioWei,
+                                maxTotalFeeWei: maxTotalWei,
+                              });
+                              await onAuthorizeAction(
+                                `Override EVM fee cap on ${defCap.chainName} (Chain ${feeCapChainId})`
+                              );
+                              const nextOverrides = {
+                                ...(payload.evmFeeCapOverrides ?? {}),
+                                [feeCapChainId]: validated,
+                              };
+                              setActiveEvmFeeCapOverrides(nextOverrides);
+                              await onUpdatePayload((prev) => ({
+                                ...prev,
+                                evmFeeCapOverrides: {
+                                  ...(prev.evmFeeCapOverrides ?? {}),
+                                  [feeCapChainId]: validated,
+                                },
+                              }));
+                              setFeeCapOverrideAck(false);
+                              setMessage(
+                                `Updated EVM fee cap override for ${defCap.chainName} (scoped to Chain ${feeCapChainId}).`
+                              );
+                            } catch (e: any) {
+                              setError(e?.message || "Failed to update EVM fee cap override.");
+                            } finally {
+                              setBusy(false);
+                            }
+                          }}
+                        >
+                          <Fingerprint size={14} /> Save Override (Passkey)
+                        </button>
+                        {payload.evmFeeCapOverrides?.[feeCapChainId] && (
+                          <button
+                            type="button"
+                            className="hp-btn-secondary"
+                            disabled={busy}
+                            style={{ fontSize: "0.75rem", padding: "7px 10px" }}
+                            onClick={async () => {
+                              setBusy(true);
+                              setError(null);
+                              try {
+                                const nextOverrides = { ...(payload.evmFeeCapOverrides ?? {}) };
+                                delete nextOverrides[feeCapChainId];
+                                setActiveEvmFeeCapOverrides(nextOverrides);
+                                await onUpdatePayload((prev) => {
+                                  const copy = { ...(prev.evmFeeCapOverrides ?? {}) };
+                                  delete copy[feeCapChainId];
+                                  return {
+                                    ...prev,
+                                    evmFeeCapOverrides: Object.keys(copy).length > 0 ? copy : undefined,
+                                  };
+                                });
+                                setMessage(`Reset ${defCap.chainName} EVM fee caps to safe defaults.`);
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                          >
+                            Reset Default
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
 
               <div className="hp-field">

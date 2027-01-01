@@ -30,6 +30,12 @@ import {
   submitFortitudeTx,
 } from "../services/rpc";
 import {
+  assertDisclosureVerifiedForSigning,
+  verifyGithubRationaleDisclosure,
+  type RationaleVerificationResult,
+} from "../services/githubRationale";
+import { RationaleVerificationCard } from "./RationaleVerificationCard";
+import {
   assembleAndValidateWriteCall,
   decryptShieldedContractActivity,
   decryptShieldedNoteViewingOnly,
@@ -569,7 +575,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
           // validate attachedFortBaseUnits, and prepend selectorHex to args-only calldataHex (`WALLET-003`)!
           let assembled: ValidatedWriteCall;
           try {
-            assembled = assembleAndValidateWriteCall(call);
+            assembled = assembleAndValidateWriteCall(call, { chainId: ws.grant.chainId });
           } catch (valErr: any) {
             replyErr(req.id, "INVALID_WRITE_CALL", valErr?.message || "Invalid contract write call");
             return;
@@ -719,6 +725,39 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
   }, [viewSession]);
 
   const currentConsent = consentQueue[0] ?? null;
+
+  const writeDisclosure =
+    currentConsent?.kind === "write_call"
+      ? currentConsent.assembled.decodedFrc20?.disclosure
+      : undefined;
+  const writeDisclosureKey = writeDisclosure
+    ? `${currentConsent?.req.id ?? ""}|${writeDisclosure.rationaleUrl}|${writeDisclosure.rationaleHashHex}|${writeDisclosure.malformed ? "1" : "0"}`
+    : "";
+  const [rationaleLoading, setRationaleLoading] = useState(false);
+  const [rationaleResult, setRationaleResult] = useState<RationaleVerificationResult | null>(null);
+  const [rationaleRefreshTick, setRationaleRefreshTick] = useState(0);
+  useEffect(() => {
+    setRationaleResult(null);
+    if (!writeDisclosure) {
+      setRationaleLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setRationaleLoading(true);
+    void verifyGithubRationaleDisclosure(writeDisclosure)
+      .then((res) => {
+        if (!cancelled) setRationaleResult(res);
+      })
+      .finally(() => {
+        if (!cancelled) setRationaleLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [writeDisclosureKey, rationaleRefreshTick]);
+  const writeRationaleBlocked = Boolean(
+    writeDisclosure && (rationaleLoading || !rationaleResult || !rationaleResult.ok)
+  );
 
   const popConsent = () => setConsentQueue((q) => q.slice(1));
 
@@ -886,6 +925,9 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
           throw new Error(
             "Check the high-risk approval/selector acknowledgement box before signing this write call."
           );
+        }
+        if (writeDisclosure) {
+          assertDisclosureVerifiedForSigning(writeDisclosure, rationaleResult);
         }
         await onAuthorizeAction("Sign Fortitude contract call");
         const net = findFortNetwork(currentConsent.chainId);
@@ -1301,45 +1343,92 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
                       {currentConsent.assembled.methodSignature} (0x{currentConsent.assembled.selectorHex})
                     </strong>
                   </div>
-                  {currentConsent.assembled.decodedFrc20 && (
-                    <div
-                      style={{
-                        padding: "8px 10px",
-                        borderRadius: 8,
-                        background: currentConsent.assembled.decodedFrc20.isUnlimited
-                          ? "rgba(248, 113, 113, 0.12)"
-                          : "rgba(147, 64, 255, 0.08)",
-                        border: currentConsent.assembled.decodedFrc20.isUnlimited
-                          ? "1px solid rgba(248, 113, 113, 0.45)"
-                          : "1px solid rgba(147, 64, 255, 0.25)",
-                        fontSize: "12px",
-                        display: "grid",
-                        gap: 4,
-                      }}
-                    >
-                      <div style={{ fontWeight: 700, color: "var(--text)" }}>
-                        Clear-Signed Call: {currentConsent.assembled.decodedFrc20.action}
+                  {currentConsent.assembled.decodedFrc20 && (() => {
+                    const dec = currentConsent.assembled.decodedFrc20;
+                    const highRiskVisual = Boolean(dec.isHighRisk || dec.isUnlimited);
+                    return (
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: 8,
+                          background: highRiskVisual
+                            ? "rgba(248, 113, 113, 0.12)"
+                            : "rgba(147, 64, 255, 0.08)",
+                          border: highRiskVisual
+                            ? "1px solid rgba(248, 113, 113, 0.45)"
+                            : "1px solid rgba(147, 64, 255, 0.25)",
+                          fontSize: "12px",
+                          display: "grid",
+                          gap: 4,
+                        }}
+                      >
+                        {dec.criticalBanner && (
+                          <div
+                            style={{
+                              padding: "7px 9px",
+                              borderRadius: 6,
+                              border: "2px solid #ef4444",
+                              background: "rgba(239, 68, 68, 0.2)",
+                              color: "#fca5a5",
+                              fontWeight: 700,
+                              fontSize: "12px",
+                            }}
+                          >
+                            <AlertTriangle size={13} style={{ display: "inline", marginRight: 5 }} />
+                            {dec.criticalBanner}
+                          </div>
+                        )}
+                        <div style={{ fontWeight: 700, color: highRiskVisual ? "#f87171" : "var(--text)" }}>
+                          Clear-Signed Call: {dec.action}
+                        </div>
+                        {dec.summary && (
+                          <div style={{ fontSize: "11.5px", color: "var(--text)" }}>
+                            {dec.summary}
+                          </div>
+                        )}
+                        {dec.fromTag40 ? (
+                          <div className="hp-mono" style={{ fontSize: "11px", wordBreak: "break-all" }}>
+                            From Tag40: {dec.fromTag40}
+                          </div>
+                        ) : dec.fromTagHex ? (
+                          <div className="hp-mono" style={{ fontSize: "11px", wordBreak: "break-all" }}>
+                            From Tag: 0x{dec.fromTagHex}
+                          </div>
+                        ) : null}
+                        {dec.tag40 ? (
+                          <div className="hp-mono" style={{ fontSize: "11px", wordBreak: "break-all" }}>
+                            Target/Spender Tag40: {dec.tag40}
+                          </div>
+                        ) : dec.tagHex ? (
+                          <div className="hp-mono" style={{ fontSize: "11px", wordBreak: "break-all" }}>
+                            Target/Spender Tag: 0x{dec.tagHex}
+                          </div>
+                        ) : null}
+                        {dec.targetAddress && (
+                          <div className="hp-mono" style={{ fontSize: "11px", wordBreak: "break-all" }}>
+                            Target Address: {dec.targetAddress}
+                          </div>
+                        )}
+                        {dec.rawAmount !== undefined && (
+                          <div className="hp-mono" style={{ fontSize: "11px" }}>
+                            Amount:{" "}
+                            {dec.isUnlimited
+                              ? "UNLIMITED (MAX_UINT256 / >= 2^255)"
+                              : `${dec.rawAmount.toString()} raw`}
+                          </div>
+                        )}
+                        {dec.disclosure && (
+                          <RationaleVerificationCard
+                            disclosure={dec.disclosure}
+                            loading={rationaleLoading}
+                            result={rationaleResult}
+                            onRetry={() => setRationaleRefreshTick((n) => n + 1)}
+                            compact
+                          />
+                        )}
                       </div>
-                      {currentConsent.assembled.decodedFrc20.fromTagHex && (
-                        <div className="hp-mono" style={{ fontSize: "11px", wordBreak: "break-all" }}>
-                          From Tag: 0x{currentConsent.assembled.decodedFrc20.fromTagHex}
-                        </div>
-                      )}
-                      {currentConsent.assembled.decodedFrc20.tagHex && (
-                        <div className="hp-mono" style={{ fontSize: "11px", wordBreak: "break-all" }}>
-                          Target/Spender Tag: 0x{currentConsent.assembled.decodedFrc20.tagHex}
-                        </div>
-                      )}
-                      {currentConsent.assembled.decodedFrc20.rawAmount !== undefined && (
-                        <div className="hp-mono" style={{ fontSize: "11px" }}>
-                          Amount:{" "}
-                          {currentConsent.assembled.decodedFrc20.isUnlimited
-                            ? "UNLIMITED (MAX_UINT256 / >= 2^255)"
-                            : `${currentConsent.assembled.decodedFrc20.rawAmount.toString()} raw`}
-                        </div>
-                      )}
-                    </div>
-                  )}
+                    );
+                  })()}
                   {currentConsent.assembled.riskWarnings.length > 0 && (
                     <div className="hp-alert error" style={{ marginBottom: 0, fontSize: "12px" }}>
                       {currentConsent.assembled.riskWarnings.map((warn, idx) => (
@@ -1464,7 +1553,9 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
                 <button
                   type="button"
                   className="hp-btn-primary"
-                  disabled={busy}
+                  disabled={
+                    busy || (currentConsent.kind === "write_call" && writeRationaleBlocked)
+                  }
                   onClick={() => void handleApproveConsent()}
                 >
                   <Check size={15} />

@@ -34,14 +34,33 @@ export const FORT_INVESTOR_POOL_MAINNET_ADDR =
   "fort1ayt4g8ulcshgwjjwnm8r6az9ztjk5tsv8py2aaqz3967zk2j29us8rdghv";
 export const FORT_INVESTOR_POOL_MARANAIA_ADDR =
   "fort12gnftuytx3x4ktqynkrmavq7chvpa3jpe7ceqwc0lssvcyre5d0s5arcxu";
+export const FORT_LIQUIDITY_POOL_MAINNET_ADDR =
+  "fort1tmu5mxja8grslgllewr44qfrep3jqdjmyzx64q7y4cpvrua24jtq4yvspe";
+export const FORT_LIQUIDITY_POOL_MARANAIA_ADDR =
+  "fort1dna0l5eg33frxtcvzlmwfxhju9qlwz55rj25a78pd4fseq9mwlmqtxfjgh";
+export const FORT_AUTHORITY_REGISTRY_MAINNET_ADDR =
+  "fort12wvfpwlpfy7xt8cq4444jwk3y0xj4k5s208mrdm4hyl5a6rj7qqsdjjz5c";
+export const FORT_AUTHORITY_REGISTRY_MARANAIA_ADDR =
+  "fort19x42eyx3wuur2sk8p5a32h8dzxva76k5nstjylprpz8jlnam8fwsqm2jm8";
+export const FORT_BUG_BOUNTY_MAINNET_ADDR =
+  "fort1ja9y5gvgepeukplu5p9s2lwfag47m57u9erugzt69tzsswwcjtjq5a5g96";
+export const FORT_BUG_BOUNTY_MARANAIA_ADDR =
+  "fort14u9kp22prsuqd2q6vrau5dpfpvd4du896ypn5rccmsuq9dezds5seykwre";
 
 export interface KnownFortitudeContract {
   address: string;
   chainId: 4134 | 4314;
   name: string;
   shortName: string;
-  badge: "Grants DAO" | "Advisory Pool" | "Investor Pool" | "tFRC20";
-  category: "dao" | "vesting" | "frc20";
+  badge:
+    | "Grants DAO"
+    | "Advisory Pool"
+    | "Investor Pool"
+    | "Liquidity Pool"
+    | "Authority Registry"
+    | "Bug Bounty"
+    | "tFRC20";
+  category: "dao" | "vesting" | "liquidity" | "authority" | "bounty" | "frc20";
 }
 
 export const KNOWN_FORTITUDE_CONTRACTS: readonly KnownFortitudeContract[] = [
@@ -92,6 +111,54 @@ export const KNOWN_FORTITUDE_CONTRACTS: readonly KnownFortitudeContract[] = [
     shortName: "Investor Pool (Mainnet 4134)",
     badge: "Investor Pool",
     category: "vesting",
+  },
+  {
+    address: FORT_LIQUIDITY_POOL_MARANAIA_ADDR,
+    chainId: 4314,
+    name: "Fortitude Liquidity Pool",
+    shortName: "Liquidity Pool (Maranaia 4314)",
+    badge: "Liquidity Pool",
+    category: "liquidity",
+  },
+  {
+    address: FORT_LIQUIDITY_POOL_MAINNET_ADDR,
+    chainId: 4134,
+    name: "Fortitude Liquidity Pool",
+    shortName: "Liquidity Pool (Mainnet 4134)",
+    badge: "Liquidity Pool",
+    category: "liquidity",
+  },
+  {
+    address: FORT_AUTHORITY_REGISTRY_MARANAIA_ADDR,
+    chainId: 4314,
+    name: "Grexie Authority Registry",
+    shortName: "Authority Registry (Maranaia 4314)",
+    badge: "Authority Registry",
+    category: "authority",
+  },
+  {
+    address: FORT_AUTHORITY_REGISTRY_MAINNET_ADDR,
+    chainId: 4134,
+    name: "Grexie Authority Registry",
+    shortName: "Authority Registry (Mainnet 4134)",
+    badge: "Authority Registry",
+    category: "authority",
+  },
+  {
+    address: FORT_BUG_BOUNTY_MARANAIA_ADDR,
+    chainId: 4314,
+    name: "Fortitude Bug Bounty Payout",
+    shortName: "Bug Bounty (Maranaia 4314)",
+    badge: "Bug Bounty",
+    category: "bounty",
+  },
+  {
+    address: FORT_BUG_BOUNTY_MAINNET_ADDR,
+    chainId: 4134,
+    name: "Fortitude Bug Bounty Payout",
+    shortName: "Bug Bounty (Mainnet 4134)",
+    badge: "Bug Bounty",
+    category: "bounty",
   },
   {
     address: DEFAULT_FORT_TFRC20_ADDR,

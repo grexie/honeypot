@@ -68,8 +68,23 @@ export function fortShieldedCallFee(gasLimit: number = FORT_FRC20_GAS_LIMIT): bi
   return fixedResourceBaseFee({ kind: "call", fuelLimit: BigInt(gasLimit) });
 }
 
+export const MAX_FORT_DEPLOY_CODE_BYTES = 131_072; // 128 KiB (Protocol V18)
+export const FORT_DEPLOY_BASE_FEE = 250_000_000_000n;
+export const FORT_DEPLOY_PER_BYTE_FEE = 1_000_000n;
+
 export function fortShieldedDeployFee(codeBytes: number): bigint {
-  return fixedResourceBaseFee({ kind: "deploy", codeBytes: BigInt(codeBytes) });
+  if (
+    !Number.isSafeInteger(codeBytes) ||
+    codeBytes < 1 ||
+    codeBytes > MAX_FORT_DEPLOY_CODE_BYTES + 40
+  ) {
+    throw new RangeError(
+      `Deploy bytecode size (${codeBytes} bytes) out of Protocol V18 bounds (1..=${MAX_FORT_DEPLOY_CODE_BYTES} bytes).`
+    );
+  }
+  const effective =
+    codeBytes > MAX_FORT_DEPLOY_CODE_BYTES ? MAX_FORT_DEPLOY_CODE_BYTES : codeBytes;
+  return FORT_DEPLOY_BASE_FEE + FORT_DEPLOY_PER_BYTE_FEE * BigInt(effective);
 }
 
 export function buildFortShieldedDeploy(args: {
@@ -85,6 +100,11 @@ export function buildFortShieldedDeploy(args: {
   genesisHash?: Uint8Array | string;
 }): { tx: ShieldedTxEnvelope; fee: bigint; codeHashHex: string; contractAddress: string } {
   const chainId = requireExplicitFortChainId(args.chainId);
+  if (args.bytecode.length < 1 || args.bytecode.length > MAX_FORT_DEPLOY_CODE_BYTES) {
+    throw new RangeError(
+      `Contract bytecode size (${args.bytecode.length} bytes) exceeds Protocol V18 limit (${MAX_FORT_DEPLOY_CODE_BYTES} bytes / 128 KiB).`
+    );
+  }
   const gasLimit = args.gasLimit ?? 5_000_000;
   const codeHash = sha3_256(args.bytecode);
   const codeHashHex = Array.from(codeHash)

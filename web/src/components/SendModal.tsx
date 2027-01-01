@@ -22,18 +22,25 @@ import {
   parseFortTag40,
 } from "../crypto/fortitude";
 import { resolveRequestedAccount } from "../services/accountSelection";
+import {
+  formatGwei,
+  formatNativeWei,
+  type EvmFeeConfirmation,
+} from "../services/evmFeePolicy";
 import { buildFrc34ShieldedTransferEnvelope } from "../services/frc34";
 import type { NetworkConfig } from "../services/networks";
 import {
   broadcastEvmRawTx,
   ensureFortNotesForSpend,
   fetchFortConsistentMerklePaths,
+  fetchSpotUsdPrices,
   getEvmTxParams,
   getFortitudeFinalityLatest,
   getFortitudeStatus,
   getFortitudeUnspentNotes,
   resolvePinnedFortFrc20Contract,
   submitFortitudeTx,
+  type EvmTxParamsResult,
 } from "../services/rpc";
 import type { TokenConfig } from "../services/tokens";
 import { normalizeGenesisHash, resolveLiveFortitudeIdentity } from "../services/wcGuard";
@@ -79,6 +86,12 @@ export const SendModal: React.FC<SendModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [callerTag40, setCallerTag40] = useState<string>("");
   const [copiedTag, setCopiedTag] = useState(false);
+  const [evmFeePreview, setEvmFeePreview] = useState<EvmTxParamsResult | null>(null);
+  const [evmFeeLoading, setEvmFeeLoading] = useState(false);
+  const [evmFeeError, setEvmFeeError] = useState<string | null>(null);
+  const [evmNativeUsdPrice, setEvmNativeUsdPrice] = useState<number | undefined>(undefined);
+  const [evmRevertAck, setEvmRevertAck] = useState(false);
+  const [evmFeeRefreshTick, setEvmFeeRefreshTick] = useState(0);
 
   const token = tokens.find((t) => t.address === selectedAddr) ?? tokens[0];
   const rawBal = balances[token.address] ?? 0n;
@@ -131,6 +144,75 @@ export const SendModal: React.FC<SendModalProps> = ({
       ? `${callerTag40.slice(0, 14)}…${callerTag40.slice(-10)}`
       : callerTag40;
 
+  // Live pre-sign EVM fee preview (`H2` / `P1-5`): computes estimated fee, max fee, total max debit,
+  // gas limit, OP-Stack L1 fee note, >10% warning, and cap violation BEFORE Passkey confirmation!
+  useEffect(() => {
+    setEvmFeePreview(null);
+    setEvmFeeError(null);
+    setEvmRevertAck(false);
+    if (network.kind !== "evm" || !account.evmAddress) return;
+    let resolvedTo = recipient.trim();
+    if (!isValidEvmAddress(resolvedTo)) {
+      const ownRes = resolveRequestedAccount(accounts, resolvedTo);
+      if (ownRes.ok && ownRes.account.evmAddress) {
+        resolvedTo = ownRes.account.evmAddress;
+      } else {
+        return;
+      }
+    }
+    let parsedAmt: bigint;
+    try {
+      parsedAmt = parseTokenAmount(amount, token.decimals);
+      if (parsedAmt <= 0n) return;
+    } catch {
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        setEvmFeeLoading(true);
+        try {
+          const isNative = token.kind === "native";
+          const txTo = (isNative ? resolvedTo : token.address) as `0x${string}`;
+          const txValue = isNative ? parsedAmt : 0n;
+          const txData = isNative
+            ? ("0x" as `0x${string}`)
+            : encodeErc20Transfer(resolvedTo as `0x${string}`, parsedAmt);
+          const [params, prices] = await Promise.all([
+            getEvmTxParams(
+              network,
+              account.evmAddress!,
+              { to: txTo, value: txValue, data: txData },
+              {
+                txType: isNative ? "native_transfer" : "erc20_transfer",
+                transferValueWei: isNative ? parsedAmt : undefined,
+                throwOnCapExceeded: false,
+                allowRevertFallback: true,
+              }
+            ),
+            network.llamaPriceKey
+              ? fetchSpotUsdPrices([network.llamaPriceKey]).catch(() => ({} as Record<string, number>))
+              : Promise.resolve({} as Record<string, number>),
+          ]);
+          if (!cancelled) {
+            setEvmFeePreview(params);
+            setEvmNativeUsdPrice(network.llamaPriceKey ? prices[network.llamaPriceKey] : undefined);
+          }
+        } catch (err: any) {
+          if (!cancelled) {
+            setEvmFeeError(err?.message || "Failed to estimate EVM network fee.");
+          }
+        } finally {
+          if (!cancelled) setEvmFeeLoading(false);
+        }
+      })();
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [network, account.evmAddress, accounts, recipient, amount, token.address, token.decimals, token.kind, evmFeeRefreshTick]);
+
   const handleCopyCallerTag = async () => {
     if (!callerTag40) return;
     try {
@@ -174,13 +256,18 @@ export const SendModal: React.FC<SendModalProps> = ({
     }
     if (account.evmAddress) {
       try {
-        const params = await getEvmTxParams(network, account.evmAddress, {
-          to: isValidEvmAddress(recipient.trim())
-            ? (recipient.trim() as `0x${string}`)
-            : account.evmAddress,
-          value: 1n,
-        });
-        const gasReserve = params.gas * params.maxFeePerGas;
+        const params = await getEvmTxParams(
+          network,
+          account.evmAddress,
+          {
+            to: isValidEvmAddress(recipient.trim())
+              ? (recipient.trim() as `0x${string}`)
+              : account.evmAddress,
+            value: 1n,
+          },
+          { txType: "native_transfer", throwOnCapExceeded: false }
+        );
+        const gasReserve = params.maxFeeWei;
         const maxSendable = rawBal > gasReserve ? rawBal - gasReserve : 0n;
         setAmount(formatTokenBalance(maxSendable, token.decimals, 8));
         return;
@@ -311,6 +398,25 @@ export const SendModal: React.FC<SendModalProps> = ({
       setError(err?.message || "Invalid amount.");
       return;
     }
+
+    if (network.kind === "evm") {
+      if (!evmFeePreview) {
+        setError("Wait for the EVM network fee preview before sending.");
+        return;
+      }
+      if (!evmFeePreview.feeCheck.ok) {
+        setError(`Blocked by EVM fee policy: ${evmFeePreview.feeCheck.violations.join(" ")}`);
+        return;
+      }
+      if (evmFeePreview.simulationReverted && !evmRevertAck) {
+        setError("Simulation reverted. Check the acknowledgement box if you still want to send.");
+        return;
+      }
+    }
+
+    const confirmedAtMs = Date.now();
+    const confirmedMaxFeeWei = evmFeePreview?.maxFeeWei ?? 0n;
+    const confirmedOverrideAllowed = evmFeePreview?.feeCheck.overrideUsed ?? false;
 
     setBusy(true);
     try {
@@ -448,33 +554,63 @@ export const SendModal: React.FC<SendModalProps> = ({
         }
       }
 
-      // EVM transfer (native or ERC-20)
+      // EVM transfer (native or ERC-20) — enforce H2 pre-sign confirmation & re-prompt on fee jump!
       if (!account.evmAddress || !account.evmPrivateKeyHex) {
         throw new Error("This account does not have an EVM key. Switch to a dual-chain or EVM account.");
       }
       const isNative = token.kind === "native";
+      const txType = isNative ? "native_transfer" : "erc20_transfer";
       const txTo = (isNative ? to : token.address) as `0x${string}`;
       const txValue = isNative ? amountRaw : 0n;
       const txData = isNative
         ? ("0x" as `0x${string}`)
         : encodeErc20Transfer(to as `0x${string}`, amountRaw);
 
-      const params = await getEvmTxParams(network, account.evmAddress, {
-        to: txTo,
-        value: txValue,
-        data: txData,
-      });
+      const params = await getEvmTxParams(
+        network,
+        account.evmAddress,
+        { to: txTo, value: txValue, data: txData },
+        {
+          txType,
+          transferValueWei: isNative ? amountRaw : undefined,
+          allowRevertFallback: evmRevertAck,
+        }
+      );
 
-      const signed = await signEvmTransaction(account.evmPrivateKeyHex, {
+      if (params.maxFeeWei > confirmedMaxFeeWei) {
+        setEvmFeePreview(params);
+        throw new Error(
+          `Network fee increased from ${formatNativeWei(confirmedMaxFeeWei, network.symbol)} to ${formatNativeWei(params.maxFeeWei, network.symbol)}. Review the updated fee and confirm again.`
+        );
+      }
+
+      const feeConfirmation: EvmFeeConfirmation = {
+        confirmedMaxFeeWei,
         chainId: network.chainId,
-        to: txTo,
-        value: txValue,
-        data: txData,
-        nonce: params.nonce,
-        gas: params.gas,
-        maxFeePerGas: params.maxFeePerGas,
-        maxPriorityFeePerGas: params.maxPriorityFeePerGas,
-      });
+        confirmedAtMs,
+        txType,
+        overrideAllowed: confirmedOverrideAllowed || params.feeCheck.overrideUsed,
+      };
+
+      const signed = await signEvmTransaction(
+        account.evmPrivateKeyHex,
+        {
+          chainId: network.chainId,
+          to: txTo,
+          value: txValue,
+          data: txData,
+          nonce: params.nonce,
+          gas: params.gas,
+          ...(params.feeType === "eip1559"
+            ? {
+                maxFeePerGas: params.maxFeePerGas,
+                maxPriorityFeePerGas: params.maxPriorityFeePerGas,
+              }
+            : { gasPrice: params.gasPrice ?? params.maxFeePerGas }),
+          l1DataFeeWei: params.l1DataFeeWei,
+        },
+        feeConfirmation
+      );
 
       const txHash = await broadcastEvmRawTx(network, signed);
       onSuccess({ txHash, to, amount, symbol: token.symbol });
@@ -693,6 +829,109 @@ export const SendModal: React.FC<SendModalProps> = ({
             />
           </div>
 
+          {network.kind === "evm" && (
+            <div className="hp-card-box" style={{ fontSize: "0.75rem", display: "flex", flexDirection: "column", gap: 4 }}>
+              <div className="hp-row">
+                <strong>Network Fee Preview ({network.shortName})</strong>
+                <button
+                  type="button"
+                  style={{
+                    background: "none",
+                    border: "none",
+                    color: "var(--honey-bright)",
+                    fontSize: "0.71rem",
+                    cursor: "pointer",
+                    fontWeight: 600,
+                  }}
+                  onClick={() => setEvmFeeRefreshTick((n) => n + 1)}
+                  disabled={evmFeeLoading}
+                >
+                  {evmFeeLoading ? "Estimating…" : "Refresh"}
+                </button>
+              </div>
+              {evmFeeError && <div style={{ color: "#f87171" }}>{evmFeeError}</div>}
+              {!evmFeePreview && !evmFeeLoading && !evmFeeError && (
+                <div className="hp-muted">Enter a valid recipient and amount to preview exact network fees.</div>
+              )}
+              {evmFeePreview && (() => {
+                const fmtUsd = (wei: bigint) => {
+                  if (!evmNativeUsdPrice || evmNativeUsdPrice <= 0) return "";
+                  const usd = (Number(wei) / 1e18) * evmNativeUsdPrice;
+                  return usd < 0.01 && wei > 0n ? " (<$0.01)" : ` (~$${usd.toFixed(2)})`;
+                };
+                let parsedSendAmt = 0n;
+                try {
+                  parsedSendAmt = parseTokenAmount(amount, token.decimals);
+                } catch {}
+                const totalMaxDebit =
+                  token.kind === "native" ? parsedSendAmt + evmFeePreview.maxFeeWei : evmFeePreview.maxFeeWei;
+                return (
+                  <>
+                    <div className="hp-row hp-muted">
+                      <span>Estimated Fee</span>
+                      <span className="hp-mono">
+                        {formatNativeWei(evmFeePreview.estimatedFeeWei, network.symbol)}
+                        {fmtUsd(evmFeePreview.estimatedFeeWei)}
+                      </span>
+                    </div>
+                    <div className="hp-row">
+                      <span className="hp-muted">Max Fee</span>
+                      <span className="hp-mono" style={{ fontWeight: 700 }}>
+                        {formatNativeWei(evmFeePreview.maxFeeWei, network.symbol)}
+                        {fmtUsd(evmFeePreview.maxFeeWei)}
+                      </span>
+                    </div>
+                    <div className="hp-row">
+                      <span className="hp-muted">Total Max Debit</span>
+                      <span className="hp-mono" style={{ fontWeight: 700 }}>
+                        {token.kind === "native"
+                          ? `${formatNativeWei(totalMaxDebit, network.symbol)}${fmtUsd(totalMaxDebit)}`
+                          : `${amount || "0"} ${token.symbol} + ${formatNativeWei(evmFeePreview.maxFeeWei, network.symbol)}`}
+                      </span>
+                    </div>
+                    <div className="hp-row hp-muted">
+                      <span>Gas Limit / Max Fee Rate</span>
+                      <span className="hp-mono">
+                        {evmFeePreview.gas.toLocaleString()} · {formatGwei(evmFeePreview.maxFeePerGas)}
+                      </span>
+                    </div>
+                    {evmFeePreview.l1DataFeeNote && (
+                      <div className="hp-muted" style={{ fontSize: "0.7rem" }}>
+                        {evmFeePreview.l1DataFeeNote}
+                      </div>
+                    )}
+                    {evmFeePreview.feeCheck.warnings.map((w, idx) => (
+                      <div key={idx} className="hp-alert" style={{ margin: "4px 0 0", fontSize: "0.72rem" }}>
+                        {w}
+                      </div>
+                    ))}
+                    {evmFeePreview.simulationReverted && (
+                      <div className="hp-alert error" style={{ margin: "4px 0 0", fontSize: "0.72rem" }}>
+                        <div>
+                          <strong>Simulation Reverted:</strong> {evmFeePreview.revertReason || "eth_estimateGas failed."}
+                        </div>
+                        <label style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 5, cursor: "pointer" }}>
+                          <input
+                            type="checkbox"
+                            checked={evmRevertAck}
+                            onChange={(e) => setEvmRevertAck(e.target.checked)}
+                          />
+                          I understand this transaction may revert on-chain and want to send anyway
+                        </label>
+                      </div>
+                    )}
+                    {!evmFeePreview.feeCheck.ok && (
+                      <div className="hp-alert error" style={{ margin: "4px 0 0", fontSize: "0.72rem" }}>
+                        <strong>Blocked by EVM Fee Policy:</strong>{" "}
+                        {evmFeePreview.feeCheck.violations.join(" ")}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+          )}
+
           <div className="hp-card-box" style={{ fontSize: "0.78rem" }}>
             <div className="hp-row">
               <span className="hp-muted">Proof / Signing</span>
@@ -701,7 +940,9 @@ export const SendModal: React.FC<SendModalProps> = ({
                   ? token.kind === "frc34"
                     ? "FIP-114 L2 FRC-34 + KoalaBear ZK-STARK"
                     : "Plonky3 KoalaBear + Poseidon2 ZK-STARK"
-                  : "secp256k1 EIP-1559"}
+                  : evmFeePreview?.feeType === "legacy"
+                    ? "secp256k1 Legacy (Type-0)"
+                    : "secp256k1 EIP-1559"}
               </span>
             </div>
             <div className="hp-row" style={{ marginTop: 5 }}>
@@ -720,7 +961,18 @@ export const SendModal: React.FC<SendModalProps> = ({
             recipients hidden on-chain.
           </div>
 
-          <button className="hp-btn-primary" type="submit" disabled={busy}>
+          <button
+            className="hp-btn-primary"
+            type="submit"
+            disabled={
+              busy ||
+              (network.kind === "evm" &&
+                (!evmFeePreview ||
+                  evmFeeLoading ||
+                  !evmFeePreview.feeCheck.ok ||
+                  (evmFeePreview.simulationReverted && !evmRevertAck)))
+            }
+          >
             <ArrowUpRight size={17} />
             {busy ? "Signing & Broadcasting..." : `Send ${token.symbol}`}
           </button>

@@ -320,7 +320,7 @@ test("INTERCHAIN-001: validateLifiDiamondCalldata enforces input-only requiresDe
   const usdc = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
   const weth = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
   const dai = "0x6b175474e89094c44da98b954eedeac495271d0f";
-  const router = "0x3333333333333333333333333333333333333333";
+  const router = "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45"; // Canonical Uniswap SwapRouter02
 
   const abi = parseAbi([
     "struct SwapData { address callTo; address approveTo; address sendingAssetId; address receivingAssetId; uint256 fromAmount; bytes callData; bool requiresDeposit; }",
@@ -341,8 +341,8 @@ test("INTERCHAIN-001: validateLifiDiamondCalldata enforces input-only requiresDe
       user,
       1_000_000n,
       [
-        { callTo: router, approveTo: router, sendingAssetId: usdc, receivingAssetId: weth, fromAmount: 1_000_000n, callData: "0x1234", requiresDeposit: true },
-        { callTo: router, approveTo: router, sendingAssetId: weth, receivingAssetId: dai, fromAmount: 500n, callData: "0x1234", requiresDeposit: true },
+        { callTo: router, approveTo: router, sendingAssetId: usdc, receivingAssetId: weth, fromAmount: 1_000_000n, callData: "0x04e45aaf", requiresDeposit: true },
+        { callTo: router, approveTo: router, sendingAssetId: weth, receivingAssetId: dai, fromAmount: 500n, callData: "0x04e45aaf", requiresDeposit: true },
       ],
     ],
   });
@@ -372,8 +372,8 @@ test("INTERCHAIN-001: validateLifiDiamondCalldata enforces input-only requiresDe
       user,
       1_000_000n,
       [
-        { callTo: router, approveTo: router, sendingAssetId: usdc, receivingAssetId: weth, fromAmount: 1_000_000n, callData: "0x1234", requiresDeposit: true },
-        { callTo: router, approveTo: router, sendingAssetId: "0x4444444444444444444444444444444444444444", receivingAssetId: dai, fromAmount: 500n, callData: "0x1234", requiresDeposit: false },
+        { callTo: router, approveTo: router, sendingAssetId: usdc, receivingAssetId: weth, fromAmount: 1_000_000n, callData: "0x04e45aaf", requiresDeposit: true },
+        { callTo: router, approveTo: router, sendingAssetId: "0x4444444444444444444444444444444444444444", receivingAssetId: dai, fromAmount: 500n, callData: "0x04e45aaf", requiresDeposit: false },
       ],
     ],
   });

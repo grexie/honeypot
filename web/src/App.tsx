@@ -40,6 +40,17 @@ import {
   signTypedDataV4,
 } from "./crypto/evm";
 import {
+  inspectTypedDataRequest,
+  parseEvmHexQuantity,
+  parseStrictDomainChainId,
+} from "./services/calldataDecoders";
+import {
+  EVM_GAS_LIMIT_CAPS,
+  formatNativeWei,
+  setActiveEvmFeeCapOverrides,
+  type EvmFeeConfirmation,
+} from "./services/evmFeePolicy";
+import {
   buildFortShieldedContractCall,
   buildFortShieldedTransfer,
   buildFortZeroNoteSponsoredContractCall,
@@ -191,6 +202,7 @@ import {
   fetchEncryptedVaultFromCloud,
   LOCAL_VAULT_KEY,
   loadLocalVaultRecord,
+  loadLocalVaultRecordForCredential,
   loadSessionStorageRecord,
   pushEncryptedVaultToCloud,
   reconcileVaultRecords,
@@ -285,7 +297,7 @@ function constantTimeStringEqual(a: string, b: string): boolean {
 
 const DEFAULT_AUTO_LOCK_MINUTES = 15;
 const MAX_AUTO_LOCK_MINUTES = 60;
-const MAX_WC_EVM_GAS_LIMIT = 30_000_000n;
+const MAX_WC_EVM_GAS_LIMIT = EVM_GAS_LIMIT_CAPS.wc_contract_call;
 
 export const App: React.FC = () => {
   // Route `/dapp` serves the interactive cross-tab E2E WalletConnect dApp tester
@@ -789,7 +801,7 @@ export const App: React.FC = () => {
           credentialId: stored.credentialId,
           authToken: secrets.authToken,
         });
-        const localRec = loadLocalVaultRecord();
+        const localRec = loadLocalVaultRecordForCredential(stored.credentialId);
         const { record: rec, needsCloudPush } = reconcileVaultRecords(
           cloudRec,
           localRec,
@@ -1135,6 +1147,11 @@ export const App: React.FC = () => {
     },
     [derivedAccounts, flash]
   );
+
+  // Sync decrypted per-chain EVM fee cap overrides into `evmFeePolicy` (cleared automatically on lock!)
+  useEffect(() => {
+    setActiveEvmFeeCapOverrides(session?.payload.evmFeeCapOverrides ?? null);
+  }, [session?.payload.evmFeeCapOverrides]);
 
   // Configurable inactivity auto-lock (default 15 minutes, capped at 60 minutes — [HP-09], `Grok WALLET-006`).
   // Tracks wall-clock `lastActivityAt` so OS sleep / background tab timer throttling cannot bypass lock.
@@ -2472,6 +2489,8 @@ export const App: React.FC = () => {
     consentedBalanceKeys?: string[];
     normalizedAction?: NormalizedActionRequest;
     normalizedPermit?: NormalizedScopedPermitRequest;
+    evmFeeConfirmation?: EvmFeeConfirmation;
+    evmRevertAck?: boolean;
   }) => {
     if (!wcRequest || !wcRef.current || !activeAccount || !session) return;
     const req = wcRequest;
@@ -2782,19 +2801,21 @@ export const App: React.FC = () => {
       }
       const rawTyped = (req.params[1] ?? req.params[0]) as any;
       const parsedTyped = typeof rawTyped === "string" ? JSON.parse(rawTyped) : rawTyped;
-      if (
-        parsedTyped?.domain?.chainId === undefined ||
-        parsedTyped?.domain?.chainId === null ||
-        parsedTyped?.domain?.chainId === ""
-      ) {
+      const domainChainId = parseStrictDomainChainId(parsedTyped?.domain?.chainId);
+      if (domainChainId === null) {
         throw new Error(
-          `Security block (${req.method}): EIP-712 domain.chainId is required and must match requested chain (${targetNet.chainId}) to prevent cross-chain signature replay.`
+          `Security block (${req.method}): EIP-712 domain.chainId is required (strict positive integer, no booleans) and must match requested chain (${targetNet.chainId}) to prevent cross-chain signature replay.`
         );
       }
-      const domainChainId = Number(parsedTyped.domain.chainId);
-      if (!Number.isSafeInteger(domainChainId) || domainChainId !== targetNet.chainId) {
+      if (domainChainId !== targetNet.chainId) {
         throw new Error(
-          `Typed data domain chainId (${String(parsedTyped.domain.chainId)}) does not match requested chain (${targetNet.chainId}).`
+          `Typed data domain chainId (${domainChainId}) does not match requested chain (${targetNet.chainId}).`
+        );
+      }
+      const typedInspection = inspectTypedDataRequest(req.params, req.chainId);
+      if (!typedInspection || typedInspection.malformedPermit || typedInspection.blockReasons.length > 0) {
+        throw new Error(
+          `Security block (${req.method}): ${typedInspection?.blockReasons.join(" ") || "Malformed EIP-712 typed data payload."}`
         );
       }
       result = await signTypedDataV4(activeAccount.evmPrivateKeyHex, parsedTyped);
@@ -2818,6 +2839,12 @@ export const App: React.FC = () => {
         throw new Error("Active account has no EVM key.");
       }
       assertSessionAccountAuthorized(req.chainId, activeAccount.evmAddress);
+      const feeConfirmation = options?.evmFeeConfirmation;
+      if (!feeConfirmation) {
+        throw new Error(
+          "Security block: WalletConnect eth_sendTransaction requires a pre-sign EVM fee confirmation."
+        );
+      }
       const txObj = (req.params[0] ?? {}) as any;
       if (
         txObj.from !== undefined &&
@@ -2828,35 +2855,72 @@ export const App: React.FC = () => {
           `Transaction sender (${String(txObj.from)}) does not match active EVM account (${activeAccount.evmAddress}).`
         );
       }
-      const to = txObj.to as `0x${string}` | undefined;
-      const value = txObj.value ? BigInt(txObj.value) : 0n;
-      if (value < 0n) throw new Error("Transaction value must be non-negative.");
+      let to: `0x${string}` | undefined;
+      if (txObj.to !== undefined && txObj.to !== null && String(txObj.to).trim() !== "") {
+        const cleanTo = String(txObj.to).trim();
+        if (!isValidEvmAddress(cleanTo)) {
+          throw new Error(`Invalid EVM recipient address (${cleanTo}).`);
+        }
+        to = cleanTo as `0x${string}`;
+      }
+      const value = parseEvmHexQuantity(txObj.value, "value");
       const data = (txObj.data || "0x") as `0x${string}`;
-      const params = await getEvmTxParams(targetNet, activeAccount.evmAddress, {
-        to,
-        value,
-        data,
-      });
-      let boundedGas = params.gas;
-      if (txObj.gas !== undefined && txObj.gas !== null && txObj.gas !== "") {
-        const reqGas = BigInt(txObj.gas);
+
+      let reqGasOverride: bigint | undefined;
+      if (txObj.gas !== undefined && txObj.gas !== null && String(txObj.gas).trim() !== "") {
+        const reqGas = parseEvmHexQuantity(txObj.gas, "gas");
         if (reqGas <= 0n || reqGas > MAX_WC_EVM_GAS_LIMIT) {
           throw new Error(
             `Requested EVM gas limit (${reqGas.toString()}) is outside safe bounds (1..${MAX_WC_EVM_GAS_LIMIT.toString()}).`
           );
         }
-        boundedGas = reqGas;
+        reqGasOverride = reqGas;
       }
-      const signed = await signEvmTransaction(activeAccount.evmPrivateKeyHex, {
-        chainId: targetNet.chainId,
-        to,
-        value,
-        data,
-        nonce: params.nonce,
-        gas: boundedGas,
-        maxFeePerGas: params.maxFeePerGas,
-        maxPriorityFeePerGas: params.maxPriorityFeePerGas,
-      });
+
+      const params = await getEvmTxParams(
+        targetNet,
+        activeAccount.evmAddress,
+        { to, value, data },
+        {
+          txType: "wc_contract_call",
+          gasOverride: reqGasOverride,
+          transferValueWei: value > 0n ? value : undefined,
+          allowRevertFallback: Boolean(options?.evmRevertAck),
+        }
+      );
+
+      // Enforce gas cap EVEN when `txObj.gas` was omitted (`H2` / `P1-5`)
+      const boundedGas = reqGasOverride ?? params.gas;
+      if (boundedGas <= 0n || boundedGas > MAX_WC_EVM_GAS_LIMIT) {
+        throw new Error(
+          `Estimated EVM gas limit (${boundedGas.toString()}) exceeds safe ceiling (${MAX_WC_EVM_GAS_LIMIT.toString()}).`
+        );
+      }
+      if (params.maxFeeWei > feeConfirmation.confirmedMaxFeeWei) {
+        throw new Error(
+          `Network fee increased from ${formatNativeWei(feeConfirmation.confirmedMaxFeeWei, targetNet.symbol)} to ${formatNativeWei(params.maxFeeWei, targetNet.symbol)}. Refresh fees and confirm again.`
+        );
+      }
+
+      const signed = await signEvmTransaction(
+        activeAccount.evmPrivateKeyHex,
+        {
+          chainId: targetNet.chainId,
+          to,
+          value,
+          data,
+          nonce: params.nonce,
+          gas: boundedGas,
+          ...(params.feeType === "eip1559"
+            ? {
+                maxFeePerGas: params.maxFeePerGas,
+                maxPriorityFeePerGas: params.maxPriorityFeePerGas,
+              }
+            : { gasPrice: params.gasPrice ?? params.maxFeePerGas }),
+          l1DataFeeWei: params.l1DataFeeWei,
+        },
+        feeConfirmation
+      );
       result = await broadcastEvmRawTx(targetNet, signed);
     } else if (req.method === "fort_signMessage") {
       targetNet = findNetwork(req.chainId, allNetworks);
@@ -5011,6 +5075,7 @@ export const App: React.FC = () => {
             <a href="https://fortscan.grexie.com/">Explorer</a>
             <a href="https://grants.fortitude.grexie.com/">Grants</a>
             <a href="https://vesting.fortitude.grexie.com/">Vesting</a>
+            <a href="https://bounty.fortitude.grexie.com/">Security Bounties</a>
             <a href="https://hello.grexie.com" target="_blank" rel="noopener noreferrer">Support</a>
             <a href="/dapp" target="_blank" rel="noopener noreferrer">WalletConnect Tester</a>
           </div>

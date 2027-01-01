@@ -3,6 +3,7 @@
  */
 
 import {
+  decodeAbiParameters,
   encodeFunctionData,
   formatUnits,
   isAddress,
@@ -12,6 +13,11 @@ import {
   type TransactionSerializable,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import {
+  assertEvmTxFeeAllowed,
+  type EvmChainFeeCapOverride,
+  type EvmFeeConfirmation,
+} from "../services/evmFeePolicy";
 
 export const ERC20_ABI = parseAbi([
   "function name() view returns (string)",
@@ -22,6 +28,57 @@ export const ERC20_ABI = parseAbi([
   "function approve(address spender, uint256 amount) returns (bool)",
   "function transfer(address to, uint256 amount) returns (bool)",
 ]);
+
+export function encodeErc20Decimals(): Hex {
+  return encodeFunctionData({
+    abi: ERC20_ABI,
+    functionName: "decimals",
+    args: [],
+  });
+}
+
+export function encodeErc20Symbol(): Hex {
+  return encodeFunctionData({
+    abi: ERC20_ABI,
+    functionName: "symbol",
+    args: [],
+  });
+}
+
+/** Decodes ABI-encoded uint8/uint256 ERC-20 `decimals()` return bytes. */
+export function decodeErc20DecimalsResult(hex: string): number {
+  const clean = hex.trim().toLowerCase();
+  if (!clean.startsWith("0x") || clean.length < 66 || (clean.length - 2) % 64 !== 0) {
+    throw new Error("Malformed ERC-20 decimals() return data.");
+  }
+  const val = BigInt(`0x${clean.slice(2, 66)}`);
+  if (val < 0n || val > 36n) {
+    throw new Error(`ERC-20 decimals() value out of safe range (0..36): ${val.toString()}.`);
+  }
+  return Number(val);
+}
+
+/** Decodes either standard ABI `string` OR legacy `bytes32` ERC-20 `symbol()` return bytes. */
+export function decodeErc20SymbolResult(hex: string): string {
+  const clean = hex.trim();
+  if (!clean || clean === "0x") return "";
+  try {
+    const [sym] = decodeAbiParameters([{ type: "string" }], clean as Hex);
+    if (typeof sym === "string" && sym.trim()) return sym.trim().slice(0, 32);
+  } catch {
+    // Fallback for MKR-style bytes32 symbol()
+    if (/^0x[0-9a-fA-F]{64}$/.test(clean)) {
+      const bytes = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) {
+        bytes[i] = parseInt(clean.slice(2 + i * 2, 4 + i * 2), 16);
+      }
+      const trimmed = bytes.filter((b) => b !== 0);
+      const decoded = new TextDecoder().decode(trimmed).trim();
+      if (decoded) return decoded.slice(0, 32);
+    }
+  }
+  return "";
+}
 
 export function isValidEvmAddress(addr: string): boolean {
   return isAddress(addr.trim());
@@ -71,8 +128,16 @@ export async function signEvmTransaction(
     maxFeePerGas?: bigint;
     maxPriorityFeePerGas?: bigint;
     gasPrice?: bigint;
-  }
+    l1DataFeeWei?: bigint;
+  },
+  feeConfirmation: EvmFeeConfirmation,
+  overrides?: Record<number, EvmChainFeeCapOverride> | null
 ): Promise<Hex> {
+  // Mandatory `H2` / `P1-5` invariant guard: every EVM tx MUST carry a valid pre-sign
+  // `feeConfirmation` whose ceiling covers `tx.gas * perGas + l1DataFeeWei` and complies with
+  // the chain's active hard cap policy.
+  assertEvmTxFeeAllowed(tx, feeConfirmation, overrides);
+
   const account = privateKeyToAccount(privateKeyHex);
   const serializable: TransactionSerializable =
     tx.maxFeePerGas !== undefined
@@ -85,7 +150,7 @@ export async function signEvmTransaction(
           data: tx.data ?? "0x",
           gas: tx.gas,
           maxFeePerGas: tx.maxFeePerGas,
-          maxPriorityFeePerGas: tx.maxPriorityFeePerGas ?? tx.maxFeePerGas / 10n,
+          maxPriorityFeePerGas: tx.maxPriorityFeePerGas!,
         }
       : {
           type: "legacy",
@@ -95,7 +160,7 @@ export async function signEvmTransaction(
           value: tx.value ?? 0n,
           data: tx.data ?? "0x",
           gas: tx.gas,
-          gasPrice: tx.gasPrice ?? 2_000_000_000n,
+          gasPrice: tx.gasPrice!,
         };
   return account.signTransaction(serializable);
 }

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { ArrowDownUp, ArrowRightLeft, Clock, RefreshCw, ShieldAlert } from "lucide-react";
+import { ArrowDownUp, ArrowRightLeft, Clock, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
 import type { DerivedWalletAccount } from "../crypto/bip";
 import {
   encodeErc20Approve,
@@ -7,19 +7,35 @@ import {
   parseTokenAmount,
   signEvmTransaction,
 } from "../crypto/evm";
+import {
+  formatGwei,
+  formatNativeWei,
+  type EvmFeeConfirmation,
+} from "../services/evmFeePolicy";
 import { DEFAULT_NETWORKS, type NetworkConfig } from "../services/networks";
 import {
   broadcastEvmRawTx,
+  fetchSpotUsdPrices,
   getErc20Allowance,
   getEvmTxParams,
   waitForEvmTransactionReceipt,
+  type EvmTxParamsResult,
 } from "../services/rpc";
 import {
   fetchBridgeStatus,
   fetchSwapOrBridgeQuote,
-  isAllowedLifiRouter,
+  formatMinReceivedNonZero,
   MAX_BRIDGE_GAS_LIMIT,
   MAX_SWAP_GAS_LIMIT,
+  revalidateQuoteBeforeSigning,
+  selectSwapBridgeGasLimit,
+  SWAP_IMPACT_HARD_BLOCK_PCT,
+  SWAP_IMPACT_WARN_PCT,
+  SWAP_QUOTE_TTL_MS,
+  SWAP_SLIPPAGE_DEFAULT_PCT,
+  SWAP_SLIPPAGE_HARD_MAX_PCT,
+  SWAP_SLIPPAGE_MIN_PCT,
+  SWAP_SLIPPAGE_NORMAL_MAX_PCT,
   type SwapBridgeQuote,
 } from "../services/swapBridge";
 import { getTokensForChain, NATIVE_ZERO, type TokenConfig } from "../services/tokens";
@@ -40,6 +56,18 @@ interface SwapBridgePanelProps {
     symbol: string;
     txHash: string;
   }) => void;
+}
+
+interface SwapFeePreview {
+  needsApproval: boolean;
+  approveParams?: EvmTxParamsResult;
+  swapParams: EvmTxParamsResult;
+  combinedEstimatedFeeWei: bigint;
+  combinedMaxFeeWei: bigint;
+  nativeUsdPrice?: number;
+  blockedViolations: string[];
+  warnings: string[];
+  fetchedAtMs: number;
 }
 
 export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
@@ -75,10 +103,19 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
     (mode === "swap" ? fromTokens[1]?.address : toTokens[0]?.address) ?? "native"
   );
   const [amountIn, setAmountIn] = useState("0.05");
-  const [slippagePct, setSlippagePct] = useState(0.5);
+  const [slippageInput, setSlippageInput] = useState(String(SWAP_SLIPPAGE_DEFAULT_PCT));
+  const [manualMinInput, setManualMinInput] = useState("");
 
   const [quote, setQuote] = useState<SwapBridgeQuote | null>(null);
-  const [highImpactConfirmed, setHighImpactConfirmed] = useState(false);
+  const [highImpactAck, setHighImpactAck] = useState(false);
+  const [highSlippageAck, setHighSlippageAck] = useState(false);
+  const [noOracleAck, setNoOracleAck] = useState(false);
+  const [acknowledgedFingerprint, setAcknowledgedFingerprint] = useState<string | null>(null);
+
+  const [feePreview, setFeePreview] = useState<SwapFeePreview | null>(null);
+  const [feeLoading, setFeeLoading] = useState(false);
+  const [feeError, setFeeError] = useState<string | null>(null);
+
   const [quoting, setQuoting] = useState(false);
   const [executing, setExecuting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -92,6 +129,37 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
     receivingTxHash?: string;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const parsedSlippage = Number(slippageInput);
+  const slippageValid =
+    Number.isFinite(parsedSlippage) &&
+    parsedSlippage >= SWAP_SLIPPAGE_MIN_PCT &&
+    parsedSlippage <= SWAP_SLIPPAGE_HARD_MAX_PCT;
+
+  const resetQuoteAndAcks = () => {
+    setQuote(null);
+    setHighImpactAck(false);
+    setHighSlippageAck(false);
+    setNoOracleAck(false);
+    setAcknowledgedFingerprint(null);
+    setFeePreview(null);
+    setFeeError(null);
+  };
+
+  // Invalidate quote & clear all acknowledgements whenever account, chain, token, amount, slippage, or manual min changes
+  useEffect(() => {
+    resetQuoteAndAcks();
+  }, [
+    account.evmAddress,
+    fromChainKey,
+    toChainKey,
+    fromTokenAddr,
+    toTokenAddr,
+    amountIn,
+    slippageInput,
+    manualMinInput,
+    mode,
+  ]);
 
   // Poll live cross-chain bridge settlement via `/api/bridge/status` (`INTERCHAIN-001`)
   useEffect(() => {
@@ -156,13 +224,149 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
     fromTokens.find((t) => t.address === fromTokenAddr) ?? fromTokens[0];
   const toToken: TokenConfig = toTokens.find((t) => t.address === toTokenAddr) ?? toTokens[0];
 
+  // Preview combined EVM approval + swap/bridge fees BEFORE Passkey confirmation (`H2` / `P1-5`)
+  const loadFeePreview = async (q: SwapBridgeQuote): Promise<SwapFeePreview | null> => {
+    if (!account.evmAddress) return null;
+    setFeeLoading(true);
+    setFeeError(null);
+    try {
+      const evmAddress = account.evmAddress;
+      const amountRaw = BigInt(q.fromAmount);
+      let needsApproval = false;
+      let approveParams: EvmTxParamsResult | undefined;
+
+      if (fromToken.kind === "erc20" && q.approvalAddress) {
+        const allowance = await getErc20Allowance(
+          fromNetwork,
+          fromToken.address as `0x${string}`,
+          evmAddress,
+          q.approvalAddress
+        );
+        if (allowance < amountRaw) {
+          needsApproval = true;
+          const approveData = encodeErc20Approve(q.approvalAddress, amountRaw);
+          approveParams = await getEvmTxParams(
+            fromNetwork,
+            evmAddress,
+            { to: fromToken.address as `0x${string}`, data: approveData },
+            { txType: "erc20_approve", throwOnCapExceeded: false, allowRevertFallback: true }
+          );
+        }
+      }
+
+      const val = BigInt(q.transactionRequest.value || "0x0");
+      const maxGas = mode === "swap" ? MAX_SWAP_GAS_LIMIT : MAX_BRIDGE_GAS_LIMIT;
+      const quotedGas = q.transactionRequest.gasLimit
+        ? BigInt(q.transactionRequest.gasLimit)
+        : undefined;
+      const rawSwapParams = await getEvmTxParams(
+        fromNetwork,
+        evmAddress,
+        {
+          to: q.transactionRequest.to,
+          value: val,
+          data: q.transactionRequest.data,
+        },
+        {
+          txType: mode === "swap" ? "swap" : "bridge",
+          // Before ERC-20 approval lands on-chain, eth_estimateGas on the swap tx may revert;
+          // use quote's bounded gasLimit for fee preview when approval is pending.
+          gasOverride: needsApproval && quotedGas && quotedGas <= maxGas ? quotedGas : undefined,
+          allowRevertFallback: true,
+          transferValueWei: val > 0n ? val : undefined,
+          throwOnCapExceeded: false,
+        }
+      );
+      // F5: Use the exact same gas-selection logic in preview and execution (no double margin).
+      let swapParams = rawSwapParams;
+      try {
+        const selectedGas = selectSwapBridgeGasLimit({
+          txParams: rawSwapParams,
+          quotedGas,
+          maxGas,
+        });
+        if (selectedGas !== rawSwapParams.gas) {
+          const effPerGas =
+            rawSwapParams.feeType === "eip1559"
+              ? rawSwapParams.maxFeePerGas
+              : rawSwapParams.gasPrice ?? rawSwapParams.maxFeePerGas;
+          const estPerGas =
+            rawSwapParams.feeType === "eip1559"
+              ? (rawSwapParams.baseFeePerGas ?? rawSwapParams.maxFeePerGas) +
+                rawSwapParams.maxPriorityFeePerGas
+              : rawSwapParams.gasPrice ?? rawSwapParams.maxFeePerGas;
+          swapParams = {
+            ...rawSwapParams,
+            gas: selectedGas,
+            estimatedFeeWei: selectedGas * estPerGas + rawSwapParams.l1DataFeeWei,
+            maxFeeWei: selectedGas * effPerGas + rawSwapParams.l1DataFeeWei,
+          };
+        }
+      } catch {
+        // Keep rawSwapParams so blockedViolations displays cap failure cleanly
+      }
+
+      let nativeUsdPrice: number | undefined;
+      if (fromNetwork.llamaPriceKey) {
+        const prices = await fetchSpotUsdPrices([fromNetwork.llamaPriceKey]).catch(
+          () => ({} as Record<string, number>)
+        );
+        nativeUsdPrice = prices[fromNetwork.llamaPriceKey];
+      }
+
+      const blockedViolations: string[] = [
+        ...(approveParams && !approveParams.feeCheck.ok
+          ? approveParams.feeCheck.violations.map((v) => `Approval: ${v}`)
+          : []),
+        ...(!swapParams.feeCheck.ok
+          ? swapParams.feeCheck.violations.map((v) => `${mode === "bridge" ? "Bridge" : "Swap"}: ${v}`)
+          : []),
+      ];
+      const warnings: string[] = [
+        ...(approveParams?.feeCheck.warnings ?? []),
+        ...swapParams.feeCheck.warnings,
+      ];
+      if (!needsApproval && swapParams.simulationReverted) {
+        warnings.push(
+          `Simulation warning: eth_estimateGas reverted (${swapParams.revertReason || "execution reverted"}).`
+        );
+      }
+
+      const preview: SwapFeePreview = {
+        needsApproval,
+        approveParams,
+        swapParams,
+        combinedEstimatedFeeWei:
+          (approveParams?.estimatedFeeWei ?? 0n) + swapParams.estimatedFeeWei,
+        combinedMaxFeeWei: (approveParams?.maxFeeWei ?? 0n) + swapParams.maxFeeWei,
+        nativeUsdPrice,
+        blockedViolations,
+        warnings,
+        fetchedAtMs: Date.now(),
+      };
+      setFeePreview(preview);
+      return preview;
+    } catch (e: any) {
+      setFeeError(e?.message || "Failed to estimate EVM network fees.");
+      setFeePreview(null);
+      return null;
+    } finally {
+      setFeeLoading(false);
+    }
+  };
+
   const handleGetQuote = async () => {
     setError(null);
     setStatusMsg(null);
-    setQuote(null);
-    setHighImpactConfirmed(false);
+    resetQuoteAndAcks();
     if (!account.evmAddress) {
       setError("Swaps & bridges require an account with an EVM address.");
+      return;
+    }
+    if (!slippageValid) {
+      setError(
+        `Slippage must be between ${SWAP_SLIPPAGE_MIN_PCT}% and ${SWAP_SLIPPAGE_HARD_MAX_PCT}%.`
+      );
       return;
     }
     let raw: bigint;
@@ -174,6 +378,19 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
       return;
     }
 
+    let manualMinRaw: bigint | undefined;
+    if (manualMinInput.trim()) {
+      try {
+        manualMinRaw = parseTokenAmount(manualMinInput.trim(), toToken.decimals);
+        if (manualMinRaw <= 0n) {
+          throw new Error("Manual minimum output must be greater than zero.");
+        }
+      } catch (e: any) {
+        setError(e?.message || "Invalid manual minimum output.");
+        return;
+      }
+    }
+
     setQuoting(true);
     try {
       const q = await fetchSwapOrBridgeQuote({
@@ -183,13 +400,36 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
         toToken,
         fromAmountRaw: raw,
         fromAddress: account.evmAddress,
-        slippagePct,
+        slippagePct: parsedSlippage,
+        manualMinBaseUnits: manualMinRaw,
+        allowUnavailablePreview: true,
       });
       setQuote(q);
+      void loadFeePreview(q);
     } catch (e: any) {
       setError(e?.message || "Could not fetch swap/bridge quote.");
     } finally {
       setQuoting(false);
+    }
+  };
+
+  const parseManualMinRaw = (): bigint | undefined => {
+    if (!manualMinInput.trim()) return undefined;
+    try {
+      const v = parseTokenAmount(manualMinInput.trim(), toToken.decimals);
+      return v > 0n ? v : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const handleToggleAck = (
+    setter: React.Dispatch<React.SetStateAction<boolean>>,
+    checked: boolean
+  ) => {
+    setter(checked);
+    if (checked && quote) {
+      setAcknowledgedFingerprint(quote.txFingerprint);
     }
   };
 
@@ -199,25 +439,23 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
       setError("Swaps & bridges require an account with an EVM private key.");
       return;
     }
+    if (!feePreview) {
+      setError("Network fee preview is required before signing. Wait for fee estimate or refresh quote.");
+      return;
+    }
+    if (feePreview.blockedViolations.length > 0) {
+      setError(`Blocked by EVM fee policy: ${feePreview.blockedViolations.join(" ")}`);
+      return;
+    }
+    if (quote.hardBlockReason) {
+      setError(quote.hardBlockReason);
+      return;
+    }
+
     const evmAddress = account.evmAddress;
     const evmPrivateKeyHex = account.evmPrivateKeyHex;
     setError(null);
-    const quoteAgeMs = Date.now() - quote.fetchedAt;
-    if (quoteAgeMs > 60_000) {
-      setError("Quote expired (>60s old). Refresh the quote before signing.");
-      return;
-    }
-    const impactUnavailable = quote.priceImpactPct === undefined;
-    const impactNum = !impactUnavailable ? Number(quote.priceImpactPct) : 0;
-    const requiresRiskAck = impactUnavailable || (Number.isFinite(impactNum) && impactNum > 5);
-    if (requiresRiskAck && !highImpactConfirmed) {
-      setError(
-        impactUnavailable
-          ? "USD price impact is unavailable for this route. Check the confirmation box before proceeding."
-          : "High price impact (>5%). Check the confirmation box before proceeding."
-      );
-      return;
-    }
+
     let userAmountRaw: bigint;
     try {
       userAmountRaw = parseTokenAmount(amountIn, fromToken.decimals);
@@ -231,52 +469,45 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
     const expectedToTokenAddr = (
       toToken.kind === "native" ? NATIVE_ZERO : toToken.address
     ).toLowerCase();
-    // Re-verify all bound quote parameters & allowlisted router before signing ([HP-06]).
-    if (quote.fromAddress.toLowerCase() !== evmAddress.toLowerCase()) {
-      setError("Active account changed since quote was fetched. Please refresh quote.");
+    const manualMinRaw = parseManualMinRaw();
+
+    const revalidateNow = () =>
+      revalidateQuoteBeforeSigning({
+        quote,
+        activeEvmAddress: evmAddress,
+        fromChainId: fromNetwork.chainId,
+        toChainId: toNetwork.chainId,
+        fromTokenAddr: expectedFromTokenAddr,
+        toTokenAddr: expectedToTokenAddr,
+        fromAmountRaw: userAmountRaw,
+        slippagePct: parsedSlippage,
+        manualMinBaseUnits: manualMinRaw,
+        acknowledgedFingerprint,
+        highSlippageAck,
+        highImpactAck,
+        noOracleAck,
+      });
+
+    // Pre-authorization full revalidation (`H1` + `P2-8`)
+    try {
+      revalidateNow();
+    } catch (valErr: any) {
+      setError(valErr?.message || "Quote revalidation failed.");
       return;
     }
-    if (quote.fromChainId !== fromNetwork.chainId || quote.toChainId !== toNetwork.chainId) {
-      setError("Selected source/destination network changed since quote was fetched. Please refresh quote.");
-      return;
-    }
-    if (
-      quote.fromTokenAddress !== expectedFromTokenAddr ||
-      quote.toTokenAddress !== expectedToTokenAddr
-    ) {
-      setError("Selected token pair changed since quote was fetched. Please refresh quote.");
-      return;
-    }
-    if (BigInt(quote.fromAmount) !== userAmountRaw) {
-      setError("Quote input amount no longer matches form amount. Please refresh quote.");
-      return;
-    }
-    if (BigInt(quote.toAmountMin) <= 0n) {
-      setError("Quote minimum received amount is zero. Refusing to sign.");
-      return;
-    }
-    if (quote.transactionRequest.chainId !== fromNetwork.chainId) {
-      setError("Quote chainId does not match the selected source network.");
-      return;
-    }
-    if (!isAllowedLifiRouter(fromNetwork.chainId, quote.transactionRequest.to)) {
-      setError("Quote router address is not in Honeypot's audited LI.FI router allowlist.");
-      return;
-    }
-    if (
-      quote.approvalAddress &&
-      !isAllowedLifiRouter(fromNetwork.chainId, quote.approvalAddress)
-    ) {
-      setError("Quote approval spender is not in Honeypot's audited LI.FI router allowlist.");
-      return;
-    }
+
+    // Bind user-confirmed maximum fees BEFORE Passkey authorization (`H2` / `P1-5`)
+    const confirmedAtMs = Date.now();
+    const confirmedApproveMaxFeeWei = feePreview.approveParams?.maxFeeWei ?? 0n;
+    const confirmedSwapMaxFeeWei = feePreview.swapParams.maxFeeWei;
+
     setExecuting(true);
     try {
       setStatusMsg("Confirm with your Passkey to sign transaction...");
       await onAuthorizeAction(mode === "bridge" ? "Bridge tokens" : "Swap tokens");
       const amountRaw = BigInt(quote.fromAmount);
 
-      // 1. Check & submit ERC-20 approval if needed (exact MetaMask Swap/Bridge mechanic!)
+      // 1. Check & submit ERC-20 approval if needed — re-verify quote + calldata + TTL IMMEDIATELY before approval!
       if (fromToken.kind === "erc20" && quote.approvalAddress) {
         setStatusMsg(`Checking ${fromToken.symbol} allowance...`);
         const allowance = await getErc20Allowance(
@@ -286,21 +517,51 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
           quote.approvalAddress
         );
         if (allowance < amountRaw) {
+          revalidateNow();
+          if (confirmedApproveMaxFeeWei <= 0n) {
+            throw new Error(
+              "ERC-20 approval became required after preview. Refresh quote to preview approval fees."
+            );
+          }
           setStatusMsg(`Signing ${fromToken.symbol} approval for ${quote.toolName}...`);
           const approveData = encodeErc20Approve(quote.approvalAddress, amountRaw);
-          const appParams = await getEvmTxParams(fromNetwork, evmAddress, {
-            to: fromToken.address as `0x${string}`,
-            data: approveData,
-          });
-          const signedApp = await signEvmTransaction(evmPrivateKeyHex, {
+          const appParams = await getEvmTxParams(
+            fromNetwork,
+            evmAddress,
+            { to: fromToken.address as `0x${string}`, data: approveData },
+            { txType: "erc20_approve" }
+          );
+          if (appParams.maxFeeWei > confirmedApproveMaxFeeWei) {
+            void loadFeePreview(quote);
+            throw new Error(
+              `Approval network fee increased from ${formatNativeWei(confirmedApproveMaxFeeWei, fromNetwork.symbol)} to ${formatNativeWei(appParams.maxFeeWei, fromNetwork.symbol)}. Review updated fee and confirm again.`
+            );
+          }
+          const approveFeeConfirmation: EvmFeeConfirmation = {
+            confirmedMaxFeeWei: confirmedApproveMaxFeeWei,
             chainId: fromNetwork.chainId,
-            to: fromToken.address as `0x${string}`,
-            data: approveData,
-            nonce: appParams.nonce,
-            gas: appParams.gas,
-            maxFeePerGas: appParams.maxFeePerGas,
-            maxPriorityFeePerGas: appParams.maxPriorityFeePerGas,
-          });
+            confirmedAtMs,
+            txType: "erc20_approve",
+            overrideAllowed: appParams.feeCheck.overrideUsed,
+          };
+          const signedApp = await signEvmTransaction(
+            evmPrivateKeyHex,
+            {
+              chainId: fromNetwork.chainId,
+              to: fromToken.address as `0x${string}`,
+              data: approveData,
+              nonce: appParams.nonce,
+              gas: appParams.gas,
+              ...(appParams.feeType === "eip1559"
+                ? {
+                    maxFeePerGas: appParams.maxFeePerGas,
+                    maxPriorityFeePerGas: appParams.maxPriorityFeePerGas,
+                  }
+                : { gasPrice: appParams.gasPrice ?? appParams.maxFeePerGas }),
+              l1DataFeeWei: appParams.l1DataFeeWei,
+            },
+            approveFeeConfirmation
+          );
           const appHash = await broadcastEvmRawTx(fromNetwork, signedApp);
           onTxSubmitted({
             type: "approve",
@@ -313,53 +574,73 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
           });
           setStatusMsg("Approval submitted! Waiting for on-chain receipt...");
           await waitForEvmTransactionReceipt(fromNetwork, appHash, 90_000);
-          if (Date.now() - quote.fetchedAt > 60_000) {
-            throw new Error(
-              "Quote expired while waiting for ERC-20 approval to confirm. Refresh your quote before executing."
-            );
-          }
         }
       }
 
-      // 2. Sign & broadcast aggregated swap / bridge transaction locally
+      // 2. Re-run FULL calldata + independent floor + 60s TTL check IMMEDIATELY before swap/bridge signing!
+      revalidateNow();
+
       setStatusMsg(`Signing ${mode} via ${quote.toolName}...`);
       const val = BigInt(quote.transactionRequest.value || "0x0");
-      const txParams = await getEvmTxParams(fromNetwork, evmAddress, {
-        to: quote.transactionRequest.to,
-        value: val,
-        data: quote.transactionRequest.data,
-      });
       const maxGas = mode === "swap" ? MAX_SWAP_GAS_LIMIT : MAX_BRIDGE_GAS_LIMIT;
-      // Only prefer local RPC estimate when `eth_estimateGas` actually succeeded (NOT on the 180k
-      // pre-approval fallback), capping strictly at `maxGas` (`INTERCHAIN-001` B1)!
-      const localEstimated = txParams.gasEstimated ? (txParams.gas * 120n) / 100n : 0n;
       const quotedGas = quote.transactionRequest.gasLimit
         ? BigInt(quote.transactionRequest.gasLimit)
-        : 0n;
-      const gas =
-        localEstimated > 0n
-          ? quotedGas > 0n && localEstimated > quotedGas
-            ? quotedGas
-            : localEstimated
-          : quotedGas > 0n
-            ? quotedGas
-            : txParams.gas;
-      if (gas <= 0n || gas > maxGas) {
+        : undefined;
+      const txParams = await getEvmTxParams(
+        fromNetwork,
+        evmAddress,
+        {
+          to: quote.transactionRequest.to,
+          value: val,
+          data: quote.transactionRequest.data,
+        },
+        {
+          txType: mode === "swap" ? "swap" : "bridge",
+          allowRevertFallback: false,
+        }
+      );
+      // F5: Reuse `selectSwapBridgeGasLimit` (no duplicate +20% inflation on top of getEvmTxParams's +25%!)
+      const gas = selectSwapBridgeGasLimit({ txParams, quotedGas, maxGas });
+
+      const effectivePerGas =
+        txParams.feeType === "eip1559"
+          ? txParams.maxFeePerGas
+          : txParams.gasPrice ?? txParams.maxFeePerGas;
+      const finalSwapMaxFeeWei = gas * effectivePerGas + txParams.l1DataFeeWei;
+      if (finalSwapMaxFeeWei > confirmedSwapMaxFeeWei) {
+        void loadFeePreview(quote);
         throw new Error(
-          `Swap/bridge gas limit (${gas.toString()}) exceeds safe ceiling (${maxGas.toString()}).`
+          `Network fee increased from ${formatNativeWei(confirmedSwapMaxFeeWei, fromNetwork.symbol)} to ${formatNativeWei(finalSwapMaxFeeWei, fromNetwork.symbol)}. Review updated fee and confirm again.`
         );
       }
 
-      const signed = await signEvmTransaction(evmPrivateKeyHex, {
+      const swapFeeConfirmation: EvmFeeConfirmation = {
+        confirmedMaxFeeWei: confirmedSwapMaxFeeWei,
         chainId: fromNetwork.chainId,
-        to: quote.transactionRequest.to,
-        value: val,
-        data: quote.transactionRequest.data,
-        nonce: txParams.nonce,
-        gas,
-        maxFeePerGas: txParams.maxFeePerGas,
-        maxPriorityFeePerGas: txParams.maxPriorityFeePerGas,
-      });
+        confirmedAtMs,
+        txType: mode === "swap" ? "swap" : "bridge",
+        overrideAllowed: txParams.feeCheck.overrideUsed,
+      };
+
+      const signed = await signEvmTransaction(
+        evmPrivateKeyHex,
+        {
+          chainId: fromNetwork.chainId,
+          to: quote.transactionRequest.to,
+          value: val,
+          data: quote.transactionRequest.data,
+          nonce: txParams.nonce,
+          gas,
+          ...(txParams.feeType === "eip1559"
+            ? {
+                maxFeePerGas: txParams.maxFeePerGas,
+                maxPriorityFeePerGas: txParams.maxPriorityFeePerGas,
+              }
+            : { gasPrice: txParams.gasPrice ?? txParams.maxFeePerGas }),
+          l1DataFeeWei: txParams.l1DataFeeWei,
+        },
+        swapFeeConfirmation
+      );
       const txHash = await broadcastEvmRawTx(fromNetwork, signed);
 
       onTxSubmitted({
@@ -384,7 +665,7 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
         });
       }
       setStatusMsg(`Submitted! Tx Hash: ${txHash}`);
-      setQuote(null);
+      resetQuoteAndAcks();
     } catch (e: any) {
       setError(e?.message || "Execution failed.");
     } finally {
@@ -393,6 +674,26 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
   };
 
   const fromBal = fromNetwork.key === activeNetwork.key ? balances[fromToken.address] ?? 0n : null;
+
+  const formatUsd = (wei: bigint, usdPrice?: number): string => {
+    if (!usdPrice || !Number.isFinite(usdPrice) || usdPrice <= 0) return "";
+    const val = (Number(wei) / 1e18) * usdPrice;
+    return val < 0.01 && wei > 0n ? " (<$0.01)" : ` (~$${val.toFixed(2)})`;
+  };
+
+  const quoteBlockedForSign = Boolean(
+    !quote ||
+      quote.decodedMinOutBaseUnits <= 0n ||
+      quote.hardBlockReason ||
+      (quote.independentPriceImpactPct !== undefined &&
+        quote.independentPriceImpactPct > SWAP_IMPACT_HARD_BLOCK_PCT) ||
+      (quote.requiresHighSlippageAck && !highSlippageAck) ||
+      (quote.requiresHighImpactAck && !highImpactAck) ||
+      (quote.requiresNoOracleAck && (!noOracleAck || !parseManualMinRaw())) ||
+      !feePreview ||
+      feeLoading ||
+      feePreview.blockedViolations.length > 0
+  );
 
   return (
     <div className="ph-no-capture" data-pii="true">
@@ -450,10 +751,7 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
           <select
             className="hp-select"
             value={fromNetwork.key}
-            onChange={(e) => {
-              setFromChainKey(e.target.value);
-              setQuote(null);
-            }}
+            onChange={(e) => setFromChainKey(e.target.value)}
           >
             {swappableNets.map((n) => (
               <option key={n.key} value={n.key}>
@@ -465,10 +763,7 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
           <select
             className="hp-select"
             value={fromToken.address}
-            onChange={(e) => {
-              setFromTokenAddr(e.target.value);
-              setQuote(null);
-            }}
+            onChange={(e) => setFromTokenAddr(e.target.value)}
           >
             {fromTokens.map((t) => (
               <option key={t.address} value={t.address}>
@@ -481,10 +776,7 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
         <input
           className="hp-input hp-mono"
           value={amountIn}
-          onChange={(e) => {
-            setAmountIn(e.target.value);
-            setQuote(null);
-          }}
+          onChange={(e) => setAmountIn(e.target.value)}
           placeholder="0.00"
         />
       </div>
@@ -503,7 +795,6 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
               setFromTokenAddr(toTokenAddr);
               setToTokenAddr(prevFrom);
             }
-            setQuote(null);
           }}
         >
           {mode === "swap" ? <ArrowDownUp size={15} /> : <ArrowRightLeft size={15} />}
@@ -516,7 +807,7 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
             {mode === "swap" ? "Swap To" : "Destination Network & Asset"}
           </span>
           <span className="hp-muted" style={{ fontSize: "0.74rem" }}>
-            Slippage: {slippagePct}%
+            Slippage: {slippageValid ? `${parsedSlippage}%` : "Invalid"}
           </span>
         </div>
 
@@ -525,10 +816,7 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
             className="hp-select"
             value={toNetwork.key}
             disabled={mode === "swap"}
-            onChange={(e) => {
-              setToChainKey(e.target.value);
-              setQuote(null);
-            }}
+            onChange={(e) => setToChainKey(e.target.value)}
           >
             {swappableNets.map((n) => (
               <option key={n.key} value={n.key}>
@@ -540,10 +828,7 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
           <select
             className="hp-select"
             value={toToken.address}
-            onChange={(e) => {
-              setToTokenAddr(e.target.value);
-              setQuote(null);
-            }}
+            onChange={(e) => setToTokenAddr(e.target.value)}
           >
             {toTokens.map((t) => (
               <option key={t.address} value={t.address}>
@@ -553,26 +838,49 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
           </select>
         </div>
 
-        <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
-          {[0.5, 1, 3].map((s) => (
+        <div style={{ display: "flex", gap: 6, marginTop: 10, alignItems: "center", flexWrap: "wrap" }}>
+          {[0.1, 0.5, 1, 3, 5].map((s) => (
             <button
               key={s}
               type="button"
               className="hp-pill-btn"
               style={{
-                padding: "4px 10px",
-                fontSize: "0.73rem",
-                borderColor: slippagePct === s ? "var(--honey)" : "var(--border)",
-                color: slippagePct === s ? "var(--honey-bright)" : "var(--text-muted)",
+                padding: "4px 9px",
+                fontSize: "0.72rem",
+                borderColor: parsedSlippage === s ? "var(--honey)" : "var(--border)",
+                color: parsedSlippage === s ? "var(--honey-bright)" : "var(--text-muted)",
               }}
-              onClick={() => {
-                setSlippagePct(s);
-                setQuote(null);
-              }}
+              onClick={() => setSlippageInput(String(s))}
             >
               {s}%
             </button>
           ))}
+          <input
+            type="number"
+            min={SWAP_SLIPPAGE_MIN_PCT}
+            max={SWAP_SLIPPAGE_HARD_MAX_PCT}
+            step="0.1"
+            className="hp-input hp-mono"
+            style={{ width: 78, padding: "4px 8px", fontSize: "0.73rem" }}
+            value={slippageInput}
+            onChange={(e) => setSlippageInput(e.target.value)}
+            aria-label="Custom slippage percentage"
+            title="Slippage % (0.1% - 10%; >5% requires explicit acknowledgement)"
+          />
+          <span className="hp-muted" style={{ fontSize: "0.72rem" }}>% max</span>
+        </div>
+
+        <div style={{ marginTop: 10 }}>
+          <label className="hp-label" style={{ fontSize: "0.72rem", marginBottom: 4 }}>
+            Manual Minimum Output ({toToken.symbol}, optional — required if oracle unavailable)
+          </label>
+          <input
+            className="hp-input hp-mono"
+            style={{ fontSize: "0.78rem", padding: "6px 10px" }}
+            value={manualMinInput}
+            onChange={(e) => setManualMinInput(e.target.value)}
+            placeholder={`e.g. minimum ${toToken.symbol} you accept`}
+          />
         </div>
       </div>
 
@@ -581,27 +889,82 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
           <div className="hp-row" style={{ marginBottom: 8 }}>
             <span className="hp-badge green">Best Route: {quote.toolName}</span>
             <span className="hp-muted" style={{ fontSize: "0.75rem", display: "inline-flex", alignItems: "center", gap: 4 }}>
-              <Clock size={12} /> ~{quote.estimatedDurationSec}s
+              <Clock size={12} /> ~{quote.estimatedDurationSec}s · TTL {Math.round(SWAP_QUOTE_TTL_MS / 1000)}s
             </span>
           </div>
-          <div style={{ fontSize: "1.25rem", fontWeight: 700, marginBottom: 8 }} className="hp-mono">
+
+          <div style={{ fontSize: "1.15rem", fontWeight: 700, marginBottom: 8 }} className="hp-mono">
             ≈ {formatTokenBalance(BigInt(quote.toAmount), quote.toTokenDecimals, 6)}{" "}
             {quote.toTokenSymbol}
           </div>
-          <div style={{ fontSize: "0.77rem", display: "flex", flexDirection: "column", gap: 4 }} className="hp-muted">
+
+          <div style={{ fontSize: "0.76rem", display: "flex", flexDirection: "column", gap: 5 }} className="hp-muted">
             <div className="hp-row">
-              <span>Minimum received</span>
-              <span className="hp-mono">
-                {formatTokenBalance(BigInt(quote.toAmountMin), quote.toTokenDecimals, 6)}{" "}
-                {quote.toTokenSymbol}
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                <ShieldCheck size={12} color="#10b981" />
+                Minimum received (calldata verified)
+              </span>
+              <span className="hp-mono" style={{ fontWeight: 700, color: "var(--text)" }}>
+                {formatMinReceivedNonZero(
+                  quote.decodedMinOutBaseUnits,
+                  quote.toTokenDecimals,
+                  quote.toTokenSymbol,
+                  6
+                )}
               </span>
             </div>
+
             <div className="hp-row">
-              <span>Estimated Gas / Protocol Fee</span>
+              <span>Independent Reference Output</span>
               <span className="hp-mono">
-                ${quote.gasUsd} gas, ${quote.feeUsd} fee
+                {quote.independentQuote.available && quote.independentQuote.expectedOutBaseUnits !== null
+                  ? `${formatMinReceivedNonZero(
+                      quote.independentQuote.expectedOutBaseUnits,
+                      quote.toTokenDecimals,
+                      quote.toTokenSymbol,
+                      6
+                    )} (${quote.independentQuote.sources.join(" + ")})`
+                  : "Unavailable (manual floor required)"}
               </span>
             </div>
+
+            {quote.requiredFloorBaseUnits !== null && (
+              <div className="hp-row">
+                <span>Enforced Minimum Floor</span>
+                <span className="hp-mono">
+                  {formatMinReceivedNonZero(
+                    quote.requiredFloorBaseUnits,
+                    quote.toTokenDecimals,
+                    quote.toTokenSymbol,
+                    6
+                  )}
+                </span>
+              </div>
+            )}
+
+            <div className="hp-row">
+              <span>Independent Price Impact</span>
+              {quote.independentPriceImpactPct !== undefined ? (
+                <span
+                  className="hp-mono"
+                  style={{
+                    color:
+                      quote.independentPriceImpactPct > SWAP_IMPACT_WARN_PCT
+                        ? "#f87171"
+                        : undefined,
+                    fontWeight:
+                      quote.independentPriceImpactPct > SWAP_IMPACT_WARN_PCT ? 700 : undefined,
+                  }}
+                >
+                  {quote.independentPriceImpactPct.toFixed(2)}%
+                </span>
+              ) : (
+                <span className="hp-mono" style={{ color: "#f87171", fontWeight: 700 }}>
+                  Unavailable
+                </span>
+              )}
+            </div>
+
             {(() => {
               const txVal = BigInt(quote.transactionRequest.value || "0x0");
               const extraNative =
@@ -620,6 +983,7 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
                 </div>
               );
             })()}
+
             <div className="hp-row">
               <span>Router Contract (to)</span>
               <span className="hp-mono" title={quote.transactionRequest.to}>
@@ -634,48 +998,158 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
                 </span>
               </div>
             )}
-            {quote.priceImpactPct !== undefined ? (
-              <div className="hp-row">
-                <span>Price Impact</span>
-                <span
-                  className="hp-mono"
-                  style={{
-                    color: Number(quote.priceImpactPct) > 5 ? "#f87171" : undefined,
-                    fontWeight: Number(quote.priceImpactPct) > 5 ? 700 : undefined,
-                  }}
-                >
-                  {quote.priceImpactPct}%
-                </span>
-              </div>
-            ) : (
-              <div className="hp-row">
-                <span>Price Impact</span>
-                <span className="hp-mono" style={{ color: "var(--honey-bright)", fontWeight: 700 }}>
-                  Unavailable
-                </span>
-              </div>
+          </div>
+
+          {/* Combined EVM Network Fee Preview BEFORE Passkey confirmation (`H2` / `P1-5`) */}
+          <div
+            style={{
+              marginTop: 10,
+              padding: "8px 10px",
+              borderRadius: 8,
+              background: "var(--bg-surface-soft)",
+              border: "1px solid var(--border)",
+              fontSize: "0.74rem",
+              display: "flex",
+              flexDirection: "column",
+              gap: 4,
+            }}
+          >
+            <div className="hp-row">
+              <strong>Pre-Sign Network Fee ({fromNetwork.shortName})</strong>
+              <button
+                type="button"
+                style={{
+                  background: "none",
+                  border: "none",
+                  color: "var(--honey-bright)",
+                  fontSize: "0.71rem",
+                  cursor: "pointer",
+                  fontWeight: 600,
+                }}
+                onClick={() => void loadFeePreview(quote)}
+                disabled={feeLoading}
+              >
+                {feeLoading ? "Estimating…" : "Refresh Fee"}
+              </button>
+            </div>
+            {feeError && <div style={{ color: "#f87171" }}>{feeError}</div>}
+            {feePreview && (
+              <>
+                {feePreview.needsApproval && feePreview.approveParams && (
+                  <div className="hp-row hp-muted">
+                    <span>ERC-20 Approval Max Fee</span>
+                    <span className="hp-mono">
+                      {formatNativeWei(feePreview.approveParams.maxFeeWei, fromNetwork.symbol)}
+                      {formatUsd(feePreview.approveParams.maxFeeWei, feePreview.nativeUsdPrice)}
+                    </span>
+                  </div>
+                )}
+                <div className="hp-row hp-muted">
+                  <span>{mode === "bridge" ? "Bridge" : "Swap"} Max Fee</span>
+                  <span className="hp-mono">
+                    {formatNativeWei(feePreview.swapParams.maxFeeWei, fromNetwork.symbol)}
+                    {formatUsd(feePreview.swapParams.maxFeeWei, feePreview.nativeUsdPrice)}
+                  </span>
+                </div>
+                <div className="hp-row" style={{ fontWeight: 700 }}>
+                  <span>Combined Max Network Fee</span>
+                  <span className="hp-mono">
+                    {formatNativeWei(feePreview.combinedMaxFeeWei, fromNetwork.symbol)}
+                    {formatUsd(feePreview.combinedMaxFeeWei, feePreview.nativeUsdPrice)}
+                  </span>
+                </div>
+                <div className="hp-row hp-muted">
+                  <span>Gas Limit / Max Fee Rate</span>
+                  <span className="hp-mono">
+                    {feePreview.swapParams.gas.toLocaleString()} · {formatGwei(feePreview.swapParams.maxFeePerGas)}
+                  </span>
+                </div>
+                {feePreview.swapParams.l1DataFeeNote && (
+                  <div className="hp-muted" style={{ fontSize: "0.69rem" }}>
+                    {feePreview.swapParams.l1DataFeeNote}
+                  </div>
+                )}
+                {feePreview.warnings.map((w, idx) => (
+                  <div key={idx} className="hp-alert" style={{ margin: "4px 0 0", fontSize: "0.71rem" }}>
+                    {w}
+                  </div>
+                ))}
+                {feePreview.blockedViolations.length > 0 && (
+                  <div className="hp-alert error" style={{ margin: "4px 0 0", fontSize: "0.71rem" }}>
+                    <strong>Blocked by EVM Fee Policy:</strong> {feePreview.blockedViolations.join(" ")}
+                  </div>
+                )}
+              </>
             )}
           </div>
-          {(quote.priceImpactPct === undefined || Number(quote.priceImpactPct) > 5) && (
-            <div className="hp-alert error" style={{ marginTop: 10, marginBottom: 0, fontSize: "0.75rem" }}>
+
+          {quote.independentQuote.oracleDivergenceWarning && (
+            <div className="hp-alert" style={{ marginTop: 8, marginBottom: 0, fontSize: "0.73rem" }}>
+              <strong>Oracle Divergence Notice:</strong> {quote.independentQuote.oracleDivergenceWarning}
+            </div>
+          )}
+
+          {quote.hardBlockReason && (
+            <div className="hp-alert error" style={{ marginTop: 8, marginBottom: 0, fontSize: "0.74rem" }}>
+              <strong>Execution Blocked:</strong> {quote.hardBlockReason}
+            </div>
+          )}
+
+          {quote.requiresNoOracleAck && !quote.hardBlockReason && (
+            <div className="hp-alert error" style={{ marginTop: 8, marginBottom: 0, fontSize: "0.74rem" }}>
               <div>
-                {quote.priceImpactPct === undefined ? (
-                  <>
-                    <strong>USD price impact unavailable.</strong> Verify minimum received and router address carefully before signing.
-                  </>
-                ) : (
-                  <>
-                    <strong>High price impact ({quote.priceImpactPct}%).</strong> Verify the route before signing.
-                  </>
-                )}
+                <strong>Independent Oracle Price Unavailable.</strong> You entered a manual minimum
+                of{" "}
+                <span className="hp-mono">
+                  {formatMinReceivedNonZero(
+                    quote.manualMinBaseUnits ?? 0n,
+                    quote.toTokenDecimals,
+                    quote.toTokenSymbol
+                  )}
+                </span>
+                . Verify token addresses and minimum output carefully.
               </div>
               <label style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6, cursor: "pointer" }}>
                 <input
                   type="checkbox"
-                  checked={highImpactConfirmed}
-                  onChange={(e) => setHighImpactConfirmed(e.target.checked)}
+                  checked={noOracleAck}
+                  onChange={(e) => handleToggleAck(setNoOracleAck, e.target.checked)}
                 />
-                I understand and want to proceed anyway
+                I understand no independent price oracle verified this quote and accept the manual minimum
+              </label>
+            </div>
+          )}
+
+          {quote.requiresHighImpactAck && (
+            <div className="hp-alert error" style={{ marginTop: 8, marginBottom: 0, fontSize: "0.74rem" }}>
+              <div>
+                <strong>High Independent Price Impact ({quote.independentPriceImpactPct?.toFixed(2)}% &gt; {SWAP_IMPACT_WARN_PCT}%).</strong>{" "}
+                You may receive significantly less than market value.
+              </div>
+              <label style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={highImpactAck}
+                  onChange={(e) => handleToggleAck(setHighImpactAck, e.target.checked)}
+                />
+                I understand the high price impact and want to proceed
+              </label>
+            </div>
+          )}
+
+          {quote.requiresHighSlippageAck && (
+            <div className="hp-alert error" style={{ marginTop: 8, marginBottom: 0, fontSize: "0.74rem" }}>
+              <div>
+                <strong>High Slippage Tolerance ({quote.slippagePct}% &gt; {SWAP_SLIPPAGE_NORMAL_MAX_PCT}%).</strong>{" "}
+                Your trade is exposed to MEV sandwich attacks up to {quote.slippagePct}%.
+              </div>
+              <label style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={highSlippageAck}
+                  onChange={(e) => handleToggleAck(setHighSlippageAck, e.target.checked)}
+                />
+                I explicitly authorize high slippage ({quote.slippagePct}%) for this exact transaction
               </label>
             </div>
           )}
@@ -683,20 +1157,16 @@ export const SwapBridgePanel: React.FC<SwapBridgePanelProps> = ({
       )}
 
       {!quote ? (
-        <button className="hp-btn-primary" onClick={handleGetQuote} disabled={quoting}>
+        <button className="hp-btn-primary" onClick={handleGetQuote} disabled={quoting || !slippageValid}>
           <RefreshCw size={16} />
-          {quoting ? "Fetching Live Aggregator Quote..." : `Get ${mode === "swap" ? "Swap" : "Bridge"} Quote`}
+          {quoting ? "Fetching Quote & Independent Oracles..." : `Get ${mode === "swap" ? "Swap" : "Bridge"} Quote`}
         </button>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <button
             className="hp-btn-primary"
             onClick={handleExecute}
-            disabled={
-              executing ||
-              ((quote.priceImpactPct === undefined || Number(quote.priceImpactPct) > 5) &&
-                !highImpactConfirmed)
-            }
+            disabled={executing || quoteBlockedForSign}
           >
             {executing
               ? "Signing & Broadcasting..."

@@ -14,8 +14,16 @@ import {
   verifyNoteMerklePath,
   type FinalityCertificateJson,
 } from "libfortitude";
+import { encodeAbiParameters, type Hex } from "viem";
 import { bytesToHex, hexToBytes } from "../crypto/bip";
-import { encodeErc20Allowance, encodeErc20BalanceOf } from "../crypto/evm";
+import {
+  decodeErc20DecimalsResult,
+  decodeErc20SymbolResult,
+  encodeErc20Allowance,
+  encodeErc20BalanceOf,
+  encodeErc20Decimals,
+  encodeErc20Symbol,
+} from "../crypto/evm";
 import {
   buildFortShieldedTransfer,
   decodeFip4String,
@@ -25,6 +33,7 @@ import {
   encodeFrc20BalanceOfTag40,
   encodeFrc20IconUrl,
   ensureFortZkReady,
+  fip4Selector,
   FORT_SHIELDED_TRANSFER_FEE,
   getFortShieldedAddressString,
   getFortShieldedContractTag,
@@ -38,6 +47,13 @@ import {
   type ShieldedPaymentAddress,
   type ShieldedTxEnvelope,
 } from "../crypto/fortitude";
+import {
+  getEffectiveEvmFeeCap,
+  validateEvmFeeParams,
+  type EvmChainFeeCapOverride,
+  type EvmFeeCheckResult,
+  type EvmTxCategory,
+} from "./evmFeePolicy";
 import type { NetworkConfig } from "./networks";
 import { syncFrc34AccountState } from "./frc34";
 import {
@@ -121,6 +137,57 @@ export async function evmRpcCall<T = any>(
   return data.result as T;
 }
 
+export async function evmRpcBatchCall<T = any>(
+  network: NetworkConfig,
+  calls: Array<{ method: string; params?: unknown[] }>
+): Promise<Array<T | null>> {
+  if (calls.length === 0) return [];
+  const startId = rpcIdCounter;
+  rpcIdCounter += calls.length;
+  const payload = calls.map((c, idx) => ({
+    jsonrpc: "2.0",
+    id: startId + idx,
+    method: c.method,
+    params: c.params ?? [],
+  }));
+  const res = await fetch("/api/rpc", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      chainId: network.chainId,
+      rpcUrl: network.rpcUrl,
+      payload,
+    }),
+  });
+  const text = await res.text();
+  let data: any;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(sanitizeHttpError(`${network.shortName} RPC`, res.status, text));
+  }
+  if (!res.ok) {
+    throw new Error(data?.error || data?.message || `${network.shortName} RPC HTTP ${res.status}`);
+  }
+  if (!Array.isArray(data)) {
+    if (data?.error) {
+      throw new Error(data.error.message || JSON.stringify(data.error));
+    }
+    throw new Error(`${network.shortName} RPC batch did not return an array.`);
+  }
+  const byId = new Map<number, any>();
+  for (const item of data) {
+    if (item && typeof item === "object" && typeof item.id === "number") {
+      byId.set(item.id, item);
+    }
+  }
+  return calls.map((_, idx) => {
+    const item = byId.get(startId + idx);
+    if (!item || item.error) return null;
+    return (item.result ?? null) as T | null;
+  });
+}
+
 export async function getEvmNativeBalance(
   network: NetworkConfig,
   address: `0x${string}`
@@ -158,50 +225,402 @@ export async function getErc20Allowance(
   return BigInt(res);
 }
 
-export async function getEvmTxParams(
-  network: NetworkConfig,
-  from: `0x${string}`,
-  tx: { to?: `0x${string}`; value?: bigint; data?: `0x${string}` }
-): Promise<{
+export interface EvmTxParamsResult {
   nonce: number;
   gas: bigint;
   gasEstimated: boolean;
+  simulationReverted: boolean;
+  revertReason?: string;
+  feeType: "eip1559" | "legacy";
+  baseFeePerGas?: bigint;
+  gasPrice?: bigint;
   maxFeePerGas: bigint;
   maxPriorityFeePerGas: bigint;
-}> {
-  const [nonceHex, gasPriceHex] = await Promise.all([
-    evmRpcCall<string>(network, "eth_getTransactionCount", [from, "pending"]),
-    evmRpcCall<string>(network, "eth_gasPrice", []),
-  ]);
-  const nonce = Number(BigInt(nonceHex || "0x0"));
-  const basePrice = BigInt(gasPriceHex || "0x3b9aca00");
-  let gas = 21_000n;
-  let gasEstimated = false;
+  estimatedFeeWei: bigint;
+  maxFeeWei: bigint;
+  l1DataFeeWei: bigint;
+  l1DataFeeNote?: string;
+  feeCheck: EvmFeeCheckResult;
+}
+
+export interface GetEvmTxParamsOptions {
+  txType?: EvmTxCategory;
+  transferValueWei?: bigint;
+  gasOverride?: bigint;
+  overrides?: Record<number, EvmChainFeeCapOverride> | null;
+  allowOverride?: boolean;
+  /** Default `true`: blocks immediately by throwing when fees exceed `evmFeePolicy` caps. Set `false` ONLY for pre-sign UI preview rendering so the UI can display exact cap violations while keeping signing disabled. */
+  throwOnCapExceeded?: boolean;
+  /** Default `false`: when `true`, skips throwing on `eth_estimateGas` failure (still surfaces `simulationReverted: true` + `revertReason`). */
+  allowRevertFallback?: boolean;
+}
+
+const OP_STACK_GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000f" as const;
+const OP_GET_L1_FEE_SELECTOR = "0x49948e0e";
+
+function parseRpcBigIntStrict(raw: unknown, label: string): bigint {
+  if (typeof raw !== "string" && typeof raw !== "number" && typeof raw !== "bigint") {
+    throw new Error(`Malformed RPC ${label}: ${String(raw)}`);
+  }
+  const s = String(raw).trim();
+  if (!s || s === "0x" || s === "0X") return 0n;
+  if (!/^0x[0-9a-fA-F]+$/.test(s) && !/^\d+$/.test(s)) {
+    throw new Error(`Malformed RPC ${label}: ${s}`);
+  }
+  return BigInt(s);
+}
+
+async function estimateOpStackL1DataFee(
+  network: NetworkConfig,
+  tx: { to?: `0x${string}`; value?: bigint; data?: `0x${string}` }
+): Promise<{ l1DataFeeWei: bigint; l1DataFeeNote: string }> {
   try {
-    const estHex = await evmRpcCall<string>(network, "eth_estimateGas", [
-      {
-        from,
-        to: tx.to,
-        value: tx.value ? `0x${tx.value.toString(16)}` : undefined,
-        data: tx.data && tx.data !== "0x" ? tx.data : undefined,
-      },
+    // Approximate unsigned tx byte payload for GasPriceOracle.getL1Fee(bytes):
+    // 110 bytes fixed RLP/signature header overhead + calldata bytes.
+    const cleanData = (tx.data && tx.data !== "0x" ? tx.data : "0x").replace(/^0x/i, "");
+    const approxHex = `0x${"f8".repeat(110)}${cleanData}` as Hex;
+    const encodedArgs = encodeAbiParameters([{ type: "bytes" }], [approxHex]).slice(2);
+    const resHex = await evmRpcCall<string>(network, "eth_call", [
+      { to: OP_STACK_GAS_PRICE_ORACLE, data: `${OP_GET_L1_FEE_SELECTOR}${encodedArgs}` },
+      "latest",
     ]);
-    gas = (BigInt(estHex) * 125n) / 100n; // +25% safety margin
-    gasEstimated = true;
+    const fee = parseRpcBigIntStrict(resHex, "getL1Fee");
+    if (fee > 0n) {
+      return {
+        l1DataFeeWei: fee,
+        l1DataFeeNote: "Includes estimated OP-Stack L1 data posting fee.",
+      };
+    }
   } catch {
-    gas = tx.data && tx.data !== "0x" ? 180_000n : 21_000n;
-    gasEstimated = false;
+    // Fall back to explicit exclusion disclosure when oracle call unavailable
+  }
+  return {
+    l1DataFeeWei: 0n,
+    l1DataFeeNote: "Excludes OP-Stack L1 data posting fee (actual L1 blob fee may add a small charge).",
+  };
+}
+
+export async function getEvmTxParams(
+  network: NetworkConfig,
+  from: `0x${string}`,
+  tx: { to?: `0x${string}`; value?: bigint; data?: `0x${string}` },
+  options: GetEvmTxParamsOptions = {}
+): Promise<EvmTxParamsResult> {
+  const txType: EvmTxCategory =
+    options.txType ??
+    (tx.data && tx.data !== "0x" ? "wc_contract_call" : "native_transfer");
+  const { cap } = getEffectiveEvmFeeCap(
+    network.chainId,
+    options.overrides,
+    options.allowOverride ?? true
+  );
+
+  const [nonceHex, latestBlock, gasPriceHex] = await Promise.all([
+    evmRpcCall<string>(network, "eth_getTransactionCount", [from, "pending"]),
+    evmRpcCall<{ baseFeePerGas?: string | null } | null>(network, "eth_getBlockByNumber", [
+      "latest",
+      false,
+    ]).catch(() => null),
+    evmRpcCall<string>(network, "eth_gasPrice", []).catch(() => null),
+  ]);
+
+  const nonceBi = parseRpcBigIntStrict(nonceHex ?? "0x0", "nonce");
+  if (nonceBi < 0n || nonceBi > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error(`Invalid EVM account nonce: ${nonceBi.toString()}`);
+  }
+  const nonce = Number(nonceBi);
+
+  let gas = options.gasOverride ?? 21_000n;
+  let gasEstimated = false;
+  let simulationReverted = false;
+  let revertReason: string | undefined;
+
+  if (options.gasOverride !== undefined) {
+    gas = options.gasOverride;
+    gasEstimated = true;
+  } else {
+    try {
+      const estHex = await evmRpcCall<string>(network, "eth_estimateGas", [
+        {
+          from,
+          to: tx.to,
+          value: tx.value ? `0x${tx.value.toString(16)}` : undefined,
+          data: tx.data && tx.data !== "0x" ? tx.data : undefined,
+        },
+      ]);
+      const est = parseRpcBigIntStrict(estHex, "eth_estimateGas");
+      if (est <= 0n) throw new Error("RPC returned zero gas estimate.");
+      gas = (est * 125n) / 100n; // +25% safety margin
+      gasEstimated = true;
+    } catch (estErr: any) {
+      simulationReverted = true;
+      revertReason = estErr instanceof Error ? estErr.message : String(estErr || "eth_estimateGas reverted");
+      // F6: Fail closed by default when `eth_estimateGas` reverts; only UI previews pass `allowRevertFallback: true`.
+      if (!(options.allowRevertFallback ?? false)) {
+        throw new Error(`Transaction simulation reverted: ${revertReason}`);
+      }
+      gas = tx.data && tx.data !== "0x" ? 180_000n : 21_000n;
+      gasEstimated = false;
+    }
   }
 
-  let priority = 1_000_000_000n;
-  try {
-    const prioHex = await evmRpcCall<string>(network, "eth_maxPriorityFeePerGas", []);
-    if (prioHex) priority = BigInt(prioHex);
-  } catch {
-    priority = basePrice / 10n > 0n ? basePrice / 10n : 1_000_000_000n;
+  const rawBaseFee =
+    latestBlock && typeof latestBlock === "object" && latestBlock.baseFeePerGas
+      ? parseRpcBigIntStrict(latestBlock.baseFeePerGas, "baseFeePerGas")
+      : 0n;
+
+  let feeType: "eip1559" | "legacy";
+  let baseFeePerGas: bigint | undefined;
+  let gasPrice: bigint | undefined;
+  let maxFeePerGas: bigint;
+  let maxPriorityFeePerGas: bigint;
+  let estimatedFeePerGas: bigint;
+
+  if (rawBaseFee > 0n && !cap?.supportsLegacyFallback) {
+    feeType = "eip1559";
+    baseFeePerGas = rawBaseFee;
+    const defaultPrio = cap?.defaultPriorityFeePerGasWei ?? 1_000_000_000n;
+    let priority = defaultPrio;
+    try {
+      const prioHex = await evmRpcCall<string>(network, "eth_maxPriorityFeePerGas", []);
+      const parsedPrio = parseRpcBigIntStrict(prioHex, "eth_maxPriorityFeePerGas");
+      if (parsedPrio > 0n) priority = parsedPrio;
+    } catch {
+      priority = defaultPrio;
+    }
+    // Enforce Polygon PoS minimum tip floor (25-30 gwei) so txs aren't dropped by validators
+    if ((network.chainId === 137 || network.chainId === 80002) && priority < 25_000_000_000n) {
+      priority = 30_000_000_000n;
+    }
+    maxPriorityFeePerGas = priority;
+    maxFeePerGas = 2n * rawBaseFee + priority;
+    estimatedFeePerGas = rawBaseFee + priority;
+  } else if (cap?.supportsLegacyFallback && rawBaseFee === 0n) {
+    // BSC / BSC Testnet legacy Type-0 gasPrice path when baseFeePerGas is 0 or absent
+    feeType = "legacy";
+    const gp = gasPriceHex ? parseRpcBigIntStrict(gasPriceHex, "eth_gasPrice") : 0n;
+    if (gp <= 0n) {
+      throw new Error(`${network.shortName} RPC returned zero or unavailable gasPrice.`);
+    }
+    gasPrice = gp;
+    maxFeePerGas = gp;
+    maxPriorityFeePerGas = 0n;
+    estimatedFeePerGas = gp;
+  } else if (rawBaseFee > 0n) {
+    // BSC or other chain reporting non-zero baseFeePerGas: use EIP-1559 cleanly
+    feeType = "eip1559";
+    baseFeePerGas = rawBaseFee;
+    const defaultPrio = cap?.defaultPriorityFeePerGasWei ?? 1_000_000_000n;
+    let priority = defaultPrio;
+    try {
+      const prioHex = await evmRpcCall<string>(network, "eth_maxPriorityFeePerGas", []);
+      const parsedPrio = parseRpcBigIntStrict(prioHex, "eth_maxPriorityFeePerGas");
+      if (parsedPrio > 0n) priority = parsedPrio;
+    } catch {
+      priority = defaultPrio;
+    }
+    maxPriorityFeePerGas = priority;
+    maxFeePerGas = 2n * rawBaseFee + priority;
+    estimatedFeePerGas = rawBaseFee + priority;
+  } else {
+    // Fallback when eth_getBlockByNumber omitted baseFeePerGas: use gasPrice
+    const gp = gasPriceHex ? parseRpcBigIntStrict(gasPriceHex, "eth_gasPrice") : 0n;
+    if (gp <= 0n) {
+      throw new Error(`${network.shortName} RPC returned zero or unavailable gas price.`);
+    }
+    if (cap?.supportsLegacyFallback) {
+      feeType = "legacy";
+      gasPrice = gp;
+      maxFeePerGas = gp;
+      maxPriorityFeePerGas = 0n;
+      estimatedFeePerGas = gp;
+    } else {
+      feeType = "eip1559";
+      const defaultPrio = cap?.defaultPriorityFeePerGasWei ?? 1_000_000_000n;
+      let priority = defaultPrio;
+      try {
+        const prioHex = await evmRpcCall<string>(network, "eth_maxPriorityFeePerGas", []);
+        const parsedPrio = parseRpcBigIntStrict(prioHex, "eth_maxPriorityFeePerGas");
+        if (parsedPrio > 0n) priority = parsedPrio;
+      } catch {
+        priority = gp / 10n > 0n ? gp / 10n : defaultPrio;
+      }
+      // F7: Enforce Polygon PoS minimum tip floor (25 -> 30 gwei) in fallback EIP-1559 branch too
+      if ((network.chainId === 137 || network.chainId === 80002) && priority < 25_000_000_000n) {
+        priority = 30_000_000_000n;
+      }
+      maxPriorityFeePerGas = priority;
+      maxFeePerGas = (gp * 135n) / 100n + priority;
+      estimatedFeePerGas = gp;
+    }
   }
-  const maxFeePerGas = (basePrice * 135n) / 100n + priority;
-  return { nonce, gas, gasEstimated, maxFeePerGas, maxPriorityFeePerGas: priority };
+
+  let l1DataFeeWei = 0n;
+  let l1DataFeeNote: string | undefined;
+  if (cap?.isOpStack) {
+    const l1 = await estimateOpStackL1DataFee(network, tx);
+    l1DataFeeWei = l1.l1DataFeeWei;
+    l1DataFeeNote = l1.l1DataFeeNote;
+  }
+
+  const feeCheck = validateEvmFeeParams({
+    chainId: network.chainId,
+    txType,
+    gas,
+    feeType,
+    maxFeePerGas: feeType === "eip1559" ? maxFeePerGas : undefined,
+    maxPriorityFeePerGas: feeType === "eip1559" ? maxPriorityFeePerGas : undefined,
+    gasPrice: feeType === "legacy" ? gasPrice : undefined,
+    estimatedFeePerGas,
+    l1DataFeeWei,
+    l1DataFeeNote,
+    transferValueWei: options.transferValueWei,
+    overrides: options.overrides,
+    allowOverride: options.allowOverride ?? true,
+  });
+
+  if (!feeCheck.ok && (options.throwOnCapExceeded ?? true)) {
+    throw new Error(`Security block (EVM fee policy): ${feeCheck.violations.join(" ")}`);
+  }
+
+  return {
+    nonce,
+    gas,
+    gasEstimated,
+    simulationReverted,
+    revertReason,
+    feeType,
+    baseFeePerGas,
+    gasPrice,
+    maxFeePerGas,
+    maxPriorityFeePerGas,
+    estimatedFeeWei: feeCheck.estimatedFeeWei,
+    maxFeeWei: feeCheck.maxFeeWei,
+    l1DataFeeWei,
+    l1DataFeeNote,
+    feeCheck,
+  };
+}
+
+/**
+ * Live on-chain ERC-20 `decimals()` & `symbol()` verification (prevents MCP `decimals` spoofing).
+ */
+export async function fetchLiveErc20Metadata(
+  network: NetworkConfig,
+  tokenAddress: `0x${string}`
+): Promise<{ decimals: number; symbol: string }> {
+  const [decHex, symHex] = await Promise.all([
+    evmRpcCall<string>(network, "eth_call", [
+      { to: tokenAddress, data: encodeErc20Decimals() },
+      "latest",
+    ]),
+    evmRpcCall<string>(network, "eth_call", [
+      { to: tokenAddress, data: encodeErc20Symbol() },
+      "latest",
+    ]).catch(() => "0x"),
+  ]);
+  if (!decHex || decHex === "0x") {
+    throw new Error(`Live on-chain decimals() call returned empty data for ${tokenAddress}.`);
+  }
+  const decimals = decodeErc20DecimalsResult(decHex);
+  const symbol = symHex ? decodeErc20SymbolResult(symHex) : "";
+  return { decimals, symbol };
+}
+
+const FRC20_SEL_DECIMALS_HEX = bytesToHex(fip4Selector("decimals()"));
+const FRC20_SEL_SYMBOL_HEX = bytesToHex(fip4Selector("symbol()"));
+
+/**
+ * Live on-chain FRC-20 `decimals()` & `symbol()` verification via `/api/fortitude` `/call`.
+ */
+export async function fetchLiveFrc20Metadata(
+  network: NetworkConfig,
+  contractAddress: string
+): Promise<{ decimals: number; symbol: string }> {
+  const [decRes, symRes] = await Promise.all([
+    fortitudeApi<{ output_hex?: string }>(network, "/call", {
+      method: "POST",
+      body: { to: contractAddress, data_hex: FRC20_SEL_DECIMALS_HEX },
+    }),
+    fortitudeApi<{ output_hex?: string }>(network, "/call", {
+      method: "POST",
+      body: { to: contractAddress, data_hex: FRC20_SEL_SYMBOL_HEX },
+    }).catch(() => ({ output_hex: undefined })),
+  ]);
+  if (!decRes?.output_hex) {
+    throw new Error(`Live on-chain FRC-20 decimals() returned empty output for ${contractAddress}.`);
+  }
+  const decBytes = hexToBytes(decRes.output_hex);
+  if (decBytes.length === 0) {
+    throw new Error(`Live on-chain FRC-20 decimals() returned 0 bytes for ${contractAddress}.`);
+  }
+  // Support u8 (1 byte), u64 LE (8 bytes), or u256 LE (32 bytes)
+  const decVal =
+    decBytes.length === 1
+      ? BigInt(decBytes[0])
+      : decBytes.length >= 32
+        ? decodeU256Le(decBytes.slice(0, 32))
+        : decBytes.reduceRight((acc, b) => (acc << 8n) | BigInt(b), 0n);
+  if (decVal < 0n || decVal > 36n) {
+    throw new Error(`Live on-chain FRC-20 decimals() out of safe range (0..36): ${decVal.toString()}.`);
+  }
+  let symbol = "";
+  if (symRes?.output_hex) {
+    try {
+      symbol = decodeFip4String(hexToBytes(symRes.output_hex)).trim().slice(0, 32);
+    } catch {
+      symbol = "";
+    }
+  }
+  return { decimals: Number(decVal), symbol };
+}
+
+export interface VerifiedMcpTokenMetadata {
+  decimals: number;
+  symbol: string;
+  symbolMismatchWarning?: string;
+}
+
+/**
+ * Queries live on-chain `decimals()` & `symbol()` for any MCP ERC-20 or FRC-20 `send` and
+ * FAILS CLOSED if the live query fails or if the agent-supplied `claimedDecimals` disagrees
+ * with the live on-chain `decimals()`.
+ */
+export async function verifyMcpTokenSendMetadata(args: {
+  network: NetworkConfig;
+  tokenAddress: string;
+  claimedDecimals?: unknown;
+  claimedSymbol?: string;
+}): Promise<VerifiedMcpTokenMetadata> {
+  const cleanAddr = args.tokenAddress.trim();
+  const live =
+    args.network.kind === "evm"
+      ? await fetchLiveErc20Metadata(args.network, cleanAddr as `0x${string}`)
+      : await fetchLiveFrc20Metadata(args.network, cleanAddr);
+
+  if (args.claimedDecimals !== undefined && args.claimedDecimals !== null) {
+    if (
+      typeof args.claimedDecimals !== "number" ||
+      !Number.isInteger(args.claimedDecimals) ||
+      args.claimedDecimals !== live.decimals
+    ) {
+      throw new Error(
+        `Security block: agent-supplied token decimals (${String(args.claimedDecimals)}) disagrees with live on-chain decimals() (${live.decimals}) for ${cleanAddr}.`
+      );
+    }
+  }
+
+  let symbolMismatchWarning: string | undefined;
+  const claimedSym = (args.claimedSymbol || "").trim();
+  if (claimedSym && live.symbol && claimedSym.toLowerCase() !== live.symbol.toLowerCase()) {
+    symbolMismatchWarning = `Agent claimed symbol "${claimedSym}", but live on-chain symbol() is "${live.symbol}".`;
+  }
+
+  return {
+    decimals: live.decimals,
+    symbol: live.symbol || claimedSym || (args.network.kind === "fortitude" ? "FRC-20" : "ERC-20"),
+    symbolMismatchWarning,
+  };
 }
 
 export async function broadcastEvmRawTx(

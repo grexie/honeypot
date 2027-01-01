@@ -132,6 +132,7 @@ export interface WriteSessionGrant {
 export interface WriteCallRequest {
   writeSessionId: string;
   contractAddress: string;
+  chainId?: number;
   methodSignature: string;
   selectorHex: string;
   calldataHex: string;
@@ -573,16 +574,93 @@ const RISKY_WRITE_METHOD_NAMES = new Set([
   "transferadmin",
   "acceptadmin",
   "transfergrantauthority",
+  "scheduletransfergrantauthority",
+  "acceptgrantauthority",
+  "renouncegrantauthority",
+  "enablepermissionlessdaomode",
+  "proposegovaction",
+  "govupdatereputation",
+  "setgovernanceparams",
+  "executegovernanceparams",
+  "setpoolquarterlycap",
+  "setreputation",
   "slashvalidatorstanding",
   "setmoderator",
+  "schedulesetmoderator",
+  "scheduleunblacklist",
   "setproposalblacklist",
+  "setdisplayaddrproposalblacklist",
+  "vetoproposal",
+  "authorityvetoproposal",
+  "authorityvetobootstrapaction",
+  "schedulebootstrapaction",
+  "cancelbootstrapaction",
+  "executebootstrapaction",
+  "authorityawardgrant",
+  "revokegrant",
+  "voterevokegrant",
+  "reclaimexpiredgrant",
+  "bridgepool4tol1",
+  "schedulebridgepool4tol1",
+  "recordsponsoredusage",
+  "schedulesetaliasregistry",
+  "issueandwithdraw",
+  "issuetorecipient",
+  "cancelunclaimedissuance",
+  "redeemlpposition",
+  "initgenesis",
+  "initrecoverytags",
+  "proposeauthoritychange",
+  "proposeemergencyrotation",
+  "executeauthoritychange",
+  "cancelauthoritychange",
+  "verifyandrecordrecoverycancel",
+  "proposeauthoritychangebytag",
+  "proposeemergencyrotationbytag",
+  "approveauthoritychangebytag",
+  "cancelauthoritychangebytag",
+  "authorizeexternalcancelbytag",
+  "consumeexternalcancelbytag",
+  "initproxycore",
+  "importpremainnetanchors",
+  "finalizepremainnetimport",
+  "schedulepayout",
+  "withdrawpending",
+  "authorizebatch",
+  "cancelpayout",
+  "publishpayout",
+  "scheduletip",
+  "withdrawpendingtip",
+  "authorizetipbatch",
+  "canceltip",
+  "schedulerewardtable",
+  "revokerewardtable",
+  "executerewardtable",
+  "scheduleupgrade",
+  "revokeupgrade",
+  "executeupgrade",
+  "schedulebackendkeyrotation",
+  "cancelbackendkeyrotation",
+  "executebackendkeyrotation",
+  "closepremainnetreport",
+  "proposebountytopup",
   "proposeownership",
+  "rotate",
+  "revoke",
+  "rotatesigned",
+  "revokesigned",
+  "rotateownerpk",
+  "claimcallertagownership",
+  "addbeneficiariesbatch",
   "removebeneficiary",
   "setadmin",
   "setowner",
   "setoperator",
   "setminter",
   "setverifier",
+  "setimplementation",
+  "freeze",
+  "freezeimplementation",
   "upgrade",
   "upgradeto",
   "upgradetoandcall",
@@ -695,7 +773,10 @@ export function isBridgeSessionValidForAccount(
  *   approvals, unexpected trailing bytes, and risky/privileged selectors for clear-signing warnings.
  * - Strictly parses `attachedFortBaseUnits` as a decimal u128 integer string.
  */
-export function assembleAndValidateWriteCall(req: WriteCallRequest): ValidatedWriteCall {
+export function assembleAndValidateWriteCall(
+  req: WriteCallRequest,
+  opts?: { chainId?: number }
+): ValidatedWriteCall {
   const contractAddress = String(req.contractAddress || "").trim();
   if (!isValidFortAddress(contractAddress)) {
     throw new Error("Invalid contractAddress (expected Bech32m fort1...).");
@@ -738,7 +819,11 @@ export function assembleAndValidateWriteCall(req: WriteCallRequest): ValidatedWr
 
   const fullCalldataHex = selHex + argsHex;
   const fullCalldataBytes = hexToBytes(fullCalldataHex);
-  const decodedFrc20 = decodeFrc20Calldata(fullCalldataBytes);
+  const decodeChainId = opts?.chainId ?? req.chainId;
+  const decodedFrc20 = decodeFrc20Calldata(fullCalldataBytes, {
+    chainId: decodeChainId,
+    contractAddress,
+  });
   const riskWarnings: string[] = [];
   let isHighRisk = false;
 
@@ -756,6 +841,17 @@ export function assembleAndValidateWriteCall(req: WriteCallRequest): ValidatedWr
   } else if (decodedFrc20?.isHighRisk && decodedFrc20.riskMessage) {
     isHighRisk = true;
     riskWarnings.push(decodedFrc20.riskMessage);
+  }
+
+  // F10: Always surface invalid tag40 CRC checksum warnings independently of approve()/isUnlimited!
+  if (decodedFrc20?.tag40ChecksumValid === false) {
+    isHighRisk = true;
+    const checksumMsg =
+      decodedFrc20.riskMessage ||
+      "HIGH RISK: Decoded tag40 failed CRC checksum verification (malformed or spoofed recipient/spender).";
+    if (!riskWarnings.includes(checksumMsg)) {
+      riskWarnings.push(checksumMsg);
+    }
   }
 
   if (decodedFrc20 && decodedFrc20.trailingBytes > 0) {

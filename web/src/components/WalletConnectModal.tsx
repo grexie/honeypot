@@ -1,12 +1,30 @@
 import React, { useEffect, useState } from "react";
 import { AlertTriangle, Check, ExternalLink, Link2, Lock, ShieldCheck, Trash2, X } from "lucide-react";
 import { bytesToHex, hexToBytes, type DerivedWalletAccount } from "../crypto/bip";
-import { formatTokenBalance } from "../crypto/evm";
+import { formatTokenBalance, isValidEvmAddress } from "../crypto/evm";
 import {
   getFortShieldedContractTag40,
   type DerivedContractTag40,
 } from "../crypto/fortitude";
-import { decodeEvmCalldata, decodeFrc20Calldata } from "../services/calldataDecoders";
+import {
+  decodeEvmCalldata,
+  decodeFrc20Calldata,
+  inspectTypedDataRequest,
+  parseEvmHexQuantity,
+} from "../services/calldataDecoders";
+import {
+  assertDisclosureVerifiedForSigning,
+  verifyGithubRationaleDisclosure,
+  type RationaleVerificationResult,
+} from "../services/githubRationale";
+import { RationaleVerificationCard } from "./RationaleVerificationCard";
+import {
+  EVM_GAS_LIMIT_CAPS,
+  formatGwei,
+  formatNativeWei,
+  type EvmFeeConfirmation,
+} from "../services/evmFeePolicy";
+import { fetchSpotUsdPrices, getEvmTxParams, type EvmTxParamsResult } from "../services/rpc";
 import {
   tryParseScopedPermitRequest,
   tryParseShieldedL2ActionRequest,
@@ -451,50 +469,10 @@ interface WcRequestModalProps {
     consentedBalanceKeys?: string[];
     normalizedAction?: NormalizedActionRequest;
     normalizedPermit?: NormalizedScopedPermitRequest;
+    evmFeeConfirmation?: EvmFeeConfirmation;
+    evmRevertAck?: boolean;
   }) => Promise<void>;
   onReject: () => Promise<void>;
-}
-
-interface DecodedTypedDataSummary {
-  primaryType: string;
-  domainName?: string;
-  verifyingContract?: string;
-  domainChainId?: string;
-  missingChainId: boolean;
-  isPermit: boolean;
-  spender?: string;
-  amount?: string;
-  deadline?: string;
-}
-
-function inspectTypedDataRequest(params: unknown[]): DecodedTypedDataSummary | null {
-  try {
-    const rawTyped = params[1] ?? params[0];
-    const parsed = typeof rawTyped === "string" ? JSON.parse(rawTyped) : rawTyped;
-    if (!parsed || typeof parsed !== "object") return null;
-    const domain = (parsed.domain ?? {}) as Record<string, unknown>;
-    const msg = (parsed.message ?? {}) as Record<string, unknown>;
-    const primaryType = String(parsed.primaryType ?? "Unknown");
-    const missingChainId = domain.chainId === undefined || domain.chainId === null || domain.chainId === "";
-    const permitType = /permit/i.test(primaryType) || (typeof msg.spender === "string" && (msg.value !== undefined || msg.amount !== undefined || msg.details !== undefined));
-    const details = (msg.details && typeof msg.details === "object" ? msg.details : null) as Record<string, unknown> | null;
-    const spender = typeof msg.spender === "string" ? msg.spender : typeof details?.spender === "string" ? details.spender : undefined;
-    const amtRaw = msg.value ?? msg.amount ?? details?.amount;
-    const deadlineRaw = msg.deadline ?? msg.sigDeadline ?? details?.expiration;
-    return {
-      primaryType,
-      domainName: typeof domain.name === "string" ? domain.name : undefined,
-      verifyingContract: typeof domain.verifyingContract === "string" ? domain.verifyingContract : undefined,
-      domainChainId: missingChainId ? undefined : String(domain.chainId),
-      missingChainId,
-      isPermit: permitType,
-      spender,
-      amount: amtRaw !== undefined ? String(amtRaw) : undefined,
-      deadline: deadlineRaw !== undefined ? String(deadlineRaw) : undefined,
-    };
-  } catch {
-    return null;
-  }
 }
 
 function decodePersonalSignPreview(raw: unknown): string | null {
@@ -523,6 +501,13 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
 }) => {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [typedDataRiskAck, setTypedDataRiskAck] = useState(false);
+  const [evmRevertAck, setEvmRevertAck] = useState(false);
+  const [evmFeePreview, setEvmFeePreview] = useState<EvmTxParamsResult | null>(null);
+  const [evmFeeLoading, setEvmFeeLoading] = useState(false);
+  const [evmFeeErr, setEvmFeeErr] = useState<string | null>(null);
+  const [evmNativeUsdPrice, setEvmNativeUsdPrice] = useState<number | undefined>(undefined);
+  const [evmFeeRefreshTick, setEvmFeeRefreshTick] = useState(0);
 
   const isFortSignTx = request.method === "fort_signTransaction";
   const isFortGetTag40 =
@@ -640,24 +625,121 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
       ? allNetworks.find((n) => n.kind === "evm" && n.caip2 === request.chainId)
       : undefined;
   let evmValueFormatted: string | null = null;
+  let evmValueWei: bigint | null = null;
   let evmGasDisplay: string | null = null;
+  let evmTxInvalidReason: string | null = null;
+  let evmIsContractCreation = false;
   if (evmTxObj) {
-    try {
-      const wei = evmTxObj.value ? BigInt(String(evmTxObj.value)) : 0n;
-      evmValueFormatted = `${formatTokenBalance(wei, 18, 6)} ${evmNet?.symbol ?? "ETH"}`;
-    } catch {
-      evmValueFormatted = String(evmTxObj.value ?? "0");
+    const rawTo = evmTxObj.to;
+    if (rawTo === undefined || rawTo === null || String(rawTo).trim() === "") {
+      evmIsContractCreation = true;
+    } else if (typeof rawTo !== "string" || !isValidEvmAddress(rawTo)) {
+      evmTxInvalidReason = `Invalid EVM recipient address (${String(rawTo)}).`;
     }
-    if (evmTxObj.gas !== undefined && evmTxObj.gas !== null) {
+    try {
+      evmValueWei = parseEvmHexQuantity(evmTxObj.value, "value");
+      evmValueFormatted = `${formatTokenBalance(evmValueWei, 18, 6)} ${evmNet?.symbol ?? "ETH"}`;
+    } catch (e: any) {
+      evmValueFormatted = String(evmTxObj.value ?? "0");
+      evmTxInvalidReason = evmTxInvalidReason || (e?.message ?? "Malformed EVM transaction value.");
+    }
+    if (evmTxObj.gas !== undefined && evmTxObj.gas !== null && String(evmTxObj.gas).trim() !== "") {
       try {
-        evmGasDisplay = BigInt(String(evmTxObj.gas)).toLocaleString();
-      } catch {
+        const g = parseEvmHexQuantity(evmTxObj.gas, "gas");
+        evmGasDisplay = g.toLocaleString();
+        if (g <= 0n || g > EVM_GAS_LIMIT_CAPS.wc_contract_call) {
+          evmTxInvalidReason =
+            evmTxInvalidReason ||
+            `Requested gas limit (${g.toLocaleString()}) exceeds safe ceiling (${EVM_GAS_LIMIT_CAPS.wc_contract_call.toLocaleString()}).`;
+        }
+      } catch (e: any) {
         evmGasDisplay = String(evmTxObj.gas);
+        evmTxInvalidReason = evmTxInvalidReason || (e?.message ?? "Malformed EVM gas limit.");
       }
     }
   }
+
+  // H2 / P1-5: Pre-sign EVM fee preview for WalletConnect `eth_sendTransaction`
+  useEffect(() => {
+    setEvmFeePreview(null);
+    setEvmFeeErr(null);
+    setEvmRevertAck(false);
+    if (!isEvmSendTx || !evmTxObj || !evmNet || !account.evmAddress || evmTxInvalidReason) {
+      return;
+    }
+    let cancelled = false;
+    setEvmFeeLoading(true);
+    void (async () => {
+      try {
+        const to =
+          typeof evmTxObj.to === "string" && evmTxObj.to.trim()
+            ? (evmTxObj.to.trim() as `0x${string}`)
+            : undefined;
+        const val = evmValueWei ?? 0n;
+        const data = (typeof evmTxObj.data === "string" && evmTxObj.data.trim() ? evmTxObj.data.trim() : "0x") as `0x${string}`;
+        const gasOverride =
+          evmTxObj.gas !== undefined && evmTxObj.gas !== null && String(evmTxObj.gas).trim() !== ""
+            ? parseEvmHexQuantity(evmTxObj.gas, "gas")
+            : undefined;
+        const [params, prices] = await Promise.all([
+          getEvmTxParams(
+            evmNet,
+            account.evmAddress!,
+            { to, value: val, data },
+            {
+              txType: "wc_contract_call",
+              gasOverride: gasOverride && gasOverride > 0n ? gasOverride : undefined,
+              transferValueWei: val > 0n ? val : undefined,
+              throwOnCapExceeded: false,
+              allowRevertFallback: true,
+            }
+          ),
+          evmNet.llamaPriceKey
+            ? fetchSpotUsdPrices([evmNet.llamaPriceKey]).catch(() => ({} as Record<string, number>))
+            : Promise.resolve({} as Record<string, number>),
+        ]);
+        if (!cancelled) {
+          setEvmFeePreview(params);
+          setEvmNativeUsdPrice(evmNet.llamaPriceKey ? prices[evmNet.llamaPriceKey] : undefined);
+        }
+      } catch (e: any) {
+        if (!cancelled) setEvmFeeErr(e?.message || "Failed to estimate EVM network fee.");
+      } finally {
+        if (!cancelled) setEvmFeeLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isEvmSendTx, evmTxObj, evmNet, account.evmAddress, evmTxInvalidReason, evmFeeRefreshTick]);
+
   const decodedEvmCall = evmTxObj ? decodeEvmCalldata(evmTxObj.data) : null;
-  const typedDataSummary = isTypedData ? inspectTypedDataRequest(request.params) : null;
+  const typedDataSummary = isTypedData
+    ? inspectTypedDataRequest(request.params, request.chainId)
+    : null;
+  const typedDataBlocked = Boolean(
+    isTypedData &&
+      (!typedDataSummary ||
+        typedDataSummary.missingChainId ||
+        typedDataSummary.invalidChainId ||
+        typedDataSummary.chainIdMismatch ||
+        typedDataSummary.malformedPermit ||
+        typedDataSummary.blockReasons.length > 0)
+  );
+  const typedDataNeedsAck = Boolean(
+    isTypedData &&
+      typedDataSummary &&
+      !typedDataBlocked &&
+      (typedDataSummary.isPermit || typedDataSummary.isHighRisk || typedDataSummary.isUnlimited)
+  );
+  const evmSendBlocked = Boolean(
+    isEvmSendTx &&
+      (Boolean(evmTxInvalidReason) ||
+        evmFeeLoading ||
+        !evmFeePreview ||
+        !evmFeePreview.feeCheck.ok ||
+        (evmFeePreview.simulationReverted && !evmRevertAck))
+  );
   const personalSignText = isPersonalSign ? decodePersonalSignPreview(request.params[0]) : null;
   const reqFortChain = isFortSignTx ? parseFortitudeCaip2(request.chainId) : null;
   const txObj =
@@ -670,6 +752,35 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
         contractAddress: typeof txObj.to === "string" ? txObj.to : undefined,
       })
     : null;
+  const fortDisclosure = decodedFrc20?.disclosure;
+  const fortDisclosureKey = fortDisclosure
+    ? `${fortDisclosure.rationaleUrl}|${fortDisclosure.rationaleHashHex}|${fortDisclosure.malformed ? "1" : "0"}`
+    : "";
+  const [rationaleLoading, setRationaleLoading] = useState(false);
+  const [rationaleResult, setRationaleResult] = useState<RationaleVerificationResult | null>(null);
+  const [rationaleRefreshTick, setRationaleRefreshTick] = useState(0);
+  useEffect(() => {
+    setRationaleResult(null);
+    if (!fortDisclosure) {
+      setRationaleLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setRationaleLoading(true);
+    void verifyGithubRationaleDisclosure(fortDisclosure)
+      .then((res) => {
+        if (!cancelled) setRationaleResult(res);
+      })
+      .finally(() => {
+        if (!cancelled) setRationaleLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fortDisclosureKey, rationaleRefreshTick]);
+  const rationaleBlocked = Boolean(
+    fortDisclosure && (rationaleLoading || !rationaleResult || !rationaleResult.ok)
+  );
   const knownFortSignTarget =
     txObj && typeof txObj.to === "string"
       ? getKnownFortitudeContract(txObj.to, reqFortChain ?? activeNetwork?.chainId)
@@ -761,8 +872,118 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
               <div className="hp-row" style={{ marginBottom: 4 }}>
                 <span className="hp-muted">Gas Limit</span>
                 <span className="hp-mono">
-                  {evmGasDisplay ?? "Auto-estimated (bounded ≤ 30M)"}
+                  {evmGasDisplay ??
+                    (evmFeePreview
+                      ? `${evmFeePreview.gas.toLocaleString()} (bounded ≤ ${EVM_GAS_LIMIT_CAPS.wc_contract_call.toLocaleString()})`
+                      : `Auto-estimated (bounded ≤ ${EVM_GAS_LIMIT_CAPS.wc_contract_call.toLocaleString()})`)}
                 </span>
+              </div>
+              {evmIsContractCreation && (
+                <div className="hp-alert error" style={{ marginTop: 6, marginBottom: 6, fontSize: "0.72rem" }}>
+                  <strong>Contract Creation Transaction (`to` omitted):</strong> This transaction
+                  deploys raw bytecode onto {evmNet?.shortName ?? request.chainId}. Verify you
+                  intended to deploy a contract.
+                </div>
+              )}
+              {evmTxInvalidReason && (
+                <div className="hp-alert error" style={{ marginTop: 6, marginBottom: 6, fontSize: "0.72rem" }}>
+                  <strong>Blocked Invalid Transaction:</strong> {evmTxInvalidReason}
+                </div>
+              )}
+              <div
+                style={{
+                  marginTop: 6,
+                  marginBottom: 6,
+                  padding: "7px 9px",
+                  borderRadius: 6,
+                  background: "var(--bg-surface-soft)",
+                  border: "1px solid var(--border)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 3,
+                }}
+              >
+                <div className="hp-row">
+                  <strong>Pre-Sign Network Fee ({evmNet?.shortName ?? request.chainId})</strong>
+                  <button
+                    type="button"
+                    style={{
+                      background: "none",
+                      border: "none",
+                      color: "var(--honey-bright)",
+                      fontSize: "0.7rem",
+                      cursor: "pointer",
+                      fontWeight: 600,
+                    }}
+                    onClick={() => setEvmFeeRefreshTick((n) => n + 1)}
+                    disabled={evmFeeLoading}
+                  >
+                    {evmFeeLoading ? "Estimating…" : "Refresh"}
+                  </button>
+                </div>
+                {evmFeeErr && <div style={{ color: "#f87171" }}>{evmFeeErr}</div>}
+                {evmFeePreview && (() => {
+                  const sym = evmNet?.symbol ?? "ETH";
+                  const fmtUsd = (w: bigint) => {
+                    if (!evmNativeUsdPrice || evmNativeUsdPrice <= 0) return "";
+                    const u = (Number(w) / 1e18) * evmNativeUsdPrice;
+                    return u < 0.01 && w > 0n ? " (<$0.01)" : ` (~$${u.toFixed(2)})`;
+                  };
+                  return (
+                    <>
+                      <div className="hp-row hp-muted">
+                        <span>Estimated Fee</span>
+                        <span className="hp-mono">
+                          {formatNativeWei(evmFeePreview.estimatedFeeWei, sym)}
+                          {fmtUsd(evmFeePreview.estimatedFeeWei)}
+                        </span>
+                      </div>
+                      <div className="hp-row">
+                        <span className="hp-muted">Max Fee</span>
+                        <span className="hp-mono" style={{ fontWeight: 700 }}>
+                          {formatNativeWei(evmFeePreview.maxFeeWei, sym)}
+                          {fmtUsd(evmFeePreview.maxFeeWei)}
+                        </span>
+                      </div>
+                      <div className="hp-row hp-muted">
+                        <span>Max Gas Rate</span>
+                        <span className="hp-mono">{formatGwei(evmFeePreview.maxFeePerGas)}</span>
+                      </div>
+                      {evmFeePreview.l1DataFeeNote && (
+                        <div className="hp-muted" style={{ fontSize: "0.69rem" }}>
+                          {evmFeePreview.l1DataFeeNote}
+                        </div>
+                      )}
+                      {evmFeePreview.feeCheck.warnings.map((w, idx) => (
+                        <div key={idx} className="hp-alert" style={{ margin: "3px 0 0", fontSize: "0.71rem" }}>
+                          {w}
+                        </div>
+                      ))}
+                      {evmFeePreview.simulationReverted && (
+                        <div className="hp-alert error" style={{ margin: "3px 0 0", fontSize: "0.71rem" }}>
+                          <div>
+                            <strong>Dry-Run Simulation Reverted:</strong>{" "}
+                            {evmFeePreview.revertReason || "eth_estimateGas failed."}
+                          </div>
+                          <label style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4, cursor: "pointer" }}>
+                            <input
+                              type="checkbox"
+                              checked={evmRevertAck}
+                              onChange={(e) => setEvmRevertAck(e.target.checked)}
+                            />
+                            I understand this transaction may revert on-chain and still want to sign
+                          </label>
+                        </div>
+                      )}
+                      {!evmFeePreview.feeCheck.ok && (
+                        <div className="hp-alert error" style={{ margin: "3px 0 0", fontSize: "0.71rem" }}>
+                          <strong>Blocked by EVM Fee Policy:</strong>{" "}
+                          {evmFeePreview.feeCheck.violations.join(" ")}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
               {decodedEvmCall && (
                 <>
@@ -778,17 +999,46 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                       <span className="hp-mono">{decodedEvmCall.fromAddr}</span>
                     </div>
                   )}
-                  <div className="hp-row" style={{ marginBottom: 4 }}>
-                    <span className="hp-muted">
-                      {decodedEvmCall.action === "approve" ||
-                      decodedEvmCall.action === "increaseAllowance"
-                        ? "Spender"
-                        : decodedEvmCall.action === "setApprovalForAll"
-                          ? "Operator"
-                          : "Recipient"}
-                    </span>
-                    <span className="hp-mono">{decodedEvmCall.target}</span>
-                  </div>
+                  {decodedEvmCall.target && (
+                    <div className="hp-row" style={{ marginBottom: 4 }}>
+                      <span className="hp-muted">
+                        {decodedEvmCall.action === "approve" ||
+                        decodedEvmCall.action === "increaseAllowance" ||
+                        decodedEvmCall.action.startsWith("permit")
+                          ? "Spender"
+                          : decodedEvmCall.action === "setApprovalForAll"
+                            ? "Operator"
+                            : "Recipient"}
+                      </span>
+                      <span className="hp-mono">{decodedEvmCall.target}</span>
+                    </div>
+                  )}
+                  {decodedEvmCall.permitEntries && decodedEvmCall.permitEntries.length > 0 && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4, marginBottom: 4 }}>
+                      <div className="hp-muted">Permit2 Entries ({decodedEvmCall.permitEntries.length})</div>
+                      {decodedEvmCall.permitEntries.map((ent, idx) => (
+                        <div
+                          key={idx}
+                          className="hp-mono"
+                          style={{
+                            padding: "4px 6px",
+                            borderRadius: 5,
+                            background: ent.isUnlimited
+                              ? "rgba(248,113,113,0.14)"
+                              : "rgba(147,64,255,0.08)",
+                            fontSize: "0.7rem",
+                            wordBreak: "break-all",
+                          }}
+                        >
+                          #{idx + 1} Token: {ent.token ?? "n/a"} · Amount:{" "}
+                          {ent.isUnlimited ? "UNLIMITED (MAX_UINT160)" : ent.amount}
+                          {ent.expirationHuman ? ` · Exp: ${ent.expirationHuman}` : ""}
+                          {ent.from ? ` · From: ${ent.from}` : ""}
+                          {ent.to ? ` → To: ${ent.to}` : ""}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {decodedEvmCall.rawAmount !== undefined && (
                     <div className="hp-row">
                       <span className="hp-muted">Raw Token Units</span>
@@ -824,6 +1074,7 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                 <span className="hp-muted">Primary Type</span>
                 <span className="hp-mono" style={{ fontWeight: 700 }}>
                   {typedDataSummary.primaryType}
+                  {typedDataSummary.permitKind ? ` (${typedDataSummary.permitKind})` : ""}
                 </span>
               </div>
               {typedDataSummary.domainName && (
@@ -833,31 +1084,146 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                 </div>
               )}
               {typedDataSummary.verifyingContract && (
-                <div className="hp-row" style={{ marginBottom: 4 }}>
-                  <span className="hp-muted">Verifying Contract</span>
-                  <span className="hp-mono">{typedDataSummary.verifyingContract}</span>
+                <div className="hp-row" style={{ marginBottom: 4, alignItems: "flex-start", gap: 8 }}>
+                  <span className="hp-muted" style={{ flexShrink: 0 }}>Verifying Contract</span>
+                  <span className="hp-mono" style={{ wordBreak: "break-all", textAlign: "right" }}>
+                    {typedDataSummary.verifyingContract}
+                    {typedDataSummary.isCanonicalPermit2 ? " (Canonical Permit2)" : ""}
+                  </span>
                 </div>
               )}
               <div className="hp-row" style={{ marginBottom: 4 }}>
                 <span className="hp-muted">Domain Chain ID</span>
-                <span className="hp-mono" style={{ color: typedDataSummary.missingChainId ? "#f87171" : undefined }}>
-                  {typedDataSummary.domainChainId ?? "MISSING (cross-chain replay risk)"}
+                <span
+                  className="hp-mono"
+                  style={{
+                    color:
+                      typedDataSummary.missingChainId ||
+                      typedDataSummary.invalidChainId ||
+                      typedDataSummary.chainIdMismatch
+                        ? "#f87171"
+                        : undefined,
+                    fontWeight:
+                      typedDataSummary.missingChainId ||
+                      typedDataSummary.invalidChainId ||
+                      typedDataSummary.chainIdMismatch
+                        ? 700
+                        : undefined,
+                  }}
+                >
+                  {typedDataSummary.missingChainId
+                    ? "MISSING (cross-chain replay risk)"
+                    : typedDataSummary.invalidChainId
+                      ? `INVALID (${typedDataSummary.domainChainId})`
+                      : typedDataSummary.chainIdMismatch
+                        ? `${typedDataSummary.domainChainId} (MISMATCH: expected ${typedDataSummary.requestedChainId})`
+                        : typedDataSummary.domainChainId}
                 </span>
               </div>
+
               {typedDataSummary.isPermit && (
                 <div className="hp-alert error" style={{ marginTop: 8, marginBottom: 0, fontSize: "0.73rem" }}>
-                  <strong>Token Permit / Permit2 Signature Detected!</strong> This off-chain signature
-                  can authorize token spending without an on-chain approval tx.
-                  {typedDataSummary.spender && <div>Spender: {typedDataSummary.spender}</div>}
-                  {typedDataSummary.amount && <div>Amount: {typedDataSummary.amount}</div>}
-                  {typedDataSummary.deadline && <div>Deadline: {typedDataSummary.deadline}</div>}
+                  <strong>
+                    {typedDataSummary.isCanonicalPermit2
+                      ? "Permit2 Off-Chain Token Allowance Signature Detected!"
+                      : "Token Permit Signature Detected!"}
+                  </strong>{" "}
+                  This off-chain signature authorizes spending your tokens without an on-chain
+                  approve() transaction.
+                  {typedDataSummary.spender && (
+                    <div className="hp-mono" style={{ marginTop: 4, wordBreak: "break-all" }}>
+                      Spender: {typedDataSummary.spender}
+                    </div>
+                  )}
+                  {typedDataSummary.deadline && (
+                    <div className="hp-mono" style={{ marginTop: 2 }}>
+                      Sig Deadline: {typedDataSummary.deadlineHuman ?? typedDataSummary.deadline}
+                    </div>
+                  )}
+                  {typedDataSummary.permitEntries.length > 0 && (
+                    <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 4 }}>
+                      <div style={{ fontWeight: 700 }}>
+                        Authorized Token Allowances ({typedDataSummary.permitEntries.length}):
+                      </div>
+                      {typedDataSummary.permitEntries.map((entry, idx) => (
+                        <div
+                          key={idx}
+                          className="hp-mono"
+                          style={{
+                            padding: "5px 7px",
+                            borderRadius: 5,
+                            background: entry.isUnlimited
+                              ? "rgba(239, 68, 68, 0.22)"
+                              : "rgba(0, 0, 0, 0.18)",
+                            fontSize: "0.7rem",
+                            wordBreak: "break-all",
+                          }}
+                        >
+                          <div>
+                            <strong>#{idx + 1} Token:</strong> {entry.token ?? "Verifying contract"}
+                          </div>
+                          <div>
+                            <strong>Amount:</strong>{" "}
+                            {entry.isUnlimited ? (
+                              <span style={{ color: "#fca5a5", fontWeight: 700 }}>
+                                UNLIMITED ({entry.amount})
+                              </span>
+                            ) : (
+                              entry.amount
+                            )}
+                          </div>
+                          {entry.expirationHuman && (
+                            <div>
+                              <strong>Expiration:</strong> {entry.expirationHuman}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
-              {typedDataSummary.missingChainId && (
-                <div className="hp-alert error" style={{ marginTop: 8, marginBottom: 0, fontSize: "0.73rem" }}>
-                  Warning: EIP-712 domain omits <code>chainId</code>. This signature could be replayed
-                  across other EVM chains!
+
+              {typedDataSummary.riskWarnings.length > 0 && (
+                <div className="hp-alert error" style={{ marginTop: 8, marginBottom: 0, fontSize: "0.72rem" }}>
+                  {typedDataSummary.riskWarnings.map((w, idx) => (
+                    <div key={idx} style={{ marginTop: idx > 0 ? 4 : 0 }}>
+                      {w}
+                    </div>
+                  ))}
                 </div>
+              )}
+
+              {typedDataSummary.blockReasons.length > 0 && (
+                <div className="hp-alert error" style={{ marginTop: 8, marginBottom: 0, fontSize: "0.73rem" }}>
+                  <strong>Signing Blocked:</strong>
+                  {typedDataSummary.blockReasons.map((r, idx) => (
+                    <div key={idx} style={{ marginTop: 3 }}>
+                      • {r}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {typedDataNeedsAck && (
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                    marginTop: 8,
+                    fontSize: "0.73rem",
+                    color: "#f87171",
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={typedDataRiskAck}
+                    onChange={(e) => setTypedDataRiskAck(e.target.checked)}
+                  />
+                  I have verified every token, spender, amount, and expiration above and want to sign this permit
+                </label>
               )}
             </div>
           )}
@@ -1665,6 +2031,22 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                   )}
                   {decodedFrc20 && (
                     <>
+                      {decodedFrc20.criticalBanner && (
+                        <div
+                          className="hp-alert error"
+                          style={{
+                            marginTop: 4,
+                            marginBottom: 8,
+                            fontSize: "0.75rem",
+                            fontWeight: 700,
+                            border: "2px solid #ef4444",
+                            background: "rgba(239, 68, 68, 0.18)",
+                          }}
+                        >
+                          <AlertTriangle size={14} style={{ display: "inline", marginRight: 6 }} />
+                          {decodedFrc20.criticalBanner}
+                        </div>
+                      )}
                       <div className="hp-row" style={{ marginBottom: 4 }}>
                         <span className="hp-muted">Decoded Call</span>
                         <span
@@ -1731,6 +2113,14 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                               : `${formatTokenBalance(decodedFrc20.rawAmount, 18, 6)} (${decodedFrc20.rawAmount.toString()} raw)`}
                           </span>
                         </div>
+                      )}
+                      {decodedFrc20.disclosure && (
+                        <RationaleVerificationCard
+                          disclosure={decodedFrc20.disclosure}
+                          loading={rationaleLoading}
+                          result={rationaleResult}
+                          onRetry={() => setRationaleRefreshTick((n) => n + 1)}
+                        />
                       )}
                       {decodedFrc20.riskMessage && (
                         <div className="hp-alert error" style={{ marginTop: 6, marginBottom: 6, fontSize: "0.72rem" }}>
@@ -1818,12 +2208,18 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
               disabled={
                 busy ||
                 invalidCanonicalRequest ||
-                Boolean(isTypedData && (!typedDataSummary || typedDataSummary.missingChainId))
+                typedDataBlocked ||
+                Boolean(typedDataNeedsAck && !typedDataRiskAck) ||
+                evmSendBlocked ||
+                rationaleBlocked
               }
               onClick={async () => {
                 setBusy(true);
                 setErr(null);
                 try {
+                  if (fortDisclosure) {
+                    assertDisclosureVerifiedForSigning(fortDisclosure, rationaleResult);
+                  }
                   if (isFortShieldedBalance) {
                     const consented = Object.entries(selectedBalanceKeys)
                       .filter(([, checked]) => checked)
@@ -1847,6 +2243,20 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                       );
                     }
                     await onConfirm({ normalizedPermit: parsedPermit.value });
+                  } else if (isEvmSendTx) {
+                    if (!evmFeePreview || !evmNet || !evmFeePreview.feeCheck.ok) {
+                      throw new Error("Valid EVM fee preview within chain caps is required before signing.");
+                    }
+                    await onConfirm({
+                      evmFeeConfirmation: {
+                        confirmedMaxFeeWei: evmFeePreview.maxFeeWei,
+                        chainId: evmNet.chainId,
+                        confirmedAtMs: Date.now(),
+                        txType: "wc_contract_call",
+                        overrideAllowed: evmFeePreview.feeCheck.overrideUsed,
+                      },
+                      evmRevertAck,
+                    });
                   } else {
                     await onConfirm();
                   }

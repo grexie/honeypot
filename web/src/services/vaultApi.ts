@@ -12,6 +12,7 @@
 import type { EncryptedVaultEnvelope, WrappedSessionSecrets } from "../crypto/passkey";
 
 export const LOCAL_VAULT_KEY = "honeypot:encrypted_vault:v1";
+export const LOCAL_VAULT_BY_CRED_PREFIX = "honeypot:encrypted_vault:v1:cred:";
 const SESSION_STORAGE_KEY = "honeypot:session:v1";
 
 export interface StoredVaultRecord {
@@ -42,9 +43,31 @@ export function loadLocalVaultRecord(): StoredVaultRecord | null {
   }
 }
 
+export function loadLocalVaultRecordForCredential(credentialId?: string): StoredVaultRecord | null {
+  if (!credentialId) return loadLocalVaultRecord();
+  try {
+    const perCred = localStorage.getItem(`${LOCAL_VAULT_BY_CRED_PREFIX}${credentialId}`);
+    if (perCred) {
+      const parsed = JSON.parse(perCred) as StoredVaultRecord;
+      if (parsed && (!parsed.credentialId || parsed.credentialId === credentialId)) {
+        return parsed;
+      }
+    }
+  } catch {}
+  const fallback = loadLocalVaultRecord();
+  if (fallback && fallback.credentialId === credentialId) {
+    return fallback;
+  }
+  return null;
+}
+
 export function saveLocalVaultRecord(rec: StoredVaultRecord): void {
   try {
-    localStorage.setItem(LOCAL_VAULT_KEY, JSON.stringify(rec));
+    const serialized = JSON.stringify(rec);
+    localStorage.setItem(LOCAL_VAULT_KEY, serialized);
+    if (rec.credentialId) {
+      localStorage.setItem(`${LOCAL_VAULT_BY_CRED_PREFIX}${rec.credentialId}`, serialized);
+    }
   } catch {
     // ignore quota errors in private browsing
   }
@@ -148,7 +171,7 @@ export async function pushEncryptedVaultToCloud(params: {
   }
 
   const persistLocalIfNewer = () => {
-    const existing = loadLocalVaultRecord();
+    const existing = loadLocalVaultRecordForCredential(params.credentialId);
     if (
       existing &&
       existing.vaultId === params.vaultId &&

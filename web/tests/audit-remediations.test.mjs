@@ -849,6 +849,8 @@ test("INTERCHAIN-001: validateLifiDiamondCalldata accepts matching swap/bridge a
     "function startBridgeTokensViaAcrossV3((bytes32 transactionId, string bridge, string integrator, address referrer, address sendingAssetId, address receiver, uint256 minAmount, uint256 destinationChainId, bool hasSourceSwaps, bool hasDestinationCall) _bridgeData, (address receiverAddress, address refundAddress, address receivingAssetId, uint256 outputAmount, uint64 outputAmountPercent, address exclusiveRelayer, uint32 quoteTimestamp, uint32 fillDeadline, uint32 exclusivityDeadline, bytes message) _acrossData) payable",
   ]);
 
+  const futureDeadline = Math.floor(Date.now() / 1000) + 3600;
+  const uniswapRouter02 = "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45";
   const goodSwapData = encodeFunctionData({
     abi,
     functionName: "swapTokensGeneric",
@@ -860,12 +862,12 @@ test("INTERCHAIN-001: validateLifiDiamondCalldata accepts matching swap/bridge a
       500_000n,
       [
         {
-          callTo: weth,
-          approveTo: weth,
+          callTo: uniswapRouter02,
+          approveTo: uniswapRouter02,
           sendingAssetId: usdc,
           receivingAssetId: weth,
           fromAmount: 1_000_000n,
-          callData: "0x",
+          callData: "0x12345678",
           requiresDeposit: true,
         },
       ],
@@ -897,12 +899,12 @@ test("INTERCHAIN-001: validateLifiDiamondCalldata accepts matching swap/bridge a
       500_000n,
       [
         {
-          callTo: weth,
-          approveTo: weth,
+          callTo: uniswapRouter02,
+          approveTo: uniswapRouter02,
           sendingAssetId: usdc,
           receivingAssetId: weth,
           fromAmount: 1_000_000n,
-          callData: "0x",
+          callData: "0x12345678",
           requiresDeposit: true,
         },
       ],
@@ -948,8 +950,8 @@ test("INTERCHAIN-001: validateLifiDiamondCalldata accepts matching swap/bridge a
           outputAmount: 995_000n,
           outputAmountPercent: 0n,
           exclusiveRelayer: "0x0000000000000000000000000000000000000000",
-          quoteTimestamp: 1700000000,
-          fillDeadline: 1700003600,
+          quoteTimestamp: futureDeadline - 3600,
+          fillDeadline: futureDeadline,
           exclusivityDeadline: 0,
           message: "0x",
         },
@@ -965,6 +967,7 @@ test("INTERCHAIN-001: validateLifiDiamondCalldata accepts matching swap/bridge a
     expectedFromAmount: 1_000_000n,
     expectedToAmountMin: 990_000n,
     expectedToChainId: 8453,
+    expectedFromChainId: 1,
   });
   assert.equal(okBridge.functionName, "startBridgeTokensViaAcrossV3");
 
@@ -1151,6 +1154,7 @@ test("B1 (INTERCHAIN-001): validateLifiDiamondCalldata validates ALL bridge face
     hasSourceSwaps: false,
     hasDestinationCall: false,
   };
+  const nowSecB1 = Math.floor(Date.now() / 1000);
   const baseAcross = {
     receiverAddress: user,
     refundAddress: user,
@@ -1158,8 +1162,8 @@ test("B1 (INTERCHAIN-001): validateLifiDiamondCalldata validates ALL bridge face
     outputAmount: 995_000n,
     outputAmountPercent: 995_000_000_000_000_000n,
     exclusiveRelayer: "0x0000000000000000000000000000000000000000",
-    quoteTimestamp: 1700000000,
-    fillDeadline: 1700003600,
+    quoteTimestamp: nowSecB1,
+    fillDeadline: nowSecB1 + 3600,
     exclusivityDeadline: 0,
     message: "0x",
   };
@@ -1237,12 +1241,12 @@ test("B1 (INTERCHAIN-001): validateLifiDiamondCalldata validates ALL bridge face
 
   // 3. swapAndStartBridgeTokensViaAcrossV3: low minAmount AND tampered outputAmountPercent=1n -> REJECTED!
   const swapLegUsdc = {
-    callTo: weth,
-    approveTo: weth,
+    callTo: "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45", // Uniswap SwapRouter02
+    approveTo: "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
     sendingAssetId: weth,
     receivingAssetId: usdc,
     fromAmount: 1_000_000n,
-    callData: "0x",
+    callData: "0x04e45aaf00000000",
     requiresDeposit: true,
   };
   assert.throws(
@@ -1394,10 +1398,10 @@ test("B1 (INTERCHAIN-001): validateLifiDiamondCalldata validates ALL bridge face
         {
           bonderFee,
           amountOutMin,
-          deadline: 1800000000n,
+          deadline: BigInt(nowSecB1 + 3600),
           destinationAmountOutMin: 995_000n,
-          destinationDeadline: 1800003600n,
-          hopBridge: user,
+          destinationDeadline: BigInt(nowSecB1 + 7200),
+          hopBridge: "0x3666f603cc164936c1b87e207f36beba4ac5f18a", // Canonical Hop L1 USDC Bridge
           relayer: "0x0000000000000000000000000000000000000000",
           relayerFee,
           nativeFee: 0n,
@@ -1489,12 +1493,12 @@ test("B1 (INTERCHAIN-001): validateLifiDiamondCalldata validates ALL bridge face
         },
         [
           {
-            callTo: bscWeth,
-            approveTo: bscWeth,
+            callTo: "0x13f4ea83d0bd40e75c8222d548643674974568dd", // PancakeSwap SmartRouter (BSC)
+            approveTo: "0x13f4ea83d0bd40e75c8222d548643674974568dd",
             sendingAssetId: bscWeth,
             receivingAssetId: bscUsdc,
             fromAmount: 1_000_000_000_000_000_000n,
-            callData: "0x",
+            callData: "0x04e45aaf00000000",
             requiresDeposit: true,
           },
         ],

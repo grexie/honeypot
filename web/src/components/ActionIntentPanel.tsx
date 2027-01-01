@@ -69,6 +69,17 @@ import {
   type ShieldedBalanceResponseItem,
 } from "../services/shieldedActions";
 import { decodeEvmCalldata, decodeFrc20Calldata } from "../services/calldataDecoders";
+import {
+  assertDisclosureVerifiedForSigning,
+  verifyGithubRationaleDisclosure,
+  type RationaleVerificationResult,
+} from "../services/githubRationale";
+import { RationaleVerificationCard } from "./RationaleVerificationCard";
+import {
+  formatGwei,
+  formatNativeWei,
+  type EvmFeeConfirmation,
+} from "../services/evmFeePolicy";
 import { simulateFortitudeWriteCall } from "../services/oracleBridge";
 import {
   deliverTag40ViaServer,
@@ -81,12 +92,16 @@ import {
   broadcastEvmRawTx,
   ensureFortNotesForSpend,
   fetchFortConsistentMerklePaths,
+  fetchSpotUsdPrices,
   getEvmTxParams,
   getFortitudeFinalityLatest,
   getFortitudeStatus,
   getFortitudeUnspentNotes,
   submitFortitudeTx,
+  verifyMcpTokenSendMetadata,
   waitForFortitudeTxReceipt,
+  type EvmTxParamsResult,
+  type VerifiedMcpTokenMetadata,
 } from "../services/rpc";
 import {
   formatAccountOptionLabel,
@@ -269,6 +284,19 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
     message?: string;
   }>({ status: "idle" });
   const [simFailAck, setSimFailAck] = useState(false);
+
+  // Re-audit HIGH fix: live on-chain `decimals()` & `symbol()` verification for MCP token sends
+  const [liveSendTokenMeta, setLiveSendTokenMeta] = useState<VerifiedMcpTokenMetadata | null>(null);
+  const [liveSendTokenMetaLoading, setLiveSendTokenMetaLoading] = useState(false);
+  const [liveSendTokenMetaErr, setLiveSendTokenMetaErr] = useState<string | null>(null);
+
+  // H2 / P1-5: pre-sign EVM fee preview & confirmation state
+  const [evmFeePreview, setEvmFeePreview] = useState<EvmTxParamsResult | null>(null);
+  const [evmFeeLoading, setEvmFeeLoading] = useState(false);
+  const [evmFeeErr, setEvmFeeErr] = useState<string | null>(null);
+  const [evmNativeUsdPrice, setEvmNativeUsdPrice] = useState<number | undefined>(undefined);
+  const [evmRevertAck, setEvmRevertAck] = useState(false);
+  const [evmFeeRefreshTick, setEvmFeeRefreshTick] = useState(0);
 
   const targetNetwork = useMemo(() => {
     if (!action) return null;
@@ -474,6 +502,37 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
 
   const handleExecute = async () => {
     if (!action || !activeAccount || !targetNetwork) return;
+    if (action.kind === "send" && sendTokenAddress) {
+      if (liveSendTokenMetaErr || !liveSendTokenMeta) {
+        setError(
+          liveSendTokenMetaErr ||
+            "Waiting for live on-chain token decimals() and symbol() verification before signing."
+        );
+        return;
+      }
+    }
+    if (targetNetwork.kind === "evm") {
+      if (action.kind !== "send") {
+        setError(`Unsupported EVM MCP action kind "${action.kind}". Only "send" is supported on EVM networks.`);
+        return;
+      }
+      if (!evmFeePreview) {
+        setError("Waiting for EVM network fee preview before signing.");
+        return;
+      }
+      if (!evmFeePreview.feeCheck.ok) {
+        setError(`Blocked by EVM fee policy: ${evmFeePreview.feeCheck.violations.join(" ")}`);
+        return;
+      }
+      if (evmFeePreview.simulationReverted && !evmRevertAck) {
+        setError("EVM dry-run simulation reverted. Check the acknowledgement box if you still want to send.");
+        return;
+      }
+    }
+    const confirmedAtMs = Date.now();
+    const confirmedEvmMaxFeeWei = evmFeePreview?.maxFeeWei ?? 0n;
+    const confirmedEvmOverrideAllowed = evmFeePreview?.feeCheck.overrideUsed ?? false;
+
     setBusy(true);
     setBusyLabel("Authorizing with Passkey...");
     setError(null);
@@ -714,13 +773,20 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
             typeof action.payload?.token_address === "string"
               ? action.payload.token_address.trim()
               : "";
-          const sendDecimals =
-            typeof action.payload?.decimals === "number" &&
-            Number.isInteger(action.payload.decimals) &&
-            action.payload.decimals >= 0 &&
-            action.payload.decimals <= 18
-              ? action.payload.decimals
-              : 18;
+          let sendDecimals = 18;
+          if (sendTokenAddr) {
+            if (!isValidFortAddress(sendTokenAddr)) {
+              throw new Error(`Invalid Fortitude FRC-20 token contract address: ${sendTokenAddr}`);
+            }
+            // Re-audit HIGH fix: verify live on-chain FRC-20 decimals() & symbol() before signing
+            const verifiedMeta = await verifyMcpTokenSendMetadata({
+              network: targetNetwork,
+              tokenAddress: sendTokenAddr.toLowerCase(),
+              claimedDecimals: action.payload?.decimals,
+              claimedSymbol: action.symbol,
+            });
+            sendDecimals = verifiedMeta.decimals;
+          }
           const amountWei = parseTokenAmount(action.amount || "0", sendDecimals);
           if (amountWei <= 0n) throw new Error("Transfer amount must be > 0.");
 
@@ -1255,6 +1321,9 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
               "Sponsored MCP contract calls are not supported without an allowlisted sponsor_url — re-issue with sponsored: false or submit via WalletConnect with an official Fortitude sponsor."
             );
           }
+          if (contractDisclosure) {
+            assertDisclosureVerifiedForSigning(contractDisclosure, rationaleResult);
+          }
           setBusyLabel("Proving Scoped Contract Call...");
           const gasLimit = action.gas_limit || 5_000_000;
           const attached = action.amount ? BigInt(action.amount) : 0n;
@@ -1307,6 +1376,13 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
             await onSaveClaims?.(patched.savedClaimsToPersist);
             extraCompleteFields.claims = patched.claims;
           }
+          const patchedDecoded = decodeFrc20Calldata(patched.payload, {
+            chainId: identity.chainId,
+            contractAddress: action.target,
+          });
+          if (patchedDecoded?.disclosure) {
+            assertDisclosureVerifiedForSigning(patchedDecoded.disclosure, rationaleResult);
+          }
           const tx = buildFortShieldedContractCall({
             account: activeAccount.fortitude,
             spends,
@@ -1339,21 +1415,34 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
           hash = res.tx_hash;
         }
       } else {
+        if (action.kind !== "send") {
+          throw new Error(
+            `Security block: unsupported EVM MCP action kind "${action.kind}" (only "send" is permitted on EVM networks).`
+          );
+        }
         if (!activeAccount.evmAddress || !activeAccount.evmPrivateKeyHex) {
           throw new Error("Selected account does not have an EVM key.");
         }
-        setBusyLabel("Signing & Broadcasting EVM Transaction...");
+        setBusyLabel("Verifying Token & EVM Fees...");
         const sendTokenAddr =
           typeof action.payload?.token_address === "string"
             ? action.payload.token_address.trim()
             : "";
-        const sendDecimals =
-          typeof action.payload?.decimals === "number" &&
-          Number.isInteger(action.payload.decimals) &&
-          action.payload.decimals >= 0 &&
-          action.payload.decimals <= 18
-            ? action.payload.decimals
-            : 18;
+        const isErc20 = Boolean(sendTokenAddr);
+        let sendDecimals = 18;
+        if (isErc20) {
+          if (!isValidEvmAddress(sendTokenAddr)) {
+            throw new Error(`Invalid ERC-20 token contract address: ${sendTokenAddr}`);
+          }
+          // Re-audit HIGH fix: live on-chain ERC-20 decimals() & symbol() verification (fail closed!)
+          const verifiedMeta = await verifyMcpTokenSendMetadata({
+            network: targetNetwork,
+            tokenAddress: sendTokenAddr,
+            claimedDecimals: action.payload?.decimals,
+            claimedSymbol: action.symbol,
+          });
+          sendDecimals = verifiedMeta.decimals;
+        }
         let evmRecipient = (action.target || "").trim();
         if (!isValidEvmAddress(evmRecipient)) {
           const ownRes = resolveRequestedAccount(derivedAccounts, evmRecipient);
@@ -1366,30 +1455,62 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
           }
         }
         const amountWei = parseTokenAmount(action.amount || "0", sendDecimals);
-        const isErc20 = Boolean(sendTokenAddr);
-        if (isErc20 && !isValidEvmAddress(sendTokenAddr)) {
-          throw new Error(`Invalid ERC-20 token contract address: ${sendTokenAddr}`);
+        if (amountWei <= 0n) {
+          throw new Error("Transfer amount must be > 0.");
         }
+        const txType = isErc20 ? "erc20_transfer" : "native_transfer";
         const txTo = (isErc20 ? sendTokenAddr : evmRecipient) as `0x${string}`;
         const txValue = isErc20 ? 0n : amountWei;
         const txData = isErc20
           ? encodeErc20Transfer(evmRecipient as `0x${string}`, amountWei)
           : undefined;
-        const params = await getEvmTxParams(targetNetwork, activeAccount.evmAddress, {
-          to: txTo,
-          value: txValue,
-          ...(txData ? { data: txData } : {}),
-        });
-        const signed = await signEvmTransaction(activeAccount.evmPrivateKeyHex, {
+        setBusyLabel("Signing & Broadcasting EVM Transaction...");
+        const params = await getEvmTxParams(
+          targetNetwork,
+          activeAccount.evmAddress,
+          {
+            to: txTo,
+            value: txValue,
+            ...(txData ? { data: txData } : {}),
+          },
+          {
+            txType,
+            transferValueWei: isErc20 ? undefined : amountWei,
+            allowRevertFallback: evmRevertAck,
+          }
+        );
+        if (params.maxFeeWei > confirmedEvmMaxFeeWei) {
+          setEvmFeePreview(params);
+          throw new Error(
+            `Network fee increased from ${formatNativeWei(confirmedEvmMaxFeeWei, targetNetwork.symbol)} to ${formatNativeWei(params.maxFeeWei, targetNetwork.symbol)}. Review the updated fee and confirm again.`
+          );
+        }
+        const feeConfirmation: EvmFeeConfirmation = {
+          confirmedMaxFeeWei: confirmedEvmMaxFeeWei,
           chainId: targetNetwork.chainId,
-          to: txTo,
-          value: txValue,
-          ...(txData ? { data: txData } : {}),
-          nonce: params.nonce,
-          gas: params.gas,
-          maxFeePerGas: params.maxFeePerGas,
-          maxPriorityFeePerGas: params.maxPriorityFeePerGas,
-        });
+          confirmedAtMs,
+          txType,
+          overrideAllowed: confirmedEvmOverrideAllowed || params.feeCheck.overrideUsed,
+        };
+        const signed = await signEvmTransaction(
+          activeAccount.evmPrivateKeyHex,
+          {
+            chainId: targetNetwork.chainId,
+            to: txTo,
+            value: txValue,
+            ...(txData ? { data: txData } : {}),
+            nonce: params.nonce,
+            gas: params.gas,
+            ...(params.feeType === "eip1559"
+              ? {
+                  maxFeePerGas: params.maxFeePerGas,
+                  maxPriorityFeePerGas: params.maxPriorityFeePerGas,
+                }
+              : { gasPrice: params.gasPrice ?? params.maxFeePerGas }),
+            l1DataFeeWei: params.l1DataFeeWei,
+          },
+          feeConfirmation
+        );
         hash = await broadcastEvmRawTx(targetNetwork, signed);
       }
 
@@ -1474,6 +1595,36 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
       }),
     };
   }, [action, targetNetwork?.kind]);
+  const contractDisclosure =
+    decodedContractCall?.kind === "frc20" ? decodedContractCall.decoded?.disclosure : undefined;
+  const contractDisclosureKey = contractDisclosure
+    ? `${contractDisclosure.rationaleUrl}|${contractDisclosure.rationaleHashHex}|${contractDisclosure.malformed ? "1" : "0"}`
+    : "";
+  const [rationaleLoading, setRationaleLoading] = useState(false);
+  const [rationaleResult, setRationaleResult] = useState<RationaleVerificationResult | null>(null);
+  const [rationaleRefreshTick, setRationaleRefreshTick] = useState(0);
+  useEffect(() => {
+    setRationaleResult(null);
+    if (!contractDisclosure) {
+      setRationaleLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setRationaleLoading(true);
+    void verifyGithubRationaleDisclosure(contractDisclosure)
+      .then((res) => {
+        if (!cancelled) setRationaleResult(res);
+      })
+      .finally(() => {
+        if (!cancelled) setRationaleLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [contractDisclosureKey, rationaleRefreshTick]);
+  const rationaleBlocked = Boolean(
+    contractDisclosure && (rationaleLoading || !rationaleResult || !rationaleResult.ok)
+  );
   const tag40WebhookCheck = useMemo(() => {
     if (action?.kind !== "request_tag40") return null;
     const raw =
@@ -1531,6 +1682,133 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
       cancelled = true;
     };
   }, [unlocked, action?.kind, action?.chain_id, resolvedOwnSendAccount, targetNetwork, sendTokenAddress]);
+
+  // Re-audit HIGH fix: live on-chain `decimals()` & `symbol()` verification for MCP ERC-20/FRC-20 sends
+  useEffect(() => {
+    setLiveSendTokenMeta(null);
+    setLiveSendTokenMetaErr(null);
+    setLiveSendTokenMetaLoading(false);
+    if (!unlocked || action?.kind !== "send" || !sendTokenAddress || !targetNetwork) return;
+    let cancelled = false;
+    setLiveSendTokenMetaLoading(true);
+    void (async () => {
+      try {
+        if (targetNetwork.kind === "evm" && !isValidEvmAddress(sendTokenAddress)) {
+          throw new Error(`Invalid ERC-20 token contract address: ${sendTokenAddress}`);
+        }
+        if (targetNetwork.kind === "fortitude" && !isValidFortAddress(sendTokenAddress)) {
+          throw new Error(`Invalid FRC-20 token contract address: ${sendTokenAddress}`);
+        }
+        const meta = await verifyMcpTokenSendMetadata({
+          network: targetNetwork,
+          tokenAddress: targetNetwork.kind === "fortitude" ? sendTokenAddress.toLowerCase() : sendTokenAddress,
+          claimedDecimals: action.payload?.decimals,
+          claimedSymbol: action.symbol,
+        });
+        if (!cancelled) setLiveSendTokenMeta(meta);
+      } catch (e: any) {
+        if (!cancelled) {
+          setLiveSendTokenMetaErr(
+            e?.message || "Failed to verify live on-chain token decimals() and symbol()."
+          );
+        }
+      } finally {
+        if (!cancelled) setLiveSendTokenMetaLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [unlocked, action?.kind, action?.symbol, action?.payload?.decimals, sendTokenAddress, targetNetwork]);
+
+  // H2 / P1-5: pre-sign EVM fee preview for MCP `send` before Passkey confirmation
+  useEffect(() => {
+    setEvmFeePreview(null);
+    setEvmFeeErr(null);
+    setEvmRevertAck(false);
+    if (
+      !unlocked ||
+      !action ||
+      action.kind !== "send" ||
+      !targetNetwork ||
+      targetNetwork.kind !== "evm" ||
+      !activeAccount?.evmAddress
+    ) {
+      return;
+    }
+    if (sendTokenAddress && (!liveSendTokenMeta || liveSendTokenMetaErr)) {
+      return;
+    }
+    let resolvedRecip = resolvedOwnSendDest || (action.target || "").trim();
+    if (!isValidEvmAddress(resolvedRecip)) {
+      const ownRes = resolveRequestedAccount(derivedAccounts, resolvedRecip);
+      if (ownRes.ok && ownRes.account.evmAddress) {
+        resolvedRecip = ownRes.account.evmAddress;
+      } else {
+        return;
+      }
+    }
+    const decimals = sendTokenAddress ? liveSendTokenMeta!.decimals : 18;
+    let amountWei: bigint;
+    try {
+      amountWei = parseTokenAmount(action.amount || "0", decimals);
+      if (amountWei <= 0n) return;
+    } catch {
+      return;
+    }
+    let cancelled = false;
+    setEvmFeeLoading(true);
+    void (async () => {
+      try {
+        const isErc20 = Boolean(sendTokenAddress);
+        const txTo = (isErc20 ? sendTokenAddress : resolvedRecip) as `0x${string}`;
+        const txValue = isErc20 ? 0n : amountWei;
+        const txData = isErc20
+          ? encodeErc20Transfer(resolvedRecip as `0x${string}`, amountWei)
+          : undefined;
+        const [params, prices] = await Promise.all([
+          getEvmTxParams(
+            targetNetwork,
+            activeAccount.evmAddress!,
+            { to: txTo, value: txValue, ...(txData ? { data: txData } : {}) },
+            {
+              txType: isErc20 ? "erc20_transfer" : "native_transfer",
+              transferValueWei: isErc20 ? undefined : amountWei,
+              throwOnCapExceeded: false,
+              allowRevertFallback: true,
+            }
+          ),
+          targetNetwork.llamaPriceKey
+            ? fetchSpotUsdPrices([targetNetwork.llamaPriceKey]).catch(() => ({} as Record<string, number>))
+            : Promise.resolve({} as Record<string, number>),
+        ]);
+        if (!cancelled) {
+          setEvmFeePreview(params);
+          setEvmNativeUsdPrice(
+            targetNetwork.llamaPriceKey ? prices[targetNetwork.llamaPriceKey] : undefined
+          );
+        }
+      } catch (e: any) {
+        if (!cancelled) setEvmFeeErr(e?.message || "Failed to estimate EVM network fee.");
+      } finally {
+        if (!cancelled) setEvmFeeLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    unlocked,
+    action,
+    targetNetwork,
+    activeAccount?.evmAddress,
+    sendTokenAddress,
+    liveSendTokenMeta,
+    liveSendTokenMetaErr,
+    resolvedOwnSendDest,
+    derivedAccounts,
+    evmFeeRefreshTick,
+  ]);
 
   if (!unlocked) {
     return <>{children}</>;
@@ -2515,19 +2793,168 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                           {action.kind === "contract_call"
                             ? formatBaseUnitsPreview(action.amount, "FORT")
                             : sendTokenAddress
-                              ? `${action.amount} ${action.symbol || (targetNetwork?.kind === "fortitude" ? "FRC-20" : "ERC-20")} (${targetNetwork?.kind === "fortitude" ? "FRC-20" : "ERC-20"})`.trim()
+                              ? `${action.amount} ${liveSendTokenMeta?.symbol || action.symbol || (targetNetwork?.kind === "fortitude" ? "FRC-20" : "ERC-20")} (${targetNetwork?.kind === "fortitude" ? "FRC-20" : "ERC-20"})`.trim()
                               : `${action.amount} ${targetNetwork?.symbol || action.symbol || ""} (Native)`.trim()}
                         </span>
                       </div>
                     )}
                     {action.kind === "send" && sendTokenAddress && (
-                      <div>
-                        <div className="hp-muted" style={{ fontSize: "0.74rem" }}>
-                          Token Contract ({targetNetwork?.kind === "fortitude" ? "FRC-20" : "ERC-20"})
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                        <div>
+                          <div className="hp-muted" style={{ fontSize: "0.74rem" }}>
+                            Token Contract ({targetNetwork?.kind === "fortitude" ? "FRC-20" : "ERC-20"})
+                          </div>
+                          <div className="hp-mono" style={{ fontSize: "0.73rem", wordBreak: "break-all", marginTop: 2 }}>
+                            {sendTokenAddress}
+                          </div>
                         </div>
-                        <div className="hp-mono" style={{ fontSize: "0.73rem", wordBreak: "break-all", marginTop: 2 }}>
-                          {sendTokenAddress}
+                        {liveSendTokenMetaLoading && (
+                          <div className="hp-muted" style={{ fontSize: "0.72rem" }}>
+                            Verifying live on-chain decimals() &amp; symbol()...
+                          </div>
+                        )}
+                        {liveSendTokenMetaErr && (
+                          <div className="hp-alert error" style={{ margin: 0, fontSize: "0.73rem" }}>
+                            <strong>Token Verification Blocked:</strong> {liveSendTokenMetaErr}
+                          </div>
+                        )}
+                        {liveSendTokenMeta && (() => {
+                          let rawUnits = "";
+                          try {
+                            rawUnits = parseTokenAmount(
+                              action.amount || "0",
+                              liveSendTokenMeta.decimals
+                            ).toString();
+                          } catch {}
+                          return (
+                            <div
+                              style={{
+                                padding: "6px 8px",
+                                borderRadius: 6,
+                                background: "rgba(16, 185, 129, 0.08)",
+                                border: "1px solid rgba(16, 185, 129, 0.3)",
+                                fontSize: "0.72rem",
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 2,
+                              }}
+                            >
+                              <div>
+                                <strong>Verified On-Chain Token:</strong>{" "}
+                                <span className="hp-mono">
+                                  {liveSendTokenMeta.symbol} ({liveSendTokenMeta.decimals} decimals)
+                                </span>
+                              </div>
+                              {rawUnits && (
+                                <div className="hp-mono" style={{ wordBreak: "break-all" }}>
+                                  Exact Base Units: {rawUnits} raw
+                                </div>
+                              )}
+                              {liveSendTokenMeta.symbolMismatchWarning && (
+                                <div style={{ color: "#f59e0b", marginTop: 2 }}>
+                                  <strong>Warning:</strong> {liveSendTokenMeta.symbolMismatchWarning}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
+                      </div>
+                    )}
+                    {action.kind === "send" && targetNetwork?.kind === "evm" && (
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: 8,
+                          background: "var(--bg-surface-soft)",
+                          border: "1px solid var(--border)",
+                          fontSize: "0.74rem",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 4,
+                        }}
+                      >
+                        <div className="hp-row">
+                          <strong>Pre-Sign Network Fee ({targetNetwork.shortName})</strong>
+                          <button
+                            type="button"
+                            style={{
+                              background: "none",
+                              border: "none",
+                              color: "var(--honey-bright)",
+                              fontSize: "0.71rem",
+                              cursor: "pointer",
+                              fontWeight: 600,
+                            }}
+                            onClick={() => setEvmFeeRefreshTick((n) => n + 1)}
+                            disabled={evmFeeLoading}
+                          >
+                            {evmFeeLoading ? "Estimating…" : "Refresh"}
+                          </button>
                         </div>
+                        {evmFeeErr && <div style={{ color: "#f87171" }}>{evmFeeErr}</div>}
+                        {evmFeePreview && (() => {
+                          const fmtUsd = (wei: bigint) => {
+                            if (!evmNativeUsdPrice || evmNativeUsdPrice <= 0) return "";
+                            const usd = (Number(wei) / 1e18) * evmNativeUsdPrice;
+                            return usd < 0.01 && wei > 0n ? " (<$0.01)" : ` (~$${usd.toFixed(2)})`;
+                          };
+                          return (
+                            <>
+                              <div className="hp-row hp-muted">
+                                <span>Estimated Fee</span>
+                                <span className="hp-mono">
+                                  {formatNativeWei(evmFeePreview.estimatedFeeWei, targetNetwork.symbol)}
+                                  {fmtUsd(evmFeePreview.estimatedFeeWei)}
+                                </span>
+                              </div>
+                              <div className="hp-row">
+                                <span className="hp-muted">Max Fee</span>
+                                <span className="hp-mono" style={{ fontWeight: 700 }}>
+                                  {formatNativeWei(evmFeePreview.maxFeeWei, targetNetwork.symbol)}
+                                  {fmtUsd(evmFeePreview.maxFeeWei)}
+                                </span>
+                              </div>
+                              <div className="hp-row hp-muted">
+                                <span>Gas Limit / Max Fee Rate</span>
+                                <span className="hp-mono">
+                                  {evmFeePreview.gas.toLocaleString()} · {formatGwei(evmFeePreview.maxFeePerGas)}
+                                </span>
+                              </div>
+                              {evmFeePreview.l1DataFeeNote && (
+                                <div className="hp-muted" style={{ fontSize: "0.69rem" }}>
+                                  {evmFeePreview.l1DataFeeNote}
+                                </div>
+                              )}
+                              {evmFeePreview.feeCheck.warnings.map((w, idx) => (
+                                <div key={idx} className="hp-alert" style={{ margin: "3px 0 0", fontSize: "0.71rem" }}>
+                                  {w}
+                                </div>
+                              ))}
+                              {evmFeePreview.simulationReverted && (
+                                <div className="hp-alert error" style={{ margin: "3px 0 0", fontSize: "0.71rem" }}>
+                                  <div>
+                                    <strong>Simulation Reverted:</strong>{" "}
+                                    {evmFeePreview.revertReason || "eth_estimateGas reverted."}
+                                  </div>
+                                  <label style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4, cursor: "pointer" }}>
+                                    <input
+                                      type="checkbox"
+                                      checked={evmRevertAck}
+                                      onChange={(e) => setEvmRevertAck(e.target.checked)}
+                                    />
+                                    I understand the dry-run reverted and want to send anyway
+                                  </label>
+                                </div>
+                              )}
+                              {!evmFeePreview.feeCheck.ok && (
+                                <div className="hp-alert error" style={{ margin: "3px 0 0", fontSize: "0.71rem" }}>
+                                  <strong>Blocked by EVM Fee Policy:</strong>{" "}
+                                  {evmFeePreview.feeCheck.violations.join(" ")}
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
                       </div>
                     )}
                     {action.kind === "contract_call" && decodedContractCall?.decoded && (
@@ -2542,6 +2969,24 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                         }`}
                         style={{ marginTop: 4, marginBottom: 0, fontSize: "0.74rem" }}
                       >
+                        {decodedContractCall.kind === "frc20" &&
+                          decodedContractCall.decoded.criticalBanner && (
+                            <div
+                              style={{
+                                marginBottom: 6,
+                                padding: "7px 9px",
+                                borderRadius: 6,
+                                border: "2px solid #ef4444",
+                                background: "rgba(239, 68, 68, 0.18)",
+                                color: "#fca5a5",
+                                fontWeight: 700,
+                                fontSize: "0.74rem",
+                              }}
+                            >
+                              <AlertTriangle size={13} style={{ display: "inline", marginRight: 5 }} />
+                              {decodedContractCall.decoded.criticalBanner}
+                            </div>
+                          )}
                         <div>
                           <strong>Decoded Call:</strong> {decodedContractCall.decoded.action}
                         </div>
@@ -2584,6 +3029,15 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                               : decodedContractCall.decoded.rawAmount.toString()}
                           </div>
                         )}
+                        {decodedContractCall.kind === "frc20" &&
+                          decodedContractCall.decoded.disclosure && (
+                            <RationaleVerificationCard
+                              disclosure={decodedContractCall.decoded.disclosure}
+                              loading={rationaleLoading}
+                              result={rationaleResult}
+                              onRetry={() => setRationaleRefreshTick((n) => n + 1)}
+                            />
+                          )}
                         {decodedContractCall.kind === "frc20" &&
                           decodedContractCall.decoded.riskMessage && (
                             <div style={{ marginTop: 3 }}>
@@ -2780,7 +3234,21 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                         Boolean(tag40WebhookCheck && !tag40WebhookCheck.ok))
                   ) ||
                   Boolean(action.kind === "contract_call" && action.sponsored) ||
-                  Boolean(action.kind === "contract_call" && callSimResult.status === "error" && !simFailAck)
+                  Boolean(action.kind === "contract_call" && rationaleBlocked) ||
+                  Boolean(action.kind === "contract_call" && callSimResult.status === "error" && !simFailAck) ||
+                  Boolean(
+                    action.kind === "send" &&
+                      sendTokenAddress &&
+                      (liveSendTokenMetaLoading || !liveSendTokenMeta || Boolean(liveSendTokenMetaErr))
+                  ) ||
+                  Boolean(
+                    targetNetwork?.kind === "evm" &&
+                      (action.kind !== "send" ||
+                        evmFeeLoading ||
+                        !evmFeePreview ||
+                        !evmFeePreview.feeCheck.ok ||
+                        (evmFeePreview.simulationReverted && !evmRevertAck))
+                  )
                 }
                 onClick={() => void handleExecute()}
               >
