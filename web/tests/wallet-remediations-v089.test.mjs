@@ -656,8 +656,8 @@ test("WALLET-006: web/package.json exact-pins all crypto & runtime dependencies 
       );
     }
   }
-  assert.equal(networks.FORTITUDE_PROTOCOL_VERSION, "v0.9.0");
-  assert.match(networks.FORTITUDE_PROTOCOL_LABEL, /v0\.9\.0.*Protocol V17/);
+  assert.equal(networks.FORTITUDE_PROTOCOL_VERSION, "v0.9.4");
+  assert.match(networks.FORTITUDE_PROTOCOL_LABEL, /v0\.9\.4.*Protocol V17/);
 });
 
 // =========================================================================

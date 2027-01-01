@@ -63,14 +63,25 @@ export interface UnlockedSession {
   cloudSynced: boolean;
 }
 
+import type { PendingTag40Request } from "../services/tag40Request";
+
 interface OnboardingProps {
   onUnlocked: (session: UnlockedSession) => void;
   pendingWcUri?: string | null;
+  pendingTag40Request?: PendingTag40Request | null;
+  pendingConnectToken?: string | null;
+  pendingBatchId?: string | null;
 }
 
 type Mode = "home" | "restore" | "passphrase-fallback";
 
-export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri }) => {
+export const Onboarding: React.FC<OnboardingProps> = ({
+  onUnlocked,
+  pendingWcUri,
+  pendingTag40Request,
+  pendingConnectToken,
+  pendingBatchId,
+}) => {
   const localRec = loadLocalVaultRecord();
   const theme = useTheme();
   const [mode, setMode] = useState<Mode>("home");
@@ -528,6 +539,28 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
           <div className="hp-alert">
             <strong>WalletConnect Request Waiting:</strong> Unlock or initialize your Honeypot
             to review and confirm the dApp connection in this tab.
+          </div>
+        )}
+
+        {pendingTag40Request && (
+          <div className="hp-alert">
+            <strong>Contract Tag40 Request Waiting:</strong> Unlock your Honeypot to review and
+            approve sharing your contract-scoped <code>ft1…</code> tag40
+            {pendingTag40Request.label ? ` (${pendingTag40Request.label})` : ""}.
+          </div>
+        )}
+
+        {pendingConnectToken && (
+          <div className="hp-alert">
+            <strong>Address Request Link Ready:</strong> Unlock your Honeypot to review the
+            requested address(es) and choose which ones to share end-to-end encrypted.
+          </div>
+        )}
+
+        {pendingBatchId && (
+          <div className="hp-alert">
+            <strong>Bulk Address Requests Waiting:</strong> Unlock your Honeypot to review and
+            approve generating the staged <code>/connect</code> request links with your Passkey.
           </div>
         )}
 

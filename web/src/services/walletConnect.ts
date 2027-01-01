@@ -41,11 +41,25 @@ export interface WcPeerMeta {
   icon?: string;
 }
 
+export interface WcContractTagEntry {
+  tag40: string;
+  tag40_hex: string;
+  raw_tag_hex: string;
+  chain_id: number;
+}
+
 export interface WcFortitudeMeta {
   shieldedDisplayId?: string;
   shieldedRecipientHash?: string;
   publicKeyHex?: string;
+  /** Primary contract-scoped `ft1...` Base36 `tag40` map (`contract -> ft1...`). */
   contractTags?: Record<string, string>;
+  /** Full per-contract `tag40` records (`{ tag40, tag40_hex, raw_tag_hex, chain_id }`). */
+  contractTagDetails?: Record<string, WcContractTagEntry>;
+  /** Alias for `contractTagDetails`. */
+  contractTag40s?: Record<string, WcContractTagEntry>;
+  /** Backward-compatible 64-hex raw `tag32` map (`contract -> raw_tag_hex`). */
+  contractRawTags?: Record<string, string>;
 }
 
 export interface WcSessionProposal {
@@ -835,6 +849,8 @@ export const DEFAULT_WC_METHODS = [
   "fort_proveAndCallL2",
   "fort_getClaimCommitment",
   "fort_getShieldedBalance",
+  "fort_getTag40",
+  "fort_getContractTag",
 ];
 
 function isFreshTimestamp(ts: unknown): boolean {

@@ -48,7 +48,7 @@ import {
   fortShieldedCallFee,
   getFortShieldedAddress,
   getFortShieldedAddressString,
-  getFortShieldedContractTag,
+  getFortShieldedContractTag40,
   requestFortFeeSponsor,
   isValidFortAddress,
   signFortMessage,
@@ -72,9 +72,28 @@ import {
   unwrapSessionSecrets,
   verifyRevealPassphrase,
   wrapSessionSecrets,
+  type AddressRequestItem,
   type SessionSecretsPlaintext,
+  type VaultContactInboxKey,
   type VaultPayload,
 } from "./crypto/passkey";
+import {
+  decryptConnectResponse,
+  generateContactInboxKeypair,
+} from "./crypto/contactCrypto";
+import {
+  ackConnectInboxApi,
+  clearPendingConnectToken,
+  confirmEmailVerifyApi,
+  extractApproveAddressBatchFromLocation,
+  extractConnectTokenFromLocation,
+  extractVerifyEmailTokenFromLocation,
+  fetchConnectInboxApi,
+  loadPendingConnectToken,
+  mergeDecryptedConnectResponseIntoVault,
+  savePendingConnectToken,
+  upsertContactsForCreatedRequests,
+} from "./services/contacts";
 import {
   parseScopedPermitRequest,
   parseShieldedL2ActionRequest,
@@ -106,9 +125,17 @@ import {
   parseFortitudeCaip2,
   resolveLiveFortitudeIdentity,
   shouldRedirectFaucetToGistUi,
+  validateFortGetTag40Request,
   validateFortSignTransactionRequest,
   validateSlotSpecsForBytes,
 } from "./services/wcGuard";
+import {
+  clearPendingTag40Request,
+  extractTag40RequestFromLocation,
+  loadPendingTag40Request,
+  savePendingTag40Request,
+  type PendingTag40Request,
+} from "./services/tag40Request";
 import {
   buildFrc34ClaimFromEscrowEnvelope,
   buildFrc34DepositToEscrowEnvelope,
@@ -141,7 +168,12 @@ import {
   type SavedClaimEntry,
 } from "./services/shieldedActions";
 import { clearVolatileNoteSyncCache } from "./services/noteSyncCache";
-import { DEFAULT_FORT_TFRC20_ADDR, getTokensForChain, type TokenConfig } from "./services/tokens";
+import {
+  DEFAULT_FORT_TFRC20_ADDR,
+  getKnownFortitudeContract,
+  getTokensForChain,
+  type TokenConfig,
+} from "./services/tokens";
 import {
   clearSessionStorageRecord,
   createApiSession,
@@ -161,10 +193,15 @@ import {
   DEFAULT_WC_METHODS,
   HoneypotWcWalletEngine,
   type WcActiveSession,
+  type WcContractTagEntry,
+  type WcFortitudeMeta,
   type WcPendingRequest,
   type WcSessionProposal,
 } from "./services/walletConnect";
 import { AccountsModal } from "./components/AccountsModal";
+import { BulkAddressRequestApprovalPanel } from "./components/BulkAddressRequestApprovalPanel";
+import { ConnectApprovalModal } from "./components/ConnectApprovalModal";
+import { ContactsModal } from "./components/ContactsModal";
 import { DappPlayground } from "./components/DappPlayground";
 import { IosSwitch } from "./components/IosSwitch";
 import { Onboarding, type UnlockedSession } from "./components/Onboarding";
@@ -176,6 +213,7 @@ import { ReceiveModal } from "./components/ReceiveModal";
 import { SeedVaultModal } from "./components/SeedVaultModal";
 import { SendModal } from "./components/SendModal";
 import { SwapBridgePanel } from "./components/SwapBridgePanel";
+import { Tag40RequestModal } from "./components/Tag40RequestModal";
 import { TokenIcon } from "./components/TokenIcon";
 import {
   WalletConnectModal,
@@ -252,6 +290,52 @@ export const App: React.FC = () => {
     if (typeof window === "undefined") return null;
     return extractWcUriFromLocation(window.location).uri;
   });
+  const [pendingTag40Request, setPendingTag40Request] = useState<PendingTag40Request | null>(() => {
+    if (typeof window === "undefined") return null;
+    const extracted = extractTag40RequestFromLocation(window.location);
+    if (extracted.hadTag40Param) {
+      if (extracted.request) {
+        savePendingTag40Request(extracted.request);
+        return extracted.request;
+      }
+      return null;
+    }
+    return loadPendingTag40Request();
+  });
+  const [pendingTag40Error, setPendingTag40Error] = useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    const extracted = extractTag40RequestFromLocation(window.location);
+    return extracted.hadTag40Param ? extracted.error : null;
+  });
+  const [pendingConnectToken, setPendingConnectToken] = useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    const extracted = extractConnectTokenFromLocation(window.location);
+    if (extracted.hadConnectPath) {
+      if (extracted.token) {
+        savePendingConnectToken(extracted.token);
+        return extracted.token;
+      }
+      return null;
+    }
+    return loadPendingConnectToken();
+  });
+  const [pendingConnectError, setPendingConnectError] = useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    const extracted = extractConnectTokenFromLocation(window.location);
+    return extracted.hadConnectPath ? extracted.error : null;
+  });
+  const [pendingApproveBatchId] = useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    return extractApproveAddressBatchFromLocation(window.location).batchId;
+  });
+  const [showContacts, setShowContacts] = useState(false);
+  const [contactsInitialTab, setContactsInitialTab] = useState<
+    "book" | "request" | "bulk" | "email"
+  >("book");
+  const [contactsInitialPreset, setContactsInitialPreset] = useState<
+    AddressRequestItem | undefined
+  >(undefined);
+  const inboxAutoSyncedVaultRef = useRef<string | null>(null);
 
   const [mainTab, setMainTab] = useState<MainTab>("tokens");
   const [balances, setBalances] = useState<Record<string, bigint>>({});
@@ -332,8 +416,8 @@ export const App: React.FC = () => {
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3800);
   }, []);
 
-  // Immediately strip `#wc=` / `?wc=` pairing secrets from the URL bar before unlock
-  // and handle subsequent same-tab `#wc=` hash updates.
+  // Immediately strip `#wc=` / `?wc=` pairing secrets and `?action=request-tag40&...`
+  // parameters from the URL bar before unlock, and handle subsequent same-tab `#wc=` hash updates.
   useEffect(() => {
     if (typeof window === "undefined") return;
     const stripIfNeeded = () => {
@@ -342,6 +426,47 @@ export const App: React.FC = () => {
         try {
           window.history.replaceState(null, "", extracted.cleanUrl);
         } catch {}
+      }
+      const extractedTag40 = extractTag40RequestFromLocation(window.location);
+      if (extractedTag40.hadTag40Param) {
+        try {
+          window.history.replaceState(null, "", extractedTag40.cleanUrl);
+        } catch {}
+        if (extractedTag40.request) {
+          savePendingTag40Request(extractedTag40.request);
+          setPendingTag40Request(extractedTag40.request);
+          setPendingTag40Error(null);
+        } else if (extractedTag40.error) {
+          setPendingTag40Error(extractedTag40.error);
+        }
+      }
+      const extractedConnect = extractConnectTokenFromLocation(window.location);
+      if (extractedConnect.hadConnectPath) {
+        try {
+          window.history.replaceState(null, "", extractedConnect.cleanUrl);
+        } catch {}
+        if (extractedConnect.token) {
+          savePendingConnectToken(extractedConnect.token);
+          setPendingConnectToken(extractedConnect.token);
+          setPendingConnectError(null);
+        } else if (extractedConnect.error) {
+          setPendingConnectError(extractedConnect.error);
+        }
+      }
+      const extractedEmail = extractVerifyEmailTokenFromLocation(window.location);
+      if (extractedEmail.hadVerifyParam) {
+        try {
+          window.history.replaceState(null, "", extractedEmail.cleanUrl);
+        } catch {}
+        if (extractedEmail.token) {
+          void confirmEmailVerifyApi({ token: extractedEmail.token })
+            .then(() => {
+              flash("Email address verified for Honeypot Wallet!");
+            })
+            .catch((err: any) => {
+              flash(err?.message || "Email verification link is invalid or expired.");
+            });
+        }
       }
       return extracted.uri;
     };
@@ -361,6 +486,20 @@ export const App: React.FC = () => {
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
   }, [flash]);
+
+  useEffect(() => {
+    if (session && pendingTag40Error) {
+      flash(`Invalid tag40 request link: ${pendingTag40Error}`);
+      setPendingTag40Error(null);
+    }
+  }, [session, pendingTag40Error, flash]);
+
+  useEffect(() => {
+    if (session && pendingConnectError) {
+      flash(pendingConnectError);
+      setPendingConnectError(null);
+    }
+  }, [session, pendingConnectError, flash]);
 
   // `[C1]` Derive accounts ONLY when key-derivation inputs actually change (NOT on unrelated
   // session mutations like `cloudSynced`, network switch, or activity log appends!), preventing
@@ -1184,6 +1323,122 @@ export const App: React.FC = () => {
   }, []);
 
   // Keep read-only public MCP account directory synced ONLY when THIS vault explicitly opted in (`payload.mcpLinked === true`).
+  const ensureContactInboxKey = useCallback(async (): Promise<VaultContactInboxKey> => {
+    const cur = latestSessionRef.current;
+    if (!cur) throw new Error("Honeypot is locked.");
+    if (cur.payload.contactInboxKey?.publicJwk && cur.payload.contactInboxKey?.privateJwk) {
+      return cur.payload.contactInboxKey;
+    }
+    const generated = await generateContactInboxKeypair();
+    await persistPayload((prev) => ({
+      ...prev,
+      contactInboxKey: prev.contactInboxKey ?? generated,
+    }));
+    return latestSessionRef.current?.payload.contactInboxKey ?? generated;
+  }, [persistPayload]);
+
+  const syncConnectInbox = useCallback(async (): Promise<{ merged: number; rejected: number }> => {
+    const cur = latestSessionRef.current;
+    if (!cur || !cur.payload.contactInboxKey?.privateJwk) {
+      return { merged: 0, rejected: 0 };
+    }
+    const entries = await fetchConnectInboxApi({
+      vaultId: cur.vaultId,
+      authToken: cur.authToken,
+    });
+    if (entries.length === 0) return { merged: 0, rejected: 0 };
+
+    const privJwk = cur.payload.contactInboxKey.privateJwk;
+    const processedSks: string[] = [];
+    const decryptedUpdates: Array<{
+      token: string;
+      status: "approved" | "rejected";
+      respondedAtMs: number;
+      fallbackContactName?: string;
+      approvedItems?: Awaited<ReturnType<typeof decryptConnectResponse>>["items"];
+    }> = [];
+
+    for (const entry of entries) {
+      if (entry.status === "rejected") {
+        decryptedUpdates.push({
+          token: entry.token,
+          status: "rejected",
+          respondedAtMs: entry.respondedAtMs,
+        });
+        processedSks.push(entry.sk);
+      } else if (entry.status === "approved" && entry.encryptedPayload) {
+        try {
+          const plain = await decryptConnectResponse(
+            privJwk,
+            entry.encryptedPayload,
+            entry.token
+          );
+          decryptedUpdates.push({
+            token: entry.token,
+            status: "approved",
+            respondedAtMs: entry.respondedAtMs,
+            fallbackContactName: plain.responderLabel,
+            approvedItems: plain.items,
+          });
+          processedSks.push(entry.sk);
+        } catch {
+          // Skip entries that fail decryption without ACKing so no data is lost
+        }
+      }
+    }
+
+    let totalMerged = 0;
+    let totalRejected = 0;
+    if (decryptedUpdates.length > 0) {
+      await persistPayload((prev) => {
+        let contacts = prev.contacts ?? [];
+        let pendingAddressRequests = prev.pendingAddressRequests ?? [];
+        for (const upd of decryptedUpdates) {
+          const res = mergeDecryptedConnectResponseIntoVault(
+            { contacts, pendingAddressRequests },
+            upd
+          );
+          contacts = res.contacts;
+          pendingAddressRequests = res.pendingAddressRequests;
+          totalMerged += res.mergedCount;
+          totalRejected += res.rejectedCount;
+        }
+        return {
+          ...prev,
+          contacts,
+          pendingAddressRequests,
+        };
+      });
+    }
+
+    if (processedSks.length > 0) {
+      await ackConnectInboxApi({
+        vaultId: cur.vaultId,
+        authToken: cur.authToken,
+        sks: processedSks,
+      }).catch(() => {});
+    }
+    return { merged: totalMerged, rejected: totalRejected };
+  }, [persistPayload]);
+
+  // Auto-sync E2E-encrypted connect inbox once per unlock
+  useEffect(() => {
+    if (!session) {
+      inboxAutoSyncedVaultRef.current = null;
+      return;
+    }
+    if (!session.payload.contactInboxKey?.privateJwk) return;
+    if (inboxAutoSyncedVaultRef.current === session.vaultId) return;
+    inboxAutoSyncedVaultRef.current = session.vaultId;
+    void syncConnectInbox()
+      .then((res) => {
+        if (res.merged > 0) {
+          flash(`Synced ${res.merged} new encrypted contact address(es) from inbox!`);
+        }
+      })
+      .catch(() => {});
+  }, [session, syncConnectInbox, flash]);
+
   useEffect(() => {
     if (!session || !activeAccount) return;
     if (session.payload.mcpLinked !== true) return;
@@ -2568,6 +2823,43 @@ export const App: React.FC = () => {
           };
         }
       }
+    } else if (req.method === "fort_getTag40" || req.method === "fort_getContractTag") {
+      if (!activeAccount.fortitude) {
+        throw new Error("Active account has no Fortitude key.");
+      }
+      const validated = validateFortGetTag40Request({
+        reqChainId: req.chainId,
+        paramObj: req.params[0],
+      });
+      if (!validated.ok) {
+        await wcRef.current.respondToRequest(req, {
+          error: { code: validated.code, message: validated.error },
+        });
+        popRequest();
+        flash(validated.error);
+        return;
+      }
+      const reqCaip2 = req.chainId.startsWith("fortitude:")
+        ? req.chainId
+        : `fortitude:${validated.chainId}`;
+      assertSessionAccountAuthorized(reqCaip2, activeAccount.fortitude.address);
+      targetNet =
+        allNetworks.find(
+          (n) => n.kind === "fortitude" && n.chainId === validated.chainId
+        ) ?? activeNetwork;
+      const derived = await getFortShieldedContractTag40(
+        activeAccount.fortitude,
+        validated.contract,
+        validated.chainId
+      );
+      result = {
+        tag40: derived.tag40,
+        tag40_hex: derived.tag40Hex,
+        raw_tag_hex: derived.rawTagHex,
+        contract: derived.contract,
+        chain_id: derived.chainId,
+        chainId: derived.chainId,
+      };
     } else {
       throw new Error(`Unsupported WalletConnect method: ${req.method}`);
     }
@@ -2925,6 +3217,47 @@ export const App: React.FC = () => {
   const isActionRoute = pathname === "/action" || pathname.startsWith("/action/");
   const isOAuthAuthorizeRoute = pathname === "/oauth/authorize";
 
+  if (pendingApproveBatchId) {
+    return (
+      <>
+        <BulkAddressRequestApprovalPanel
+          batchId={pendingApproveBatchId}
+          unlocked={Boolean(session && activeAccount)}
+          vaultId={session?.vaultId}
+          authToken={session?.authToken}
+          requesterName={
+            session?.payload.verifiedEmail?.displayName || activeAccount?.label || "Honeypot User"
+          }
+          verifiedEmail={session?.payload.verifiedEmail}
+          existingContacts={session?.payload.contacts ?? []}
+          onEnsureInboxKey={ensureContactInboxKey}
+          onRecordCreatedRequests={async (created) => {
+            await persistPayload((prev) => {
+              const merged = upsertContactsForCreatedRequests(prev, created);
+              return {
+                ...prev,
+                contacts: merged.contacts,
+                pendingAddressRequests: merged.pendingAddressRequests,
+              };
+            });
+          }}
+          onAuthorizeAction={authorizeDestructiveAction}
+          onLock={() => lockWallet("Honeypot locked.")}
+        >
+          <Onboarding
+            onUnlocked={handleSessionUnlocked}
+            pendingWcUri={pendingWcUri}
+            pendingTag40Request={pendingTag40Request}
+            pendingConnectToken={pendingConnectToken}
+            pendingBatchId={pendingApproveBatchId}
+          />
+        </BulkAddressRequestApprovalPanel>
+        {weakPassphraseModal}
+        {passConfirmModal}
+      </>
+    );
+  }
+
   if (isDeployRoute) {
     return (
       <>
@@ -3131,7 +3464,14 @@ export const App: React.FC = () => {
   }
 
   if (!session || !activeAccount) {
-    return <Onboarding onUnlocked={handleSessionUnlocked} pendingWcUri={pendingWcUri} />;
+    return (
+      <Onboarding
+        onUnlocked={handleSessionUnlocked}
+        pendingWcUri={pendingWcUri}
+        pendingTag40Request={pendingTag40Request}
+        pendingConnectToken={pendingConnectToken}
+      />
+    );
   }
 
   const activeAddress =
@@ -3204,7 +3544,13 @@ export const App: React.FC = () => {
       recipientToCopy =
         asset === "FORT"
           ? await getFortShieldedAddressString(activeAccount.fortitude)
-          : bytesToHex(await getFortShieldedContractTag(activeAccount.fortitude, frc20Contract));
+          : (
+              await getFortShieldedContractTag40(
+                activeAccount.fortitude,
+                frc20Contract,
+                activeNetwork.chainId
+              )
+            ).tag40;
 
       const info = await getFortitudeFaucetInfo(activeNetwork).catch(() => null);
       if (shouldRedirectFaucetToGistUi(info)) {
@@ -3274,6 +3620,19 @@ export const App: React.FC = () => {
           </div>
 
           <div className="hp-header-actions">
+            <button
+              className="hp-pill-btn"
+              onClick={() => {
+                setContactsInitialTab("book");
+                setContactsInitialPreset(undefined);
+                setShowContacts(true);
+              }}
+              title="Passkey-Encrypted Address Book & Address Requests"
+            >
+              <Users size={14} />
+              Contacts{(session.payload.contacts?.length ?? 0) > 0 ? ` (${session.payload.contacts!.length})` : ""}
+            </button>
+
             <button
               className="hp-pill-btn"
               onClick={() => setShowWcModal(true)}
@@ -4338,11 +4697,18 @@ export const App: React.FC = () => {
           account={activeAccount}
           tokens={activeTokens.filter((t) => t.kind !== "reputation" && !t.nonTransferable)}
           balances={balances}
+          contacts={session.payload.contacts ?? []}
           initialToken={
             sendInitialToken && sendInitialToken.kind !== "reputation" && !sendInitialToken.nonTransferable
               ? sendInitialToken
               : undefined
           }
+          onRequestMissingTag40={(preset) => {
+            setShowSend(false);
+            setContactsInitialTab("request");
+            setContactsInitialPreset(preset);
+            setShowContacts(true);
+          }}
           onAuthorizeAction={authorizeDestructiveAction}
           onClose={() => setShowSend(false)}
           onSuccess={async (rec) => {
@@ -4399,6 +4765,128 @@ export const App: React.FC = () => {
             } else {
               setTimeout(() => void refreshBalances(), 2500);
             }
+          }}
+        />
+      )}
+
+      {/* Contacts & Address Requests Modal */}
+      {showContacts && (
+        <ContactsModal
+          vaultId={session.vaultId}
+          authToken={session.authToken}
+          requesterName={
+            session.payload.verifiedEmail?.displayName || activeAccount.label || "Honeypot User"
+          }
+          contacts={session.payload.contacts ?? []}
+          pendingRequests={session.payload.pendingAddressRequests ?? []}
+          verifiedEmail={session.payload.verifiedEmail}
+          mcpShareContacts={Boolean(session.payload.mcpShareContacts)}
+          initialTab={contactsInitialTab}
+          initialRequestPreset={contactsInitialPreset}
+          onUpdateContacts={async (nextContacts) => {
+            await persistPayload((prev) => ({ ...prev, contacts: nextContacts }));
+          }}
+          onUpdatePendingRequests={async (nextReqs) => {
+            await persistPayload((prev) => ({ ...prev, pendingAddressRequests: nextReqs }));
+          }}
+          onRecordCreatedRequests={async (created) => {
+            await persistPayload((prev) => {
+              const merged = upsertContactsForCreatedRequests(prev, created);
+              return {
+                ...prev,
+                contacts: merged.contacts,
+                pendingAddressRequests: merged.pendingAddressRequests,
+              };
+            });
+          }}
+          onUpdateVerifiedEmail={async (rec) => {
+            await persistPayload((prev) => ({ ...prev, verifiedEmail: rec }));
+          }}
+          onToggleMcpShareContacts={async (enabled) => {
+            let inboxKey = session.payload.contactInboxKey;
+            if (enabled && !inboxKey) {
+              inboxKey = await ensureContactInboxKey();
+            }
+            await persistPayload((prev) => ({
+              ...prev,
+              mcpShareContacts: enabled,
+              ...(inboxKey ? { contactInboxKey: prev.contactInboxKey ?? inboxKey } : {}),
+            }));
+          }}
+          onEnsureInboxKey={ensureContactInboxKey}
+          onSyncInbox={syncConnectInbox}
+          onAuthorizeAction={authorizeDestructiveAction}
+          onClose={() => {
+            setShowContacts(false);
+            setContactsInitialPreset(undefined);
+          }}
+        />
+      )}
+
+      {/* Recipient /connect/XXXXX-XXXXX-XXXXX Approval Modal */}
+      {pendingConnectToken && (
+        <ConnectApprovalModal
+          token={pendingConnectToken}
+          account={activeAccount}
+          accounts={derivedAccounts}
+          onSelectAccount={(accountId) => {
+            void persistPayload((prev) => ({ ...prev, activeAccountId: accountId }));
+          }}
+          onAuthorizeAction={authorizeDestructiveAction}
+          onClose={() => {
+            clearPendingConnectToken();
+            setPendingConnectToken(null);
+          }}
+          onCompleted={(info) => {
+            clearPendingConnectToken();
+            flash(
+              info.action === "approved"
+                ? `Encrypted & shared ${info.sharedCount} address(es) with ${info.requesterName}.`
+                : `Rejected address request from ${info.requesterName}.`
+            );
+          }}
+        />
+      )}
+
+      {/* Deep-linked Contract Tag40 Request Consent Modal */}
+      {pendingTag40Request && (
+        <Tag40RequestModal
+          request={pendingTag40Request}
+          account={activeAccount}
+          accounts={derivedAccounts}
+          onSelectAccount={(accountId) => {
+            void persistPayload((prev) => ({ ...prev, activeAccountId: accountId }));
+          }}
+          onAuthorizeAction={authorizeDestructiveAction}
+          onClose={() => {
+            clearPendingTag40Request();
+            setPendingTag40Request(null);
+          }}
+          onApproved={(info) => {
+            clearPendingTag40Request();
+            const targetNet =
+              allNetworks.find((n) => n.kind === "fortitude" && n.chainId === info.chainId) ??
+              activeNetwork;
+            void persistPayload((prev) => ({
+              ...prev,
+              activity: [
+                {
+                  id: `tag40_${Date.now()}`,
+                  ts: Date.now(),
+                  chainKey: targetNet.key,
+                  chainName: targetNet.shortName,
+                  type: "wc" as const,
+                  summary: info.deliveredViaWebhook
+                    ? `Shared Tag40 to ${info.webhookHost ?? "webhook"}`
+                    : `Approved Tag40 (${info.contract.slice(0, 12)}…)`,
+                  amount: "",
+                  symbol: targetNet.symbol,
+                  from: activeAccount.fortitude?.address ?? "",
+                  status: "confirmed" as const,
+                },
+                ...prev.activity,
+              ].slice(0, 60),
+            }));
           }}
         />
       )}
@@ -4505,14 +4993,7 @@ export const App: React.FC = () => {
               flash("Rejected session: no supported networks or methods for this account.");
               return;
             }
-            let fortitudeMeta:
-              | {
-                  shieldedDisplayId?: string;
-                  shieldedRecipientHash?: string;
-                  publicKeyHex?: string;
-                  contractTags?: Record<string, string>;
-                }
-              | undefined;
+            let fortitudeMeta: WcFortitudeMeta | undefined;
             if (
               approvedChains.some((c) => c.startsWith("fortitude:")) &&
               activeAccount.fortitude
@@ -4537,11 +5018,40 @@ export const App: React.FC = () => {
                 });
               }
               if (approvedContractTagTargets.length > 0) {
+                const approvedFortChainIds = approvedChains
+                  .map((c) => parseFortitudeCaip2(c))
+                  .filter((id): id is number => id === 4314 || id === 4134);
+                const defaultFortChainId =
+                  activeNetwork.kind === "fortitude" &&
+                  approvedFortChainIds.includes(activeNetwork.chainId)
+                    ? activeNetwork.chainId
+                    : approvedFortChainIds[0] ?? 4314;
+
                 const contractTags: Record<string, string> = {};
+                const contractTagDetails: Record<string, WcContractTagEntry> = {};
+                const contractRawTags: Record<string, string> = {};
                 for (const target of approvedContractTagTargets) {
                   try {
-                    const tagBytes = await getFortShieldedContractTag(fortAcct, target);
-                    contractTags[target] = bytesToHex(tagBytes);
+                    const knownTarget = getKnownFortitudeContract(target);
+                    const targetChainId =
+                      approvedFortChainIds.length === 1
+                        ? approvedFortChainIds[0]
+                        : knownTarget && approvedFortChainIds.includes(knownTarget.chainId)
+                          ? knownTarget.chainId
+                          : defaultFortChainId;
+                    const derived = await getFortShieldedContractTag40(
+                      fortAcct,
+                      target,
+                      targetChainId
+                    );
+                    contractTags[target] = derived.tag40;
+                    contractRawTags[target] = derived.rawTagHex;
+                    contractTagDetails[target] = {
+                      tag40: derived.tag40,
+                      tag40_hex: derived.tag40Hex,
+                      raw_tag_hex: derived.rawTagHex,
+                      chain_id: derived.chainId,
+                    };
                   } catch (err) {
                     console.error("[honeypot:wc] deriveContractTag failed", {
                       reason: err instanceof Error ? err.message : "unknown_error",
@@ -4550,6 +5060,9 @@ export const App: React.FC = () => {
                 }
                 if (Object.keys(contractTags).length > 0) {
                   fortitudeMeta.contractTags = contractTags;
+                  fortitudeMeta.contractTagDetails = contractTagDetails;
+                  fortitudeMeta.contractTag40s = contractTagDetails;
+                  fortitudeMeta.contractRawTags = contractRawTags;
                 }
               }
             }

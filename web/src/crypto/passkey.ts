@@ -72,6 +72,72 @@ export interface SessionSecretsPlaintext {
   authHash: string;
 }
 
+export interface AddressRequestItem {
+  id: string;
+  kind: "evm" | "fortitude_native" | "fortitude_tag40";
+  chainId?: number;
+  chainName?: string;
+  contract?: string;
+  tokenSymbol?: string;
+  label?: string;
+  amount?: string;
+}
+
+export interface VaultContactFortitudeTag {
+  chainId: number;
+  contract: string;
+  symbol?: string;
+  label?: string;
+  tag40: string;
+  collectedAt: number;
+}
+
+export interface VaultContact {
+  id: string;
+  name: string;
+  email?: string;
+  social?: {
+    x?: string;
+    telegram?: string;
+    note?: string;
+  };
+  evmAddress?: string;
+  fortitudeForts3?: string;
+  fortitudeTags: VaultContactFortitudeTag[];
+  /** Contact lifecycle status: `pending` until first address is received, then `active` (or `rejected` if declined with no addresses). */
+  status?: "pending" | "active" | "rejected";
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface VaultContactInboxKey {
+  kty: "EC";
+  crv: "P-256";
+  publicJwk: JsonWebKey;
+  privateJwk: JsonWebKey;
+  createdAt: number;
+}
+
+export interface PendingAddressRequest {
+  token: string;
+  contactId?: string;
+  contactName: string;
+  recipientEmail?: string;
+  channel: "email" | "social" | "link";
+  note?: string;
+  items: AddressRequestItem[];
+  createdAt: number;
+  expiresAt: number;
+  status: "pending" | "approved" | "rejected" | "expired";
+  respondedAt?: number;
+}
+
+export interface VerifiedEmailRecord {
+  email: string;
+  verifiedAt: number;
+  displayName?: string;
+}
+
 export interface VaultPayload {
   version: 1;
   createdAt: number;
@@ -122,6 +188,16 @@ export interface VaultPayload {
   mcpLinked?: boolean;
   /** Explicit per-account opt-in list for MCP directory sync (`PRIVACY-004`, defaults to active account only). */
   mcpSharedAccountIds?: string[];
+  /** Explicit user opt-in toggle to sync non-secret contacts + public inbox key to MCP profile. */
+  mcpShareContacts?: boolean;
+  /** Passkey-encrypted Address Book contacts (never stored plaintext on server). */
+  contacts?: VaultContact[];
+  /** Persistent ECDH P-256 keypair inside encrypted vault for E2E-encrypted `/connect/...` replies. */
+  contactInboxKey?: VaultContactInboxKey;
+  /** Outgoing `/connect/XXXXX-XXXXX-XXXXX` address requests tracked locally in encrypted vault. */
+  pendingAddressRequests?: PendingAddressRequest[];
+  /** User's verified email address (verified via `noreply@grexie.com`) stored in encrypted vault. */
+  verifiedEmail?: VerifiedEmailRecord;
   customTokens: {
     chainKey: string;
     address: string;

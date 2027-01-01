@@ -29,6 +29,7 @@ const ALLOWED_QUERY_PARAMS = new Set([
 const SENSITIVE_ROUTE_PREFIXES = new Set([
   "action",
   "approve",
+  "connect",
   "sign",
   "send",
   "oauth",
@@ -206,6 +207,7 @@ function sanitizePathname(rawPath: string): string {
     if (
       /^0x[0-9a-f]{16,}$/i.test(seg) ||
       /^fort1[a-z0-9]{20,}$/i.test(seg) ||
+      /^ft1[a-z0-9]{20,}$/i.test(seg) ||
       /^forts[123]:[A-Za-z0-9_-]+$/i.test(seg) ||
       /^[0-9a-f]{64}$/i.test(seg) ||
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg) ||

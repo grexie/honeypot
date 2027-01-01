@@ -281,6 +281,9 @@ test("All sensitive wallet, modal, QR, backup, and consent components mark ph-no
     "../src/App.tsx",
     "../src/components/AccountsModal.tsx",
     "../src/components/ActionIntentPanel.tsx",
+    "../src/components/BulkAddressRequestApprovalPanel.tsx",
+    "../src/components/ConnectApprovalModal.tsx",
+    "../src/components/ContactsModal.tsx",
     "../src/components/DappPlayground.tsx",
     "../src/components/DeployIntentPanel.tsx",
     "../src/components/McpAuthorizePanel.tsx",
@@ -290,6 +293,7 @@ test("All sensitive wallet, modal, QR, backup, and consent components mark ph-no
     "../src/components/SeedVaultModal.tsx",
     "../src/components/SendModal.tsx",
     "../src/components/SwapBridgePanel.tsx",
+    "../src/components/Tag40RequestModal.tsx",
     "../src/components/WalletConnectModal.tsx",
   ];
   for (const rel of mustHavePiiMarkers) {

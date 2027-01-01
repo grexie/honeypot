@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   Copy,
   ExternalLink,
   Fingerprint,
+  Globe,
   Lock,
   Send,
   Shield,
@@ -18,6 +20,8 @@ import {
   fortShieldedCallFee,
   FORT_SHIELDED_TRANSFER_FEE,
   getFortShieldedContractTag,
+  getFortShieldedContractTag40,
+  type DerivedContractTag40,
 } from "../crypto/fortitude";
 import {
   buildFrc34ClaimFromEscrowEnvelope,
@@ -54,6 +58,11 @@ import {
 } from "../services/shieldedActions";
 import { decodeEvmCalldata, decodeFrc20Calldata } from "../services/calldataDecoders";
 import { simulateFortitudeWriteCall } from "../services/oracleBridge";
+import {
+  deliverTag40ViaServer,
+  validateTag40WebhookUrlClient,
+} from "../services/tag40Request";
+import { getKnownFortitudeContract } from "../services/tokens";
 import { fetchVerifiedContractCircuits } from "../services/verifiedCircuits";
 import type { NetworkConfig } from "../services/networks";
 import {
@@ -84,6 +93,7 @@ interface StagedActionIntent {
     | "scoped_permit"
     | "shielded_action"
     | "scoped_tags"
+    | "request_tag40"
     | "claim_commitment"
     | "shielded_balance";
   chain_id: number;
@@ -101,6 +111,7 @@ interface StagedActionIntent {
   tx_url?: string;
   permit_artifact?: Record<string, any>;
   contract_tags?: Record<string, string>;
+  tag40_result?: Record<string, any>;
   claim_result?: Record<string, any>;
   shielded_balances?: ShieldedBalanceResponseItem[];
   public_inputs?: Record<string, string>;
@@ -173,6 +184,10 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
   const [txHash, setTxHash] = useState<string | null>(null);
   const [signedPermit, setSignedPermit] = useState<SignedFrc2634ScopedPermit | null>(null);
   const [derivedTags, setDerivedTags] = useState<Record<string, string> | null>(null);
+  const [tag40Result, setTag40Result] = useState<Record<string, any> | null>(null);
+  const [tag40Preview, setTag40Preview] = useState<DerivedContractTag40 | null>(null);
+  const [tag40PreviewErr, setTag40PreviewErr] = useState<string | null>(null);
+  const [copiedTag40Backup, setCopiedTag40Backup] = useState(false);
   const [claimResult, setClaimResult] = useState<Record<string, any> | null>(null);
   const [balanceResult, setBalanceResult] = useState<ShieldedBalanceResponseItem[] | null>(null);
   const [txHashesResult, setTxHashesResult] = useState<string[] | null>(null);
@@ -267,6 +282,33 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
     };
   }, [unlocked, action, targetNetwork, activeAccount?.fortitude]);
 
+  useEffect(() => {
+    setTag40Preview(null);
+    setTag40PreviewErr(null);
+    if (!unlocked || !action || action.kind !== "request_tag40") return;
+    if (!activeAccount?.fortitude) {
+      setTag40PreviewErr("Selected account does not have a Fortitude key.");
+      return;
+    }
+    let cancelled = false;
+    void getFortShieldedContractTag40(
+      activeAccount.fortitude,
+      action.target,
+      action.chain_id
+    )
+      .then((res) => {
+        if (!cancelled) setTag40Preview(res);
+      })
+      .catch((err: any) => {
+        if (!cancelled) {
+          setTag40PreviewErr(err instanceof Error ? err.message : "Failed to derive contract tag40.");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [unlocked, action, activeAccount?.fortitude]);
+
   const authHeaders = useMemo((): Record<string, string> => {
     const h: Record<string, string> = {};
     if (vaultId) h["X-Honeypot-Vault-Id"] = vaultId;
@@ -323,6 +365,9 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
         }
         if (data.status === "completed" && data.contract_tags) {
           setDerivedTags(data.contract_tags as Record<string, string>);
+        }
+        if (data.status === "completed" && data.tag40_result) {
+          setTag40Result(data.tag40_result as Record<string, any>);
         }
         if (data.status === "completed" && data.claim_result) {
           setClaimResult(data.claim_result as Record<string, any>);
@@ -464,6 +509,65 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
         return;
       }
 
+      if (action.kind === "request_tag40") {
+        if (!activeAccount.fortitude) {
+          throw new Error("Selected account does not have a Fortitude key.");
+        }
+        setBusyLabel("Deriving Contract-Scoped Tag40 in RAM...");
+        const derived = await getFortShieldedContractTag40(
+          activeAccount.fortitude,
+          action.target,
+          action.chain_id
+        );
+        const webhookUrl =
+          typeof action.payload?.webhook_url === "string"
+            ? action.payload.webhook_url.trim()
+            : "";
+        const userData =
+          typeof action.payload?.user_data === "string"
+            ? action.payload.user_data
+            : undefined;
+        let webhookStatus: number | undefined;
+        if (webhookUrl) {
+          setBusyLabel("Relaying Tag40 via Honeypot Server Webhook...");
+          const delivered = await deliverTag40ViaServer({
+            webhookUrl,
+            chainId: action.chain_id,
+            contract: action.target,
+            tag40: derived.tag40,
+            tag40Hex: derived.tag40Hex,
+            userData,
+          });
+          if (!delivered.ok) {
+            throw new Error(
+              delivered.error ||
+                "Server-side webhook delivery failed. You can retry or copy your ft1… tag40 below."
+            );
+          }
+          webhookStatus = delivered.status ?? 200;
+        }
+        const t40Res: Record<string, any> = {
+          tag40: derived.tag40,
+          tag40_hex: derived.tag40Hex,
+          raw_tag_hex: derived.rawTagHex,
+          contract: derived.contract,
+          chain_id: derived.chainId,
+          ...(webhookUrl ? { webhook_delivered: true, webhook_status: webhookStatus } : {}),
+        };
+        const compRes = await fetch(`/api/mcp/action/${encodeURIComponent(action.action_id)}/complete`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...authHeaders },
+          body: JSON.stringify({ vaultId, authToken, tag40_result: t40Res }),
+        });
+        if (!compRes.ok) {
+          const errBody = await compRes.json().catch(() => ({}));
+          throw new Error(errBody.error || `Failed to complete tag40 request (HTTP ${compRes.status})`);
+        }
+        setTag40Result(t40Res);
+        setBusy(false);
+        return;
+      }
+
       if (action.kind === "scoped_tags") {
         if (!activeAccount.fortitude) {
           throw new Error("Selected account does not have a Fortitude key.");
@@ -475,12 +579,16 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
         if (consented.length === 0) {
           throw new Error("Select at least one contract address to derive and share.");
         }
-        setBusyLabel("Deriving Scoped Contract Tags in RAM...");
+        setBusyLabel("Deriving Scoped Contract Tag40s in RAM...");
         await ensureFortZkReady();
         const tagsOut: Record<string, string> = {};
         for (const addr of consented) {
-          const tagBytes = await getFortShieldedContractTag(activeAccount.fortitude, addr);
-          tagsOut[addr] = `0x${bytesToHex(tagBytes)}`;
+          const derived = await getFortShieldedContractTag40(
+            activeAccount.fortitude,
+            addr,
+            action.chain_id
+          );
+          tagsOut[addr] = derived.tag40;
         }
         const compRes = await fetch(`/api/mcp/action/${encodeURIComponent(action.action_id)}/complete`, {
           method: "POST",
@@ -1111,6 +1219,7 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
     txHash ||
       (action?.kind === "scoped_permit" && signedPermit) ||
       derivedTags ||
+      tag40Result ||
       claimResult ||
       balanceResult ||
       (txHashesResult && txHashesResult.length > 0)
@@ -1157,8 +1266,27 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
     if (targetNetwork?.kind === "evm") {
       return { kind: "evm" as const, decoded: decodeEvmCalldata(action.calldata_hex) };
     }
-    return { kind: "frc20" as const, decoded: decodeFrc20Calldata(action.calldata_hex) };
+    return {
+      kind: "frc20" as const,
+      decoded: decodeFrc20Calldata(action.calldata_hex, {
+        chainId: action.chain_id,
+        contractAddress: action.target,
+      }),
+    };
   }, [action, targetNetwork?.kind]);
+  const tag40WebhookCheck = useMemo(() => {
+    if (action?.kind !== "request_tag40") return null;
+    const raw =
+      typeof action.payload?.webhook_url === "string"
+        ? action.payload.webhook_url.trim()
+        : "";
+    if (!raw) return null;
+    return validateTag40WebhookUrlClient(raw);
+  }, [action]);
+  const knownActionTarget = useMemo(() => {
+    if (!action?.target) return null;
+    return getKnownFortitudeContract(action.target, action.chain_id);
+  }, [action?.target, action?.chain_id]);
 
   const formatDisplayValue = (v: unknown): string => {
     if (typeof v === "object" && v !== null) {
@@ -1213,13 +1341,15 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                 ? "Authorize Scoped Permit"
                 : action?.kind === "shielded_action"
                   ? "Authorize Shielded Action"
-                  : action?.kind === "scoped_tags"
-                    ? "Share Scoped Contract Tags"
-                    : action?.kind === "claim_commitment"
-                      ? "Derive Claim Commitment"
-                      : action?.kind === "shielded_balance"
-                        ? "Share Shielded Balances"
-                        : "Authorize Transaction"}
+                  : action?.kind === "request_tag40"
+                    ? "Approve Contract Tag40 Request"
+                    : action?.kind === "scoped_tags"
+                      ? "Share Scoped Contract Tags"
+                      : action?.kind === "claim_commitment"
+                        ? "Derive Claim Commitment"
+                        : action?.kind === "shielded_balance"
+                          ? "Share Shielded Balances"
+                          : "Authorize Transaction"}
             </div>
             <span className="hp-badge purple">Passkey Protected</span>
           </div>
@@ -1246,14 +1376,30 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                 <strong>
                   {txHash
                     ? "Transaction Confirmed & Broadcast!"
-                    : claimResult
-                      ? "Wallet Claim Commitment Derived!"
-                      : balanceResult
-                        ? "Consented Shielded Balances Shared!"
-                        : derivedTags
-                          ? "Scoped Contract Tags Shared!"
-                          : "FRC-2634 Scoped Permit Signed Locally!"}
+                    : tag40Result
+                      ? tag40Result.webhook_delivered
+                        ? "Contract Tag40 Approved & Relayed to Webhook!"
+                        : "Contract Tag40 Approved & Shared!"
+                      : claimResult
+                        ? "Wallet Claim Commitment Derived!"
+                        : balanceResult
+                          ? "Consented Shielded Balances Shared!"
+                          : derivedTags
+                            ? "Scoped Contract Tags Shared!"
+                            : "FRC-2634 Scoped Permit Signed Locally!"}
                 </strong>
+                {tag40Result && (
+                  <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
+                    <div className="hp-mono" style={{ fontSize: "0.73rem", wordBreak: "break-all" }}>
+                      Tag40: {String(tag40Result.tag40 || "")}
+                    </div>
+                    {tag40Result.webhook_delivered && (
+                      <div style={{ fontSize: "0.73rem" }}>
+                        Webhook delivered via Honeypot relay (HTTP {String(tag40Result.webhook_status ?? 200)}).
+                      </div>
+                    )}
+                  </div>
+                )}
                 {claimResult && (
                   <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
                     <div className="hp-mono" style={{ fontSize: "0.71rem", wordBreak: "break-all" }}>
@@ -1312,6 +1458,20 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                   </div>
                 )}
               </div>
+              {tag40Result?.tag40 && (
+                <button
+                  type="button"
+                  className="hp-btn-secondary"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(String(tag40Result.tag40));
+                    setCopiedTag40Backup(true);
+                    setTimeout(() => setCopiedTag40Backup(false), 1800);
+                  }}
+                >
+                  {copiedTag40Backup ? <Check size={14} /> : <Copy size={14} />}
+                  {copiedTag40Backup ? "Copied ft1… Tag40!" : "Copy ft1… Tag40 (Backup)"}
+                </button>
+              )}
               {signedPermit && !txHash && (
                 <button
                   type="button"
@@ -1374,13 +1534,15 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                         ? "FRC-2634 Scoped Permit"
                         : action.kind === "shielded_action"
                           ? `Shielded L2 · ${shieldedNormalized?.actionType ?? "invalid"}`
-                          : action.kind === "scoped_tags"
-                            ? `Scoped Tags (${scopedTagsList.length})`
-                            : action.kind === "claim_commitment"
-                              ? "Wallet Claim Commitment"
-                              : action.kind === "shielded_balance"
-                                ? "Shielded Balance Read"
-                                : "Contract Call"}
+                          : action.kind === "request_tag40"
+                            ? "Contract Tag40 (ft1…)"
+                            : action.kind === "scoped_tags"
+                              ? `Scoped Tag40s (${scopedTagsList.length})`
+                              : action.kind === "claim_commitment"
+                                ? "Wallet Claim Commitment"
+                                : action.kind === "shielded_balance"
+                                  ? "Shielded Balance Read"
+                                  : "Contract Call"}
                   </span>
                 </div>
 
@@ -1814,41 +1976,187 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                   </div>
                 )}
 
+                {action.kind === "request_tag40" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <div>
+                      <div className="hp-row" style={{ marginBottom: 3 }}>
+                        <span className="hp-muted" style={{ fontSize: "0.74rem" }}>Target Contract</span>
+                        {knownActionTarget ? (
+                          <span className="hp-badge green">
+                            <ShieldCheck size={11} /> {knownActionTarget.badge}
+                          </span>
+                        ) : (
+                          <span className="hp-badge">Custom Contract</span>
+                        )}
+                      </div>
+                      {knownActionTarget && (
+                        <div style={{ fontWeight: 600, fontSize: "0.8rem", marginBottom: 2 }}>
+                          {knownActionTarget.name}
+                        </div>
+                      )}
+                      <div className="hp-mono" style={{ fontSize: "0.73rem", wordBreak: "break-all" }}>
+                        {action.target}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="hp-muted" style={{ fontSize: "0.74rem", marginBottom: 3 }}>
+                        Derived <code>ft1…</code> Tag40 Preview ({activeAccount?.label || "active account"})
+                      </div>
+                      <div
+                        className="hp-mono"
+                        style={{
+                          fontSize: "0.74rem",
+                          wordBreak: "break-all",
+                          padding: "6px 8px",
+                          borderRadius: 6,
+                          background: "rgba(147, 64, 255, 0.06)",
+                          color: tag40PreviewErr ? "#f87171" : "var(--addr-text)",
+                        }}
+                      >
+                        {tag40Preview?.tag40 || tag40PreviewErr || "Deriving ft1… tag40 in local WASM…"}
+                      </div>
+                      {tag40Preview && (
+                        <button
+                          type="button"
+                          className="hp-btn-secondary"
+                          style={{ marginTop: 6, padding: "5px 10px", fontSize: "0.74rem" }}
+                          onClick={() => {
+                            void navigator.clipboard.writeText(tag40Preview.tag40);
+                            setCopiedTag40Backup(true);
+                            setTimeout(() => setCopiedTag40Backup(false), 1800);
+                          }}
+                        >
+                          {copiedTag40Backup ? <Check size={13} /> : <Copy size={13} />}
+                          {copiedTag40Backup ? "Copied ft1… Tag40!" : "Copy ft1… Tag40 Preview"}
+                        </button>
+                      )}
+                    </div>
+
+                    {tag40WebhookCheck && !tag40WebhookCheck.ok && (
+                      <div className="hp-alert error" style={{ marginBottom: 0, fontSize: "0.74rem" }}>
+                        <AlertTriangle size={13} style={{ display: "inline", marginRight: 5 }} />
+                        <strong>Invalid Webhook Destination:</strong> {tag40WebhookCheck.error}
+                      </div>
+                    )}
+
+                    {tag40WebhookCheck && tag40WebhookCheck.ok && (
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: 8,
+                          background: "rgba(147, 64, 255, 0.06)",
+                          border: "1px solid rgba(147, 64, 255, 0.25)",
+                          fontSize: "0.74rem",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 5,
+                        }}
+                      >
+                        <div className="hp-row">
+                          <span style={{ fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 5 }}>
+                            <Globe size={13} /> Server-Side Webhook Destination
+                          </span>
+                          <span className="hp-mono" style={{ fontWeight: 700 }}>
+                            {tag40WebhookCheck.host}
+                          </span>
+                        </div>
+                        <div className="hp-mono" style={{ fontSize: "0.69rem", wordBreak: "break-all" }}>
+                          {tag40WebhookCheck.url}
+                        </div>
+                        <div className="hp-muted" style={{ fontSize: "0.71rem" }}>
+                          Delivered server-side via Honeypot (<code>POST /api/tag40/deliver</code>) —
+                          never directly from your browser.
+                        </div>
+                        {tag40WebhookCheck.isThirdParty && (
+                          <div className="hp-alert warn" style={{ margin: 0, fontSize: "0.72rem" }}>
+                            <AlertTriangle size={12} style={{ display: "inline", marginRight: 5 }} />
+                            <strong>Third-Party Webhook Host:</strong>{" "}
+                            <code>{tag40WebhookCheck.host}</code> is outside <code>grexie.com</code>.
+                          </div>
+                        )}
+                        {typeof action.payload?.user_data === "string" && (
+                          <div>
+                            <div className="hp-muted" style={{ fontSize: "0.71rem", marginBottom: 2 }}>
+                              Supplied <code>user_data</code> (echoed to webhook):
+                            </div>
+                            <pre
+                              className="hp-mono"
+                              style={{
+                                margin: 0,
+                                padding: "5px 7px",
+                                borderRadius: 5,
+                                background: "rgba(0,0,0,0.16)",
+                                fontSize: "0.69rem",
+                                whiteSpace: "pre-wrap",
+                                wordBreak: "break-all",
+                                maxHeight: 96,
+                                overflowY: "auto",
+                              }}
+                            >
+                              {action.payload.user_data}
+                            </pre>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="hp-alert" style={{ marginTop: 2, marginBottom: 0, fontSize: "0.74rem" }}>
+                      <ShieldCheck size={13} style={{ display: "inline", marginRight: 5 }} />
+                      This <code>tag40</code> is scoped exclusively to this contract and Chain{" "}
+                      {action.chain_id}. It cannot spend funds or link your identity across other contracts.
+                    </div>
+                  </div>
+                )}
+
                 {action.kind === "scoped_tags" && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     <div className="hp-muted" style={{ fontSize: "0.74rem" }}>
-                      Select which contracts may have your per-contract scoped <code>tag32</code>{" "}
-                      derived and shared back to the requesting agent:
+                      Select which contracts may have your per-contract scoped <code>ft1…</code>{" "}
+                      <code>tag40</code> derived and shared back to the requesting agent:
                     </div>
-                    {scopedTagsList.map((addr) => (
-                      <label
-                        key={addr}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 8,
-                          cursor: "pointer",
-                          padding: "5px 7px",
-                          borderRadius: 6,
-                          background: "rgba(147, 64, 255, 0.06)",
-                        }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={consentedTagContracts[addr] !== false}
-                          onChange={(e) =>
-                            setConsentedTagContracts((prev) => ({
-                              ...prev,
-                              [addr]: e.target.checked,
-                            }))
-                          }
-                          style={{ accentColor: "#9340ff" }}
-                        />
-                        <span className="hp-mono" style={{ fontSize: "0.71rem", wordBreak: "break-all" }}>
-                          {addr}
-                        </span>
-                      </label>
-                    ))}
+                    {scopedTagsList.map((addr) => {
+                      const known = getKnownFortitudeContract(addr, action.chain_id);
+                      return (
+                        <label
+                          key={addr}
+                          style={{
+                            display: "flex",
+                            alignItems: "flex-start",
+                            gap: 8,
+                            cursor: "pointer",
+                            padding: "5px 7px",
+                            borderRadius: 6,
+                            background: "rgba(147, 64, 255, 0.06)",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={consentedTagContracts[addr] !== false}
+                            onChange={(e) =>
+                              setConsentedTagContracts((prev) => ({
+                                ...prev,
+                                [addr]: e.target.checked,
+                              }))
+                            }
+                            style={{ accentColor: "#9340ff", marginTop: 2 }}
+                          />
+                          <div style={{ flex: 1 }}>
+                            {known && (
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 2 }}>
+                                <strong style={{ fontSize: "0.73rem" }}>{known.name}</strong>
+                                <span className="hp-badge green" style={{ fontSize: "0.66rem", padding: "1px 6px" }}>
+                                  {known.badge}
+                                </span>
+                              </div>
+                            )}
+                            <span className="hp-mono" style={{ fontSize: "0.71rem", wordBreak: "break-all" }}>
+                              {addr}
+                            </span>
+                          </div>
+                        </label>
+                      );
+                    })}
                   </div>
                 )}
 
@@ -1930,7 +2238,9 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                     {action.kind === "contract_call" && decodedContractCall?.decoded && (
                       <div
                         className={`hp-alert ${
-                          (decodedContractCall.kind === "frc20" && decodedContractCall.decoded.isUnlimited) ||
+                          (decodedContractCall.kind === "frc20" &&
+                            (decodedContractCall.decoded.isHighRisk ||
+                              decodedContractCall.decoded.isUnlimited)) ||
                           (decodedContractCall.kind === "evm" && decodedContractCall.decoded.isHighRisk)
                             ? "error"
                             : ""
@@ -1940,11 +2250,32 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                         <div>
                           <strong>Decoded Call:</strong> {decodedContractCall.decoded.action}
                         </div>
-                        {decodedContractCall.kind === "frc20" && decodedContractCall.decoded.tagHex && (
-                          <div className="hp-mono" style={{ wordBreak: "break-all" }}>
-                            Tag: 0x{decodedContractCall.decoded.tagHex}
-                          </div>
-                        )}
+                        {decodedContractCall.kind === "frc20" &&
+                          decodedContractCall.decoded.summary && (
+                            <div style={{ marginTop: 2 }}>{decodedContractCall.decoded.summary}</div>
+                          )}
+                        {decodedContractCall.kind === "frc20" &&
+                          decodedContractCall.decoded.fromTag40 && (
+                            <div className="hp-mono" style={{ wordBreak: "break-all" }}>
+                              From Tag40: {decodedContractCall.decoded.fromTag40}
+                            </div>
+                          )}
+                        {decodedContractCall.kind === "frc20" &&
+                          (decodedContractCall.decoded.tag40 ? (
+                            <div className="hp-mono" style={{ wordBreak: "break-all" }}>
+                              Tag40: {decodedContractCall.decoded.tag40}
+                            </div>
+                          ) : decodedContractCall.decoded.tagHex ? (
+                            <div className="hp-mono" style={{ wordBreak: "break-all" }}>
+                              Tag: 0x{decodedContractCall.decoded.tagHex}
+                            </div>
+                          ) : null)}
+                        {decodedContractCall.kind === "frc20" &&
+                          decodedContractCall.decoded.targetAddress && (
+                            <div className="hp-mono" style={{ wordBreak: "break-all" }}>
+                              Target Address: {decodedContractCall.decoded.targetAddress}
+                            </div>
+                          )}
                         {decodedContractCall.kind === "evm" && decodedContractCall.decoded.target && (
                           <div className="hp-mono" style={{ wordBreak: "break-all" }}>
                             Target: {decodedContractCall.decoded.target}
@@ -1958,11 +2289,19 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                               : decodedContractCall.decoded.rawAmount.toString()}
                           </div>
                         )}
-                        {decodedContractCall.kind === "frc20" && decodedContractCall.decoded.isUnlimited && (
-                          <div style={{ marginTop: 3 }}>
-                            <strong>HIGH RISK:</strong> Grants unlimited token spending allowance!
-                          </div>
-                        )}
+                        {decodedContractCall.kind === "frc20" &&
+                          decodedContractCall.decoded.riskMessage && (
+                            <div style={{ marginTop: 3 }}>
+                              {decodedContractCall.decoded.riskMessage}
+                            </div>
+                          )}
+                        {decodedContractCall.kind === "frc20" &&
+                          !decodedContractCall.decoded.riskMessage &&
+                          decodedContractCall.decoded.isUnlimited && (
+                            <div style={{ marginTop: 3 }}>
+                              <strong>HIGH RISK:</strong> Grants unlimited token spending allowance!
+                            </div>
+                          )}
                         {decodedContractCall.kind === "evm" && decodedContractCall.decoded.riskMessage && (
                           <div style={{ marginTop: 3 }}>{decodedContractCall.decoded.riskMessage}</div>
                         )}
@@ -1989,8 +2328,15 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                       </div>
                     )}
                     <div>
-                      <div className="hp-muted" style={{ fontSize: "0.74rem" }}>
-                        {action.kind === "send" ? "Recipient" : "Target Contract"}
+                      <div className="hp-row" style={{ marginBottom: 2 }}>
+                        <span className="hp-muted" style={{ fontSize: "0.74rem" }}>
+                          {action.kind === "send" ? "Recipient" : "Target Contract"}
+                        </span>
+                        {action.kind === "contract_call" && knownActionTarget && (
+                          <span className="hp-badge green" style={{ fontSize: "0.66rem", padding: "1px 6px" }}>
+                            {knownActionTarget.name}
+                          </span>
+                        )}
                       </div>
                       <div className="hp-mono" style={{ fontSize: "0.74rem", wordBreak: "break-all", marginTop: 2 }}>
                         {action.target}
@@ -2074,6 +2420,12 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                   busy ||
                   !targetNetwork ||
                   invalidCanonicalIntent ||
+                  Boolean(
+                    action.kind === "request_tag40" &&
+                      (!tag40Preview ||
+                        Boolean(tag40PreviewErr) ||
+                        Boolean(tag40WebhookCheck && !tag40WebhookCheck.ok))
+                  ) ||
                   Boolean(action.kind === "contract_call" && action.sponsored) ||
                   Boolean(action.kind === "contract_call" && callSimResult.status === "error" && !simFailAck)
                 }
@@ -2082,13 +2434,17 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                 <Fingerprint size={16} />
                 {busy
                   ? busyLabel
-                  : action.kind === "scoped_tags"
-                    ? "Confirm with Passkey & Share Consented Tags"
-                    : action.kind === "claim_commitment"
-                      ? "Confirm with Passkey & Derive Claim Commitment"
-                      : action.kind === "shielded_balance"
-                        ? "Confirm with Passkey & Share Selected Balances"
-                        : action.kind === "scoped_permit"
+                  : action.kind === "request_tag40"
+                    ? tag40WebhookCheck?.ok
+                      ? "Confirm with Passkey & Send to Webhook"
+                      : "Confirm with Passkey & Share Tag40"
+                    : action.kind === "scoped_tags"
+                      ? "Confirm with Passkey & Share Consented Tag40s"
+                      : action.kind === "claim_commitment"
+                        ? "Confirm with Passkey & Derive Claim Commitment"
+                        : action.kind === "shielded_balance"
+                          ? "Confirm with Passkey & Share Selected Balances"
+                          : action.kind === "scoped_permit"
                       ? permitNormalized?.submit !== false
                         ? "Confirm with Passkey, Prove & Submit"
                         : "Confirm with Passkey & Sign Permit"

@@ -19,7 +19,9 @@ import { encodeErc20Allowance, encodeErc20BalanceOf } from "../crypto/evm";
 import {
   decodeFip4String,
   decodeU256Le,
+  deriveTag40Bytes,
   encodeFrc20BalanceOf,
+  encodeFrc20BalanceOfTag40,
   encodeFrc20IconUrl,
   ensureFortZkReady,
   getFortShieldedContractTag,
@@ -1409,25 +1411,40 @@ export async function getFortitudeFrc20Balance(
 ): Promise<bigint> {
   const pinnedContract = resolvePinnedFortFrc20Contract(network, contractAddress);
   const callerTag = await getFortShieldedContractTag(account, pinnedContract);
-  const calldata = encodeFrc20BalanceOf(callerTag);
+  const tag40 = deriveTag40Bytes(callerTag, network.chainId, pinnedContract);
+  // Primary v0.9.4 FRC-20 balanceOf(tag40) (0x900a5b6b)
   try {
-    const res = await fortitudeApi<{ output_hex: string }>(network, "/call", {
+    const res = await fortitudeApi<{ output_hex?: string }>(network, "/call", {
       method: "POST",
       body: {
         to: pinnedContract,
-        data_hex: bytesToHex(calldata),
+        data_hex: bytesToHex(encodeFrc20BalanceOfTag40(tag40)),
       },
     });
     if (res?.output_hex) {
       return decodeU256Le(hexToBytes(res.output_hex));
     }
   } catch {
-    // fallback below
+    // Fallback to legacy balanceOf(tag32) for pre-v0.9.4 custom tokens
+  }
+  try {
+    const res = await fortitudeApi<{ output_hex?: string }>(network, "/call", {
+      method: "POST",
+      body: {
+        to: pinnedContract,
+        data_hex: bytesToHex(encodeFrc20BalanceOf(callerTag)),
+      },
+    });
+    if (res?.output_hex) {
+      return decodeU256Le(hexToBytes(res.output_hex));
+    }
+  } catch {
+    // non-fatal
   }
   return 0n;
 }
 
-const GRANTS_DAO_VOTING_POWER_SELECTOR = "22c8724f"; // effectiveVotingPower(tag32) -> uint128 LE
+const GRANTS_DAO_VOTING_POWER_TAG40_SELECTOR = "ee3cc61a"; // effectiveVotingPower(tag40) -> uint128 LE
 
 export async function getFortitudeGrantsReputation(
   network: NetworkConfig,
@@ -1436,11 +1453,12 @@ export async function getFortitudeGrantsReputation(
 ): Promise<bigint> {
   try {
     const callerTag = await getFortShieldedContractTag(account, contractAddress);
+    const tag40 = deriveTag40Bytes(callerTag, network.chainId, contractAddress);
     const res = await fortitudeApi<{ output_hex?: string }>(network, "/call", {
       method: "POST",
       body: {
         to: contractAddress,
-        data_hex: GRANTS_DAO_VOTING_POWER_SELECTOR + bytesToHex(callerTag),
+        data_hex: GRANTS_DAO_VOTING_POWER_TAG40_SELECTOR + bytesToHex(tag40),
       },
     });
     if (res?.output_hex) {

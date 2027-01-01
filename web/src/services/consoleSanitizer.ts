@@ -112,10 +112,12 @@ function scrubUrlInString(rawUrl: string): string {
           /^0x[0-9a-f]{16,}$/i.test(seg) ||
           /^0x[0-9a-f]{4,}(?:…|\.{2,3})[0-9a-f]{2,}$/i.test(seg) ||
           /^fort1[a-z0-9]{4,}(?:(?:…|\.{2,3})[a-z0-9]*)?$/i.test(seg) ||
+          /^ft1[a-z0-9]{6,}(?:(?:…|\.{2,3})[a-z0-9]*)?$/i.test(seg) ||
           /^forts[123]:[A-Za-z0-9_.-]+(?:…|\.{2,3})?[A-Za-z0-9_-]*$/i.test(seg) ||
+          /^[0-9A-Za-z]{5}-[0-9A-Za-z]{5}-[0-9A-Za-z]{5}$/.test(seg) ||
           /^[0-9a-f]{64}$/i.test(seg) ||
           /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg) ||
-          /^(gc|gma|sh_live|sh_test|act|dep|bun|hp|hcid|ses)_[A-Za-z0-9_-]{4,}$/i.test(seg)
+          /^(gc|gma|sh_live|sh_test|act|dep|bun|hp|hcid|ses|emv)_[A-Za-z0-9_-]{4,}$/i.test(seg)
         ) {
           return REDACTED;
         }
@@ -154,12 +156,17 @@ export function redactSensitiveText(raw: string): string {
     /\bfort1(?:[a-z0-9]{3,}(?:(?:…|\.{2,3})[a-z0-9]*)?|…|\.{3})/gi,
     REDACTED
   );
+  out = out.replace(
+    /\bft1(?:[a-z0-9]{6,}(?:(?:…|\.{2,3})[a-z0-9]*)?|…|\.{3})/gi,
+    REDACTED
+  );
   // Full AND truncated 0x addresses / hashes
   out = out.replace(/\b0x[0-9a-fA-F]{16,}\b/g, REDACTED);
   out = out.replace(/\b0x[0-9a-fA-F]{4,}(?:…|\.{2,3})[0-9a-fA-F]{2,}\b/g, REDACTED);
-  // Platform / API / MCP action & deploy tokens (ph*, gc_, gma_, sh_live_, act_, dep_, bun_)
+  // Platform / API / MCP action, email-verify & deploy tokens
   out = out.replace(/\bph[a-z]_[A-Za-z0-9_-]{12,}\b/g, REDACTED);
-  out = out.replace(/\b(?:gc|gma|sh_live|sh_test|act|dep|bun)_[A-Za-z0-9_-]{4,}\b/gi, REDACTED);
+  out = out.replace(/\b(?:gc|gma|sh_live|sh_test|act|dep|bun|emv)_[A-Za-z0-9_-]{4,}\b/gi, REDACTED);
+  out = out.replace(/\/connect\/[0-9A-Za-z]{5}-[0-9A-Za-z]{5}-[0-9A-Za-z]{5}\b/g, `/connect/${REDACTED}`);
   // FORT & token balances (e.g. "123.45 FORT", "1,000 USDC", "$1,234.56")
   out = out.replace(
     /\b\d[\d,]*(?:\.\d+)?\s*(?:t?FORT|WFORT|ETH|WETH|USDC|USDT|DAI|BNB|MATIC|POL|AVAX|WBTC|FRC20|FRC34)\b/gi,

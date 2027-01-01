@@ -1,21 +1,26 @@
 import React, { useEffect, useState } from "react";
 import QRCode from "qrcode";
 import { Check, Copy, QrCode, Shield, X } from "lucide-react";
-import { bytesToHex, type DerivedWalletAccount } from "../crypto/bip";
+import type { DerivedWalletAccount } from "../crypto/bip";
 import {
   getFortShieldedAddressString,
-  getFortShieldedContractTag,
+  getFortShieldedContractTag40,
+  isValidFortAddress,
+  type DerivedContractTag40,
 } from "../crypto/fortitude";
 import type { NetworkConfig } from "../services/networks";
 import { resolvePinnedFortFrc20Contract } from "../services/rpc";
 import {
   DEFAULT_FORT_TFRC20_ADDR,
+  FORT_ADVISORY_POOL_MAINNET_ADDR,
+  FORT_ADVISORY_POOL_MARANAIA_ADDR,
   FORT_GRANTS_DAO_MAINNET_ADDR,
   FORT_GRANTS_DAO_MARANAIA_ADDR,
+  FORT_INVESTOR_POOL_MAINNET_ADDR,
+  FORT_INVESTOR_POOL_MARANAIA_ADDR,
+  getKnownFortitudeContract,
   type TokenConfig,
 } from "../services/tokens";
-
-const FORT_ADDR_RE = /^fort1[a-z0-9]{58}$/;
 
 interface ReceiveModalProps {
   network: NetworkConfig;
@@ -44,41 +49,77 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
         ? "evm"
         : "shielded");
 
+  const defaultFortChainId: 4314 | 4134 =
+    network.kind === "fortitude" && network.chainId === 4134 ? 4134 : 4314;
+
   const frc20Tokens = tokens.filter((t) => t.kind === "frc20");
   const tagTargets = [
     ...frc20Tokens.map((t) => ({
       id: `frc20:${t.address}`,
-      label: `${t.symbol} (${t.address.slice(0, 10)}…${t.address.slice(-6)})`,
+      label: `${t.symbol} · Chain ${defaultFortChainId} (${t.address.slice(0, 10)}…${t.address.slice(-6)})`,
       shortLabel: t.symbol,
       address: resolvePinnedFortFrc20Contract(network, t.address),
+      chainId: defaultFortChainId as 4314 | 4134,
     })),
     ...(frc20Tokens.length === 0
       ? [
           {
             id: `frc20:${DEFAULT_FORT_TFRC20_ADDR}`,
-            label: `tFRC20 (${DEFAULT_FORT_TFRC20_ADDR.slice(0, 10)}…${DEFAULT_FORT_TFRC20_ADDR.slice(-6)})`,
+            label: `tFRC20 · Maranaia 4314 (${DEFAULT_FORT_TFRC20_ADDR.slice(0, 10)}…${DEFAULT_FORT_TFRC20_ADDR.slice(-6)})`,
             shortLabel: "tFRC20",
             address: resolvePinnedFortFrc20Contract(network, DEFAULT_FORT_TFRC20_ADDR),
+            chainId: 4314 as const,
           },
         ]
       : []),
     {
-      id: "dao:mainnet",
-      label: "Fortitude Grants · Mainnet 4134",
-      shortLabel: "Fortitude Grants (Mainnet 4134)",
-      address: FORT_GRANTS_DAO_MAINNET_ADDR,
+      id: "dao:maranaia",
+      label: "Fortitude Grants DAO · Maranaia 4314",
+      shortLabel: "Fortitude Grants DAO (Maranaia 4314)",
+      address: FORT_GRANTS_DAO_MARANAIA_ADDR,
+      chainId: 4314 as const,
     },
     {
-      id: "dao:maranaia",
-      label: "Fortitude Grants · Maranaia 4314",
-      shortLabel: "Fortitude Grants (Maranaia 4314)",
-      address: FORT_GRANTS_DAO_MARANAIA_ADDR,
+      id: "dao:mainnet",
+      label: "Fortitude Grants DAO · Mainnet 4134",
+      shortLabel: "Fortitude Grants DAO (Mainnet 4134)",
+      address: FORT_GRANTS_DAO_MAINNET_ADDR,
+      chainId: 4134 as const,
+    },
+    {
+      id: "advisory:maranaia",
+      label: "Grexie Advisory Pool · Maranaia 4314",
+      shortLabel: "Grexie Advisory Pool (Maranaia 4314)",
+      address: FORT_ADVISORY_POOL_MARANAIA_ADDR,
+      chainId: 4314 as const,
+    },
+    {
+      id: "advisory:mainnet",
+      label: "Grexie Advisory Pool · Mainnet 4134",
+      shortLabel: "Grexie Advisory Pool (Mainnet 4134)",
+      address: FORT_ADVISORY_POOL_MAINNET_ADDR,
+      chainId: 4134 as const,
+    },
+    {
+      id: "investor:maranaia",
+      label: "Grexie Investor Pool · Maranaia 4314",
+      shortLabel: "Grexie Investor Pool (Maranaia 4314)",
+      address: FORT_INVESTOR_POOL_MARANAIA_ADDR,
+      chainId: 4314 as const,
+    },
+    {
+      id: "investor:mainnet",
+      label: "Grexie Investor Pool · Mainnet 4134",
+      shortLabel: "Grexie Investor Pool (Mainnet 4134)",
+      address: FORT_INVESTOR_POOL_MAINNET_ADDR,
+      chainId: 4134 as const,
     },
     {
       id: "custom",
       label: "Custom Contract (fort1…)",
       shortLabel: "Custom Contract",
       address: "",
+      chainId: defaultFortChainId as 4314 | 4134,
     },
   ];
 
@@ -88,9 +129,10 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
       : tagTargets[0].id
   );
   const [customContractAddr, setCustomContractAddr] = useState<string>("");
+  const [customChainId, setCustomChainId] = useState<4314 | 4134>(defaultFortChainId);
   const [addrTab, setAddrTab] = useState<"evm" | "shielded" | "frc20tag">(initialTab);
   const [shieldedStr, setShieldedStr] = useState<string>("");
-  const [frc20TagHex, setFrc20TagHex] = useState<string>("");
+  const [derivedTag40, setDerivedTag40] = useState<DerivedContractTag40 | null>(null);
   const [zkError, setZkError] = useState<string | null>(null);
   const [retrySeq, setRetrySeq] = useState(0);
   const [qrUrl, setQrUrl] = useState<string>("");
@@ -102,10 +144,16 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
     selectedTarget.id === "custom"
       ? customContractAddr.trim().toLowerCase()
       : selectedTarget.address;
+  const resolvedChainId: 4314 | 4134 =
+    selectedTarget.id === "custom" ? customChainId : selectedTarget.chainId;
   const customAddrInvalid =
     selectedTarget.id === "custom" &&
     resolvedContractAddr.length > 0 &&
-    !FORT_ADDR_RE.test(resolvedContractAddr);
+    !isValidFortAddress(resolvedContractAddr);
+  const knownCustomContract =
+    selectedTarget.id === "custom" && resolvedContractAddr && !customAddrInvalid
+      ? getKnownFortitudeContract(resolvedContractAddr, resolvedChainId)
+      : null;
 
   useEffect(() => {
     if (!account.fortitude) return;
@@ -120,37 +168,42 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
           setZkError(err instanceof Error ? err.message : "Failed to initialize fort_zk.wasm");
         }
       });
-    if (!FORT_ADDR_RE.test(resolvedContractAddr)) {
-      setFrc20TagHex("");
+    if (!resolvedContractAddr || !isValidFortAddress(resolvedContractAddr)) {
+      setDerivedTag40(null);
       return () => {
         cancelled = true;
       };
     }
-    getFortShieldedContractTag(account.fortitude, resolvedContractAddr)
-      .then((tag) => {
-        if (!cancelled) setFrc20TagHex(bytesToHex(tag));
+    getFortShieldedContractTag40(account.fortitude, resolvedContractAddr, resolvedChainId)
+      .then((res) => {
+        if (!cancelled) setDerivedTag40(res);
       })
       .catch((err: any) => {
         if (!cancelled) {
-          setFrc20TagHex("");
+          setDerivedTag40(null);
           setZkError((prev) =>
-            prev ?? (err instanceof Error ? err.message : "Failed to derive contract tag32")
+            prev ?? (err instanceof Error ? err.message : "Failed to derive contract tag40")
           );
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [account.fortitude, resolvedContractAddr, retrySeq]);
+  }, [account.fortitude, resolvedContractAddr, resolvedChainId, retrySeq]);
 
-  const selectedTargetLabel = selectedTarget.shortLabel;
+  const selectedTargetLabel =
+    knownCustomContract
+      ? `${knownCustomContract.name} (Chain ${resolvedChainId})`
+      : selectedTarget.id === "custom"
+        ? `Custom Contract (Chain ${resolvedChainId})`
+        : selectedTarget.shortLabel;
 
   const activeValue =
     addrTab === "evm"
       ? account.evmAddress ?? ""
       : addrTab === "shielded"
         ? shieldedStr
-        : frc20TagHex;
+        : derivedTag40?.tag40 ?? "";
 
   const qrSource = activeValue;
 
@@ -236,18 +289,34 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
                 ))}
               </select>
               {selectedTarget.id === "custom" && (
-                <input
-                  className="hp-input hp-mono"
-                  placeholder="fort1... contract address"
-                  value={customContractAddr}
-                  onChange={(e) => setCustomContractAddr(e.target.value)}
-                  spellCheck={false}
-                  autoComplete="off"
-                />
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <input
+                    className="hp-input hp-mono"
+                    placeholder="fort1... contract address"
+                    value={customContractAddr}
+                    onChange={(e) => setCustomContractAddr(e.target.value)}
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                  <select
+                    className="hp-select"
+                    aria-label="Select Fortitude chain for custom contract tag40"
+                    value={String(customChainId)}
+                    onChange={(e) => setCustomChainId(e.target.value === "4134" ? 4134 : 4314)}
+                  >
+                    <option value="4314">Fortitude Maranaia Testnet (Chain 4314)</option>
+                    <option value="4134">Fortitude Mainnet (Chain 4134)</option>
+                  </select>
+                </div>
               )}
               {resolvedContractAddr && !customAddrInvalid && (
-                <div className="hp-mono hp-muted" style={{ fontSize: "0.71rem", wordBreak: "break-all" }}>
-                  Contract: {resolvedContractAddr}
+                <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                  <div className="hp-mono hp-muted" style={{ fontSize: "0.71rem", wordBreak: "break-all" }}>
+                    Contract: {resolvedContractAddr}
+                  </div>
+                  <div className="hp-muted" style={{ fontSize: "0.71rem" }}>
+                    Scope: Chain {resolvedChainId} ({resolvedChainId === 4134 ? "Mainnet" : "Maranaia Testnet"}) · checksum-bound exclusively to this contract
+                  </div>
                 </div>
               )}
             </div>
@@ -287,7 +356,7 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
                   ? `Ethereum / BSC / Base / Polygon (${account.evmPath})`
                   : addrTab === "shielded"
                     ? `Fortitude Shielded Address (Checksummed forts3: · ML-KEM-1024 + KoalaBear STARK)`
-                    : `Public ${selectedTargetLabel} Caller Tag (64-char hex tag32)`}
+                    : `${selectedTargetLabel} Tag40 (ft1… Base36 · Checksummed)`}
               </span>
             </div>
             <div
@@ -302,13 +371,24 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
             >
               {activeValue ||
                 (customAddrInvalid
-                  ? "Enter a valid fort1… contract address (63 chars)."
+                  ? "Enter a valid Bech32m fort1… contract address."
                   : selectedTarget.id === "custom" && addrTab === "frc20tag" && !resolvedContractAddr
                     ? "Enter a fort1… contract address above."
                     : zkError
                       ? `Error: ${zkError}`
                       : "Initializing fort_zk.wasm…")}
             </div>
+            {addrTab === "frc20tag" && derivedTag40 && (
+              <details style={{ marginTop: 8, textAlign: "left" }}>
+                <summary className="hp-muted" style={{ cursor: "pointer", fontSize: "0.72rem" }}>
+                  Hex details (tag40_hex &amp; raw_tag_hex)
+                </summary>
+                <div className="hp-mono hp-muted" style={{ fontSize: "0.68rem", wordBreak: "break-all", marginTop: 6 }}>
+                  <div><strong>tag40_hex:</strong> {derivedTag40.tag40Hex}</div>
+                  <div style={{ marginTop: 4 }}><strong>raw_tag_hex:</strong> {derivedTag40.rawTagHex}</div>
+                </div>
+              </details>
+            )}
             {zkError && !activeValue && (
               <button
                 className="hp-btn-secondary"
@@ -327,7 +407,7 @@ export const ReceiveModal: React.FC<ReceiveModalProps> = ({
               : addrTab === "shielded"
                 ? "Copy forts3:... Shielded Address"
                 : addrTab === "frc20tag"
-                  ? `Copy ${selectedTargetLabel} Tag`
+                  ? `Copy ${selectedTargetLabel} Tag40`
                   : "Copy Address"}
           </button>
         </div>

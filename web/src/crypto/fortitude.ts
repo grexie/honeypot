@@ -23,7 +23,6 @@ import {
   decodeShieldedAddress,
   deriveContractAddress,
   encodeFortDeployEnvelope,
-  encodeFrc20Transfer,
   encodeShieldedAddressV3,
   fixedResourceBaseFee,
   FORT_ZK_WASM_SHA256,
@@ -42,6 +41,13 @@ import {
   type ShieldedNoteRecord,
   type ShieldedTxEnvelope,
 } from "libfortitude";
+
+import {
+  deriveTag40Bytes,
+  encodeTag40Base36,
+  parseFortTag40,
+} from "./tag40";
+export * from "./tag40";
 
 export const FORT_ADDRESS_HRP = "fort";
 export const FORT_TESTNET_CHAIN_ID = 4314;
@@ -207,6 +213,49 @@ export async function getFortShieldedContractTag(
   return getWalletShieldedContractTag(toLibFortitudeWallet(account), contractAddress);
 }
 
+export interface DerivedContractTag40 {
+  rawTag: Uint8Array;
+  rawTagHex: string;
+  tag40Bytes: Uint8Array;
+  tag40Hex: string;
+  tag40: string;
+  contract: string;
+  chainId: number;
+}
+
+function bytesToLowerHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+/**
+ * Derives the canonical Fortitude v0.9.4 contract-and-chain-bound `tag40` (`ft1...` Base36)
+ * together with `tag40_hex` (40B) and `raw_tag_hex` (32B) for `(account, contractAddress, chainId)`.
+ */
+export async function getFortShieldedContractTag40(
+  account: FortitudeAccount,
+  contractAddress: string,
+  chainId: number
+): Promise<DerivedContractTag40> {
+  const validChain = requireExplicitFortChainId(chainId);
+  const cleanContract = contractAddress.trim().toLowerCase();
+  const rawTag = await getFortShieldedContractTag(account, cleanContract);
+  const tag40Bytes = deriveTag40Bytes(rawTag, validChain, cleanContract);
+  const tag40 = encodeTag40Base36(tag40Bytes);
+  return {
+    rawTag,
+    rawTagHex: bytesToLowerHex(rawTag),
+    tag40Bytes,
+    tag40Hex: bytesToLowerHex(tag40Bytes),
+    tag40,
+    contract: cleanContract,
+    chainId: validChain,
+  };
+}
+
 export function isValidFortShieldedAddress(input: string): boolean {
   try {
     decodeShieldedAddress(input);
@@ -286,15 +335,18 @@ export function buildFortShieldedFrc20Transfer(args: {
   account: FortitudeAccount;
   spends: Array<{ note: OwnedShieldedNote; merklePath: NoteMerklePath }>;
   contractAddress: string;
-  recipientTagHex: string;
+  recipientTag?: string;
+  /** @deprecated Alias for `recipientTag` — accepts `ft1...` Base36 `tag40` or 80-char hex `tag40`. */
+  recipientTagHex?: string;
   amount: bigint;
   anchorRoot: Uint8Array;
   chainId: number;
   genesisHash?: Uint8Array | string;
 }): ShieldedTxEnvelope {
   const chainId = requireExplicitFortChainId(args.chainId);
-  const recipientTag = parseFortTagHex(args.recipientTagHex);
-  const payload = encodeFrc20Transfer(recipientTag, args.amount);
+  const rawRecipient = args.recipientTag ?? args.recipientTagHex ?? "";
+  const recipientTag40 = parseFortTag40(rawRecipient, chainId, args.contractAddress);
+  const payload = encodeFrc20TransferTag40(recipientTag40, args.amount);
   return buildShieldedContractCallTx({
     wallet: toLibFortitudeWallet(args.account),
     spends: args.spends,
@@ -750,8 +802,54 @@ export function encodeFrc20Symbol(): Uint8Array {
   return fip4Selector("symbol()");
 }
 
-export function encodeFrc20BalanceOf(ownerTag32: Uint8Array): Uint8Array {
-  return concatBytes(fip4Selector("balanceOf(tag32)"), ownerTag32);
+export function encodeFrc20BalanceOfTag40(ownerTag40: Uint8Array): Uint8Array {
+  if (ownerTag40.length !== 40) throw new Error("FRC-20 balanceOf(tag40) requires 40-byte tag40.");
+  return concatBytes(fip4Selector("balanceOf(tag40)"), ownerTag40);
+}
+
+export function encodeFrc20TransferTag40(toTag40: Uint8Array, amount: bigint): Uint8Array {
+  if (toTag40.length !== 40) throw new Error("FRC-20 transfer(tag40,uint256) requires 40-byte tag40.");
+  return concatBytes(fip4Selector("transfer(tag40,uint256)"), toTag40, u256le(amount));
+}
+
+export function encodeFrc20ApproveTag40(spenderTag40: Uint8Array, amount: bigint): Uint8Array {
+  if (spenderTag40.length !== 40) throw new Error("FRC-20 approve(tag40,uint256) requires 40-byte tag40.");
+  return concatBytes(fip4Selector("approve(tag40,uint256)"), spenderTag40, u256le(amount));
+}
+
+export function encodeFrc20AllowanceTag40(ownerTag40: Uint8Array, spenderTag40: Uint8Array): Uint8Array {
+  if (ownerTag40.length !== 40 || spenderTag40.length !== 40) {
+    throw new Error("FRC-20 allowance(tag40,tag40) requires 40-byte tag40 arguments.");
+  }
+  return concatBytes(fip4Selector("allowance(tag40,tag40)"), ownerTag40, spenderTag40);
+}
+
+export function encodeFrc20TransferFromTag40(
+  fromTag40: Uint8Array,
+  toTag40: Uint8Array,
+  amount: bigint
+): Uint8Array {
+  if (fromTag40.length !== 40 || toTag40.length !== 40) {
+    throw new Error("FRC-20 transferFrom(tag40,tag40,uint256) requires 40-byte tag40 arguments.");
+  }
+  return concatBytes(
+    fip4Selector("transferFrom(tag40,tag40,uint256)"),
+    fromTag40,
+    toTag40,
+    u256le(amount)
+  );
+}
+
+export function encodeFrc20FaucetDripTag40(toTag40: Uint8Array): Uint8Array {
+  if (toTag40.length !== 40) throw new Error("FRC-20 faucetDrip(tag40) requires 40-byte tag40.");
+  return concatBytes(fip4Selector("faucetDrip(tag40)"), toTag40);
+}
+
+export function encodeFrc20BalanceOf(ownerTag: Uint8Array): Uint8Array {
+  if (ownerTag.length === 40) {
+    return encodeFrc20BalanceOfTag40(ownerTag);
+  }
+  return concatBytes(fip4Selector("balanceOf(tag32)"), ownerTag);
 }
 
 export function encodeFrc20TransferToAddress(

@@ -29,7 +29,7 @@ const { DEFAULT_TOKENS, getTokenIconCandidates, toProxiedIconSrc } = tokens;
 const { isAllowedLifiRouter } = swapBridge;
 const { hexToBytes } = bip;
 
-const GENESIS_4314 = "d3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad";
+const GENESIS_4314 = "9052935d74fd616017059ba7fc7b0806faef44e462da5f7f3a28db51668460ec";
 const GENESIS_4314_BYTES = Array.from(Buffer.from(GENESIS_4314, "hex"));
 const OTHER_GENESIS = "11".repeat(32);
 

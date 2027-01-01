@@ -23,9 +23,100 @@ export const NATIVE_ZERO = "0x0000000000000000000000000000000000000000";
 export const DEFAULT_FORT_TFRC20_ADDR =
   "fort1t3quaxxvfrmlk9rtvftddn7wv7khzfsdntv76tq7wnvpz77vhdpq2cy7kj";
 export const FORT_GRANTS_DAO_MARANAIA_ADDR =
-  "fort1jtayf3yme06e4d58znjxgk0yk8znkullhpym23xfypd4jnyj78sq6u4ww7";
+  "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h";
 export const FORT_GRANTS_DAO_MAINNET_ADDR =
   "fort1sngsy2vfvywy290mjtsdcps6nmatn96hjk8rasw3lj8gfw75vngsxdwlcg";
+export const FORT_ADVISORY_POOL_MAINNET_ADDR =
+  "fort1cv77rm0pape4vwwkzjusz9mxdk2hkmkgjzvaxzgqnrj2y8543pgs4l68x3";
+export const FORT_ADVISORY_POOL_MARANAIA_ADDR =
+  "fort1gwf3n5e83anvjfshezm6emh8lvye54acydph3plw5q08v8q6gasqzww66g";
+export const FORT_INVESTOR_POOL_MAINNET_ADDR =
+  "fort1ayt4g8ulcshgwjjwnm8r6az9ztjk5tsv8py2aaqz3967zk2j29us8rdghv";
+export const FORT_INVESTOR_POOL_MARANAIA_ADDR =
+  "fort12gnftuytx3x4ktqynkrmavq7chvpa3jpe7ceqwc0lssvcyre5d0s5arcxu";
+
+export interface KnownFortitudeContract {
+  address: string;
+  chainId: 4134 | 4314;
+  name: string;
+  shortName: string;
+  badge: "Grants DAO" | "Advisory Pool" | "Investor Pool" | "tFRC20";
+  category: "dao" | "vesting" | "frc20";
+}
+
+export const KNOWN_FORTITUDE_CONTRACTS: readonly KnownFortitudeContract[] = [
+  {
+    address: FORT_GRANTS_DAO_MARANAIA_ADDR,
+    chainId: 4314,
+    name: "Fortitude Grants DAO",
+    shortName: "Grants DAO (Maranaia 4314)",
+    badge: "Grants DAO",
+    category: "dao",
+  },
+  {
+    address: FORT_GRANTS_DAO_MAINNET_ADDR,
+    chainId: 4134,
+    name: "Fortitude Grants DAO",
+    shortName: "Grants DAO (Mainnet 4134)",
+    badge: "Grants DAO",
+    category: "dao",
+  },
+  {
+    address: FORT_ADVISORY_POOL_MARANAIA_ADDR,
+    chainId: 4314,
+    name: "Grexie Advisory Pool",
+    shortName: "Advisory Pool (Maranaia 4314)",
+    badge: "Advisory Pool",
+    category: "vesting",
+  },
+  {
+    address: FORT_ADVISORY_POOL_MAINNET_ADDR,
+    chainId: 4134,
+    name: "Grexie Advisory Pool",
+    shortName: "Advisory Pool (Mainnet 4134)",
+    badge: "Advisory Pool",
+    category: "vesting",
+  },
+  {
+    address: FORT_INVESTOR_POOL_MARANAIA_ADDR,
+    chainId: 4314,
+    name: "Grexie Investor Pool",
+    shortName: "Investor Pool (Maranaia 4314)",
+    badge: "Investor Pool",
+    category: "vesting",
+  },
+  {
+    address: FORT_INVESTOR_POOL_MAINNET_ADDR,
+    chainId: 4134,
+    name: "Grexie Investor Pool",
+    shortName: "Investor Pool (Mainnet 4134)",
+    badge: "Investor Pool",
+    category: "vesting",
+  },
+  {
+    address: DEFAULT_FORT_TFRC20_ADDR,
+    chainId: 4314,
+    name: "Testnet FRC-20 (tFRC20)",
+    shortName: "tFRC20 (Maranaia 4314)",
+    badge: "tFRC20",
+    category: "frc20",
+  },
+];
+
+export function getKnownFortitudeContract(
+  address: string,
+  chainId?: number
+): KnownFortitudeContract | null {
+  const clean = address.trim().toLowerCase();
+  if (!clean) return null;
+  if (chainId !== undefined) {
+    const exact = KNOWN_FORTITUDE_CONTRACTS.find(
+      (c) => c.address.toLowerCase() === clean && c.chainId === chainId
+    );
+    if (exact) return exact;
+  }
+  return KNOWN_FORTITUDE_CONTRACTS.find((c) => c.address.toLowerCase() === clean) ?? null;
+}
 
 const TW_BASE = "https://raw.githubusercontent.com/trustwallet/assets/master/blockchains";
 const SMOLDAPP_BASE = "https://raw.githubusercontent.com/SmolDapp/tokenAssets/main/tokens";

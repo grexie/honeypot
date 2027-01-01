@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from "react";
-import { ArrowUpRight, Check, Copy, X } from "lucide-react";
-import { bytesToHex, type DerivedWalletAccount } from "../crypto/bip";
+import React, { useEffect, useMemo, useState } from "react";
+import { ArrowUpRight, Check, Copy, Users, X } from "lucide-react";
+import type { DerivedWalletAccount } from "../crypto/bip";
+import type { AddressRequestItem, VaultContact } from "../crypto/passkey";
 import {
   encodeErc20Transfer,
   formatTokenBalance,
@@ -15,9 +16,9 @@ import {
   FORT_FRC34_CALL_FEE,
   FORT_SHIELDED_CALL_FEE,
   FORT_SHIELDED_TRANSFER_FEE,
-  getFortShieldedContractTag,
+  getFortShieldedContractTag40,
   isValidFortShieldedAddress,
-  isValidFortTagHex,
+  parseFortTag40,
 } from "../crypto/fortitude";
 import { buildFrc34ShieldedTransferEnvelope } from "../services/frc34";
 import type { NetworkConfig } from "../services/networks";
@@ -40,7 +41,9 @@ interface SendModalProps {
   account: DerivedWalletAccount;
   tokens: TokenConfig[];
   balances: Record<string, bigint>;
+  contacts?: VaultContact[];
   initialToken?: TokenConfig;
+  onRequestMissingTag40?: (preset: AddressRequestItem) => void;
   onAuthorizeAction: (actionLabel: string) => Promise<void>;
   onClose: () => void;
   onSuccess: (record: {
@@ -56,7 +59,9 @@ export const SendModal: React.FC<SendModalProps> = ({
   account,
   tokens,
   balances,
+  contacts = [],
   initialToken,
+  onRequestMissingTag40,
   onAuthorizeAction,
   onClose,
   onSuccess,
@@ -68,27 +73,49 @@ export const SendModal: React.FC<SendModalProps> = ({
   const [amount, setAmount] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [callerTagHex, setCallerTagHex] = useState<string>("");
+  const [callerTag40, setCallerTag40] = useState<string>("");
   const [copiedTag, setCopiedTag] = useState(false);
 
   const token = tokens.find((t) => t.address === selectedAddr) ?? tokens[0];
   const rawBal = balances[token.address] ?? 0n;
   const isFortFrc20 = network.kind === "fortitude" && token.kind === "frc20";
+  const pinnedFrc20Contract = isFortFrc20
+    ? resolvePinnedFortFrc20Contract(network, token.address).trim().toLowerCase()
+    : "";
+
+  const matchingContacts = useMemo(() => {
+    const out: Array<{ id: string; name: string; value: string }> = [];
+    for (const c of contacts) {
+      if (network.kind === "evm") {
+        if (c.evmAddress) out.push({ id: c.id, name: c.name, value: c.evmAddress });
+      } else if (token.kind === "native" || token.kind === "frc34") {
+        if (c.fortitudeForts3) out.push({ id: c.id, name: c.name, value: c.fortitudeForts3 });
+      } else if (isFortFrc20) {
+        const hit = (c.fortitudeTags ?? []).find(
+          (t) =>
+            t.chainId === network.chainId &&
+            t.contract.trim().toLowerCase() === pinnedFrc20Contract
+        );
+        if (hit) out.push({ id: c.id, name: c.name, value: hit.tag40 });
+      }
+    }
+    return out;
+  }, [contacts, network.kind, network.chainId, token.kind, isFortFrc20, pinnedFrc20Contract]);
 
   useEffect(() => {
     setCopiedTag(false);
     if (!isFortFrc20 || !account.fortitude) {
-      setCallerTagHex("");
+      setCallerTag40("");
       return;
     }
     let cancelled = false;
     const pinnedContract = resolvePinnedFortFrc20Contract(network, token.address);
-    getFortShieldedContractTag(account.fortitude, pinnedContract)
-      .then((tag) => {
-        if (!cancelled) setCallerTagHex(bytesToHex(tag));
+    getFortShieldedContractTag40(account.fortitude, pinnedContract, network.chainId)
+      .then((res) => {
+        if (!cancelled) setCallerTag40(res.tag40);
       })
       .catch(() => {
-        if (!cancelled) setCallerTagHex("");
+        if (!cancelled) setCallerTag40("");
       });
     return () => {
       cancelled = true;
@@ -96,18 +123,18 @@ export const SendModal: React.FC<SendModalProps> = ({
   }, [isFortFrc20, account.fortitude, network, token.address]);
 
   const shortenedCallerTag =
-    callerTagHex.length > 22
-      ? `${callerTagHex.slice(0, 10)}…${callerTagHex.slice(-10)}`
-      : callerTagHex;
+    callerTag40.length > 26
+      ? `${callerTag40.slice(0, 14)}…${callerTag40.slice(-10)}`
+      : callerTag40;
 
   const handleCopyCallerTag = async () => {
-    if (!callerTagHex) return;
+    if (!callerTag40) return;
     try {
-      await navigator.clipboard.writeText(callerTagHex);
+      await navigator.clipboard.writeText(callerTag40);
       setCopiedTag(true);
       setTimeout(() => setCopiedTag(false), 1800);
     } catch {
-      setError("Clipboard access denied: copy your tag manually.");
+      setError("Clipboard access denied: copy your tag40 manually.");
     }
   };
 
@@ -175,9 +202,17 @@ export const SendModal: React.FC<SendModalProps> = ({
         );
         return;
       }
-      if (!isFortShieldedRecipient && !isValidFortTagHex(to)) {
-        setError("Enter a valid 64-char hex anonymous FRC-20 holder tag (tag32).");
-        return;
+      if (!isFortShieldedRecipient) {
+        const pinnedContract = resolvePinnedFortFrc20Contract(network, token.address);
+        try {
+          parseFortTag40(to, network.chainId, pinnedContract);
+        } catch (tagErr: any) {
+          setError(
+            tagErr?.message ||
+              `Enter a valid ft1… contract tag40 bound to ${token.symbol} on Chain ${network.chainId}.`
+          );
+          return;
+        }
       }
     } else if (!isValidEvmAddress(to)) {
       setError("Enter a valid EVM address (0x...).");
@@ -287,7 +322,7 @@ export const SendModal: React.FC<SendModalProps> = ({
             account: account.fortitude,
             spends,
             contractAddress: pinnedContract,
-            recipientTagHex: to,
+            recipientTag: to,
             amount: amountRaw,
             anchorRoot,
             chainId: liveChainId,
@@ -371,20 +406,20 @@ export const SendModal: React.FC<SendModalProps> = ({
 
           {isFortFrc20 && account.fortitude && (
             <div className="hp-field">
-              <label className="hp-label">Your {token.symbol} Caller Tag (click to copy)</label>
+              <label className="hp-label">Your {token.symbol} Tag40 (ft1… · Chain {network.chainId}, click to copy)</label>
               <button
                 type="button"
                 className="hp-card-box"
                 onClick={() => void handleCopyCallerTag()}
-                disabled={!callerTagHex}
-                title={callerTagHex || "Deriving contract caller tag…"}
+                disabled={!callerTag40}
+                title={callerTag40 || "Deriving contract tag40…"}
                 style={{
                   width: "100%",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
                   gap: 10,
-                  cursor: callerTagHex ? "pointer" : "default",
+                  cursor: callerTag40 ? "pointer" : "default",
                   textAlign: "left",
                   fontSize: "0.82rem",
                   marginBottom: 0,
@@ -392,7 +427,7 @@ export const SendModal: React.FC<SendModalProps> = ({
                 }}
               >
                 <span className="hp-mono" style={{ color: "var(--addr-text)", fontWeight: 600 }}>
-                  {shortenedCallerTag || "Deriving tag32…"}
+                  {shortenedCallerTag || "Deriving ft1… tag40…"}
                 </span>
                 <span
                   style={{
@@ -412,13 +447,65 @@ export const SendModal: React.FC<SendModalProps> = ({
             </div>
           )}
 
+          {(matchingContacts.length > 0 || (isFortFrc20 && onRequestMissingTag40)) && (
+            <div className="hp-field">
+              <div className="hp-row" style={{ marginBottom: 4 }}>
+                <label className="hp-label" style={{ marginBottom: 0, display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <Users size={12} /> Contacts ({matchingContacts.length})
+                </label>
+                {isFortFrc20 && onRequestMissingTag40 && (
+                  <button
+                    type="button"
+                    style={{
+                      background: "none",
+                      border: "none",
+                      color: "var(--honey-bright)",
+                      fontSize: "0.73rem",
+                      cursor: "pointer",
+                      fontWeight: 600,
+                    }}
+                    onClick={() =>
+                      onRequestMissingTag40({
+                        id: `req_${token.symbol.toLowerCase()}`,
+                        kind: "fortitude_tag40",
+                        chainId: network.chainId,
+                        chainName: network.name,
+                        contract: pinnedFrc20Contract,
+                        tokenSymbol: token.symbol,
+                        label: `${token.symbol} Tag40`,
+                      })
+                    }
+                  >
+                    + Request missing {token.symbol} tag40
+                  </button>
+                )}
+              </div>
+              {matchingContacts.length > 0 && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  {matchingContacts.map((mc) => (
+                    <button
+                      key={mc.id}
+                      type="button"
+                      className="hp-btn-secondary"
+                      style={{ padding: "4px 9px", fontSize: "0.74rem" }}
+                      onClick={() => setRecipient(mc.value)}
+                      title={mc.value}
+                    >
+                      {mc.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="hp-field">
             <label className="hp-label">
               Recipient (
               {network.kind === "fortitude"
                 ? token.kind === "native" || token.kind === "frc34"
                   ? "forts3:... shielded address (ML-KEM-1024)"
-                  : "64-char hex anonymous holder tag32"
+                  : `ft1… contract tag40 (Chain ${network.chainId})`
                 : "0x... address"}
               )
             </label>
@@ -428,7 +515,7 @@ export const SendModal: React.FC<SendModalProps> = ({
                 network.kind === "fortitude"
                   ? token.kind === "native" || token.kind === "frc34"
                     ? "forts3:..."
-                    : "64-char hex tag32..."
+                    : "ft1..."
                   : "0x..."
               }
               value={recipient}

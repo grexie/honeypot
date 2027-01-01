@@ -762,3 +762,116 @@ export function shouldRedirectFaucetToGistUi(
   }
   return false;
 }
+
+export type FortGetTag40ValidationResult =
+  | {
+      ok: true;
+      contract: string;
+      chainId: 4314 | 4134;
+      label?: string;
+    }
+  | {
+      ok: false;
+      code: number;
+      error: string;
+    };
+
+/**
+ * Strictly validates a WalletConnect `fort_getTag40` / `fort_getContractTag` request before
+ * prompting the user for explicit approval. Accepts both Maranaia `4314` and Mainnet `4134`
+ * because `tag40` derivation is offline cryptography and does not broadcast on-chain transactions.
+ */
+export function validateFortGetTag40Request(input: {
+  reqChainId: unknown;
+  paramObj: unknown;
+}): FortGetTag40ValidationResult {
+  const reqChainNum = parseFortitudeCaip2(input.reqChainId);
+  if (!input.paramObj || typeof input.paramObj !== "object" || Array.isArray(input.paramObj)) {
+    return {
+      ok: false,
+      code: -32602,
+      error: "fort_getTag40 requires an object parameter `{ contract, chainId? }`.",
+    };
+  }
+  const p = input.paramObj as Record<string, unknown>;
+  const c1 = typeof p.contract === "string" ? p.contract.trim().toLowerCase() : "";
+  const c2 = typeof p.contract_address === "string" ? p.contract_address.trim().toLowerCase() : "";
+  const c3 = typeof p.contractAddress === "string" ? p.contractAddress.trim().toLowerCase() : "";
+  const nonEmptyContracts = Array.from(new Set([c1, c2, c3].filter(Boolean)));
+  if (nonEmptyContracts.length > 1) {
+    return {
+      ok: false,
+      code: -32602,
+      error: "Conflicting contract / contract_address / contractAddress fields in fort_getTag40.",
+    };
+  }
+  const contract = nonEmptyContracts[0] ?? "";
+  if (!/^fort1[a-z0-9]{58}$/.test(contract)) {
+    return {
+      ok: false,
+      code: -32602,
+      error: "fort_getTag40 requires a valid Bech32m fort1... contract address.",
+    };
+  }
+
+  const parseOptChain = (v: unknown): number | null | "invalid" => {
+    if (v === undefined || v === null || v === "") return null;
+    if (typeof v === "number") return Number.isSafeInteger(v) ? v : "invalid";
+    if (typeof v === "string" && /^[1-9]\d*$/.test(v.trim())) return Number(v.trim());
+    return "invalid";
+  };
+  const pCamel = parseOptChain(p.chainId);
+  const pSnake = parseOptChain(p.chain_id);
+  const pShort = parseOptChain(p.chain);
+  if (pCamel === "invalid" || pSnake === "invalid" || pShort === "invalid") {
+    return {
+      ok: false,
+      code: -32602,
+      error: "Invalid chainId in fort_getTag40 (expected 4314 or 4134).",
+    };
+  }
+  const paramChains = Array.from(
+    new Set([pCamel, pSnake, pShort].filter((x): x is number => x !== null))
+  );
+  if (paramChains.length > 1) {
+    return {
+      ok: false,
+      code: -32602,
+      error: "Conflicting chainId / chain_id / chain fields in fort_getTag40.",
+    };
+  }
+  const resolvedChain = paramChains[0] ?? reqChainNum;
+  if (resolvedChain !== 4314 && resolvedChain !== 4134) {
+    return {
+      ok: false,
+      code: 4902,
+      error: `Unsupported Fortitude chainId (${String(resolvedChain ?? "")}) for fort_getTag40 (expected 4314 or 4134).`,
+    };
+  }
+  if (reqChainNum !== null && paramChains.length === 1 && paramChains[0] !== reqChainNum) {
+    return {
+      ok: false,
+      code: -32602,
+      error: `Requested parameter chainId (${paramChains[0]}) does not match WalletConnect chain (${reqChainNum}).`,
+    };
+  }
+
+  let label: string | undefined;
+  if (p.label !== undefined && p.label !== null && p.label !== "") {
+    if (typeof p.label !== "string") {
+      return { ok: false, code: -32602, error: "fort_getTag40 label must be a string." };
+    }
+    const cleanLabel = p.label.replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim();
+    if (cleanLabel.length > 120) {
+      return { ok: false, code: -32602, error: "fort_getTag40 label exceeds 120-character limit." };
+    }
+    if (cleanLabel) label = cleanLabel;
+  }
+
+  return {
+    ok: true,
+    contract,
+    chainId: resolvedChain,
+    ...(label ? { label } : {}),
+  };
+}

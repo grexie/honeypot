@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Fingerprint, Lock, ShieldCheck } from "lucide-react";
 import type { DerivedWalletAccount } from "../crypto/bip";
+import { sanitizePublicP256Jwk } from "../crypto/contactCrypto";
 import { getFortShieldedAddressString } from "../crypto/fortitude";
 import type { VaultPayload } from "../crypto/passkey";
 import type { NetworkConfig } from "../services/networks";
@@ -68,12 +69,41 @@ export async function buildPublicMcpProfile(params: {
   const activeEntry =
     accounts.find((a) => a.id === params.activeAccount?.id) ?? accounts[0] ?? null;
 
+  let inboxPubKeyJwk: JsonWebKey | undefined;
+  if (params.payload.mcpShareContacts && params.payload.contactInboxKey?.publicJwk) {
+    try {
+      inboxPubKeyJwk = sanitizePublicP256Jwk(params.payload.contactInboxKey.publicJwk);
+    } catch {
+      inboxPubKeyJwk = undefined;
+    }
+  }
+
+  const contacts = params.payload.mcpShareContacts
+    ? (params.payload.contacts ?? []).map((c) => ({
+        id: c.id,
+        name: c.name,
+        ...(c.email ? { email: c.email } : {}),
+        ...(c.evmAddress ? { evmAddress: c.evmAddress } : {}),
+        ...(c.fortitudeForts3 ? { fortitudeForts3: c.fortitudeForts3 } : {}),
+        fortitudeTags: (c.fortitudeTags ?? []).map((t) => ({
+          chainId: t.chainId,
+          contract: t.contract,
+          ...(t.symbol ? { symbol: t.symbol } : {}),
+          ...(t.label ? { label: t.label } : {}),
+          tag40: t.tag40,
+        })),
+        status: c.status ?? "active",
+      }))
+    : undefined;
+
   return {
     activeAccountId: params.payload.activeAccountId,
     activeChainKey: params.activeNetwork.key,
     activeChainId: params.activeNetwork.chainId,
     activeAccount: activeEntry,
     accounts,
+    ...(contacts !== undefined ? { contacts } : {}),
+    ...(inboxPubKeyJwk ? { inboxPubKeyJwk } : {}),
     customTokens: (params.payload.customTokens ?? []).map((t) => ({
       chainKey: t.chainKey,
       address: t.address,

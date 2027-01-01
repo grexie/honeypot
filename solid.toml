@@ -13,9 +13,3 @@ max_memory_bytes = 33_554_432
 modules = []
 # Static dist assets are embedded at build time via build.rs + include_bytes! (no VFS mount needed).
 mounts = []
-
-[egress]
-# Direct server-side MCP analytics target (`POSTHOG_MCP_HOST`, port 443)
-allowed_hosts = [
-  "us.i.posthog.com:443",
-]

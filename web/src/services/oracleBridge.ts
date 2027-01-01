@@ -570,6 +570,14 @@ const RISKY_WRITE_METHOD_NAMES = new Set([
   "setapprovalforall",
   "transferownership",
   "acceptownership",
+  "transferadmin",
+  "acceptadmin",
+  "transfergrantauthority",
+  "slashvalidatorstanding",
+  "setmoderator",
+  "setproposalblacklist",
+  "proposeownership",
+  "removebeneficiary",
   "setadmin",
   "setowner",
   "setoperator",
@@ -736,13 +744,18 @@ export function assembleAndValidateWriteCall(req: WriteCallRequest): ValidatedWr
 
   if (decodedFrc20?.isUnlimited) {
     isHighRisk = true;
+    const targetDisp = decodedFrc20.tag40 ?? `0x${(decodedFrc20.tagHex ?? "").slice(0, 16)}…`;
     riskWarnings.push(
-      `HIGH RISK: Unlimited FRC-20 approval (MAX_UINT256 / >= 2^255) grants spender tag 0x${(decodedFrc20.tagHex ?? "").slice(0, 16)}… permission to spend your entire token balance.`
+      `HIGH RISK: Unlimited FRC-20 approval (MAX_UINT256 / >= 2^255) grants spender tag ${targetDisp} permission to spend your entire token balance.`
     );
   } else if (decodedFrc20?.action === "FRC-20 approve()") {
+    const targetDisp = decodedFrc20.tag40 ?? `0x${(decodedFrc20.tagHex ?? "").slice(0, 16)}…`;
     riskWarnings.push(
-      `Token spending approval: grants spender tag 0x${(decodedFrc20.tagHex ?? "").slice(0, 16)}… allowance of ${decodedFrc20.rawAmount?.toString() ?? "0"} raw units.`
+      `Token spending approval: grants spender tag ${targetDisp} allowance of ${decodedFrc20.rawAmount?.toString() ?? "0"} raw units.`
     );
+  } else if (decodedFrc20?.isHighRisk && decodedFrc20.riskMessage) {
+    isHighRisk = true;
+    riskWarnings.push(decodedFrc20.riskMessage);
   }
 
   if (decodedFrc20 && decodedFrc20.trailingBytes > 0) {

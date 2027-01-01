@@ -2,6 +2,10 @@ import React, { useEffect, useState } from "react";
 import { AlertTriangle, Check, ExternalLink, Link2, Lock, ShieldCheck, Trash2, X } from "lucide-react";
 import { bytesToHex, hexToBytes, type DerivedWalletAccount } from "../crypto/bip";
 import { formatTokenBalance } from "../crypto/evm";
+import {
+  getFortShieldedContractTag40,
+  type DerivedContractTag40,
+} from "../crypto/fortitude";
 import { decodeEvmCalldata, decodeFrc20Calldata } from "../services/calldataDecoders";
 import {
   tryParseScopedPermitRequest,
@@ -16,9 +20,11 @@ import {
   shieldedBalanceConsentKey,
 } from "../services/shieldedActions";
 import type { NetworkConfig } from "../services/networks";
+import { getKnownFortitudeContract } from "../services/tokens";
 import {
   normalizeGenesisHash,
   parseFortitudeCaip2,
+  validateFortGetTag40Request,
 } from "../services/wcGuard";
 import type {
   WcActiveSession,
@@ -307,39 +313,52 @@ export const WcProposalModal: React.FC<WcProposalModalProps> = ({
           {requestedTagTargets.length > 0 && (
             <div className="hp-card-box" style={{ fontSize: "0.76rem" }}>
               <div className="hp-label">
-                Scoped Contract Tag Access ({requestedTagTargets.length} requested)
+                Scoped Contract Tag40 Access ({requestedTagTargets.length} requested)
               </div>
               <div className="hp-muted" style={{ fontSize: "0.72rem", marginBottom: 8 }}>
-                Uncheck any contract you do not want this dApp to read balances or link your
-                contract-scoped tag for:
+                Uncheck any contract you do not want this dApp to read balances or receive your
+                contract-scoped <code>ft1…</code> tag40 for:
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                {requestedTagTargets.map((target) => (
-                  <label
-                    key={target}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 8,
-                      cursor: "pointer",
-                      padding: "4px 6px",
-                      borderRadius: 6,
-                      background: "rgba(147, 64, 255, 0.06)",
-                    }}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={selectedTagTargets[target] !== false}
-                      onChange={(e) =>
-                        setSelectedTagTargets((prev) => ({ ...prev, [target]: e.target.checked }))
-                      }
-                      style={{ accentColor: "#9340ff" }}
-                    />
-                    <span className="hp-mono" style={{ fontSize: "0.7rem", wordBreak: "break-all" }}>
-                      {target}
-                    </span>
-                  </label>
-                ))}
+                {requestedTagTargets.map((target) => {
+                  const known = getKnownFortitudeContract(target);
+                  return (
+                    <label
+                      key={target}
+                      style={{
+                        display: "flex",
+                        alignItems: "flex-start",
+                        gap: 8,
+                        cursor: "pointer",
+                        padding: "5px 7px",
+                        borderRadius: 6,
+                        background: "rgba(147, 64, 255, 0.06)",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={selectedTagTargets[target] !== false}
+                        onChange={(e) =>
+                          setSelectedTagTargets((prev) => ({ ...prev, [target]: e.target.checked }))
+                        }
+                        style={{ accentColor: "#9340ff", marginTop: 2 }}
+                      />
+                      <div style={{ flex: 1 }}>
+                        {known && (
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 2 }}>
+                            <strong style={{ fontSize: "0.73rem" }}>{known.name}</strong>
+                            <span className="hp-badge green" style={{ fontSize: "0.66rem", padding: "1px 6px" }}>
+                              {known.badge}
+                            </span>
+                          </div>
+                        )}
+                        <span className="hp-mono" style={{ fontSize: "0.7rem", wordBreak: "break-all" }}>
+                          {target}
+                        </span>
+                      </div>
+                    </label>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -461,6 +480,8 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
   const [err, setErr] = useState<string | null>(null);
 
   const isFortSignTx = request.method === "fort_signTransaction";
+  const isFortGetTag40 =
+    request.method === "fort_getTag40" || request.method === "fort_getContractTag";
   const isEvmSendTx = request.method === "eth_sendTransaction";
   const isPersonalSign = request.method === "personal_sign";
   const isTypedData =
@@ -470,6 +491,47 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
   const isFortProveL2 = request.method === "fort_proveAndCallL2";
   const isFortClaimCommitment = request.method === "fort_getClaimCommitment";
   const isFortShieldedBalance = request.method === "fort_getShieldedBalance";
+
+  const parsedTag40Req = isFortGetTag40
+    ? validateFortGetTag40Request({
+        reqChainId: request.chainId,
+        paramObj: request.params[0],
+      })
+    : null;
+  const [tag40Preview, setTag40Preview] = useState<DerivedContractTag40 | null>(null);
+  const [tag40PreviewErr, setTag40PreviewErr] = useState<string | null>(null);
+  useEffect(() => {
+    setTag40Preview(null);
+    setTag40PreviewErr(null);
+    if (!isFortGetTag40 || !parsedTag40Req?.ok) return;
+    if (!account.fortitude) {
+      setTag40PreviewErr("Active account does not have a Fortitude key.");
+      return;
+    }
+    let cancelled = false;
+    void getFortShieldedContractTag40(
+      account.fortitude,
+      parsedTag40Req.contract,
+      parsedTag40Req.chainId
+    )
+      .then((res) => {
+        if (!cancelled) setTag40Preview(res);
+      })
+      .catch((e: any) => {
+        if (!cancelled) {
+          setTag40PreviewErr(e instanceof Error ? e.message : "Failed to derive contract tag40.");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isFortGetTag40,
+    parsedTag40Req?.ok,
+    parsedTag40Req?.ok ? parsedTag40Req.contract : "",
+    parsedTag40Req?.ok ? parsedTag40Req.chainId : 0,
+    account.fortitude,
+  ]);
 
   const claimCommReqObj =
     isFortClaimCommitment && request.params[0] && typeof request.params[0] === "object"
@@ -521,7 +583,8 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
     : null;
   const invalidCanonicalRequest = Boolean(
     (isFortScopedPermit && parsedPermit && !parsedPermit.ok) ||
-      (isFortProveL2 && parsedL2Action && !parsedL2Action.ok)
+      (isFortProveL2 && parsedL2Action && !parsedL2Action.ok) ||
+      (isFortGetTag40 && (!parsedTag40Req?.ok || !account.fortitude || Boolean(tag40PreviewErr)))
   );
   const evmTxObj =
     isEvmSendTx && request.params[0] && typeof request.params[0] === "object"
@@ -551,11 +614,21 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
   const decodedEvmCall = evmTxObj ? decodeEvmCalldata(evmTxObj.data) : null;
   const typedDataSummary = isTypedData ? inspectTypedDataRequest(request.params) : null;
   const personalSignText = isPersonalSign ? decodePersonalSignPreview(request.params[0]) : null;
+  const reqFortChain = isFortSignTx ? parseFortitudeCaip2(request.chainId) : null;
   const txObj =
     isFortSignTx && request.params[0] && typeof request.params[0] === "object"
       ? (request.params[0] as Record<string, unknown>)
       : null;
-  const decodedFrc20 = txObj ? decodeFrc20Calldata(txObj.data) : null;
+  const decodedFrc20 = txObj
+    ? decodeFrc20Calldata(txObj.data, {
+        chainId: reqFortChain ?? activeNetwork?.chainId,
+        contractAddress: typeof txObj.to === "string" ? txObj.to : undefined,
+      })
+    : null;
+  const knownFortSignTarget =
+    txObj && typeof txObj.to === "string"
+      ? getKnownFortitudeContract(txObj.to, reqFortChain ?? activeNetwork?.chainId)
+      : null;
   let fortValueDisplay: string | null = null;
   let fortHasAttachedValue = false;
   if (txObj) {
@@ -572,7 +645,6 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
       fortValueDisplay = String(txObj.value ?? 0);
     }
   }
-  const reqFortChain = isFortSignTx ? parseFortitudeCaip2(request.chainId) : null;
   const matchedFortNet =
     isFortSignTx && reqFortChain !== null && allNetworks
       ? allNetworks.find(
@@ -773,6 +845,89 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
               </pre>
             </div>
           )}
+
+          {isFortGetTag40 && parsedTag40Req && !parsedTag40Req.ok && (
+            <div className="hp-alert error" style={{ fontSize: "0.76rem" }}>
+              <AlertTriangle size={13} style={{ display: "inline", marginRight: 5 }} />
+              <strong>Invalid Tag40 Request:</strong> {parsedTag40Req.error}
+            </div>
+          )}
+
+          {isFortGetTag40 && parsedTag40Req && parsedTag40Req.ok && (() => {
+            const knownTarget = getKnownFortitudeContract(
+              parsedTag40Req.contract,
+              parsedTag40Req.chainId
+            );
+            return (
+              <div className="hp-card-box" style={{ fontSize: "0.76rem", display: "flex", flexDirection: "column", gap: 6 }}>
+                <div className="hp-label" style={{ marginBottom: 0 }}>
+                  Contract-Scoped Tag40 Request (<code>ft1…</code>)
+                </div>
+                {parsedTag40Req.label && (
+                  <div style={{ fontWeight: 600, fontSize: "0.82rem" }}>
+                    {parsedTag40Req.label}
+                  </div>
+                )}
+                <div className="hp-row">
+                  <span className="hp-muted">Requesting dApp</span>
+                  <span style={{ fontWeight: 600, textAlign: "right" }}>
+                    {request.peer.name} ({request.peer.url || "no origin"})
+                  </span>
+                </div>
+                <div className="hp-row">
+                  <span className="hp-muted">Network</span>
+                  <span className="hp-mono" style={{ fontWeight: 600 }}>
+                    {parsedTag40Req.chainId === 4134
+                      ? "Fortitude Mainnet (4134)"
+                      : "Fortitude Maranaia Testnet (4314)"}
+                  </span>
+                </div>
+                <div>
+                  <div className="hp-row" style={{ marginBottom: 2 }}>
+                    <span className="hp-muted">Target Contract</span>
+                    {knownTarget ? (
+                      <span className="hp-badge green">
+                        <ShieldCheck size={11} /> {knownTarget.badge}
+                      </span>
+                    ) : (
+                      <span className="hp-badge">Custom Contract</span>
+                    )}
+                  </div>
+                  {knownTarget && (
+                    <div style={{ fontWeight: 600, marginBottom: 2 }}>{knownTarget.name}</div>
+                  )}
+                  <div className="hp-mono" style={{ fontSize: "0.71rem", wordBreak: "break-all" }}>
+                    {parsedTag40Req.contract}
+                  </div>
+                </div>
+                <div>
+                  <div className="hp-muted" style={{ marginBottom: 2 }}>
+                    Derived <code>ft1…</code> Tag40 Preview ({account.label})
+                  </div>
+                  <div
+                    className="hp-mono"
+                    style={{
+                      fontSize: "0.73rem",
+                      wordBreak: "break-all",
+                      padding: "6px 8px",
+                      borderRadius: 6,
+                      background: "rgba(147, 64, 255, 0.06)",
+                      color: tag40PreviewErr ? "#f87171" : "var(--addr-text)",
+                    }}
+                  >
+                    {tag40Preview?.tag40 || tag40PreviewErr || "Deriving ft1… tag40…"}
+                  </div>
+                </div>
+                <div className="hp-alert" style={{ marginBottom: 0, fontSize: "0.72rem" }}>
+                  <ShieldCheck size={12} style={{ display: "inline", marginRight: 5 }} />
+                  This <code>tag40</code> is scoped exclusively to{" "}
+                  <strong>{knownTarget?.name || "this target contract"}</strong> on Chain{" "}
+                  {parsedTag40Req.chainId}. It cannot be correlated across other contracts and does
+                  not authorize spending funds.
+                </div>
+              </div>
+            );
+          })()}
 
           {isFortScopedPermit && parsedPermit && !parsedPermit.ok && (
             <div className="hp-alert error" style={{ fontSize: "0.76rem" }}>
@@ -1359,8 +1514,17 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                 <>
                   <div className="hp-row" style={{ marginBottom: 4, alignItems: "flex-start", gap: 8 }}>
                     <span className="hp-muted" style={{ flexShrink: 0 }}>Target (to)</span>
-                    <span className="hp-mono" style={{ wordBreak: "break-all", textAlign: "right" }}>
-                      {typeof txObj.to === "string" && txObj.to.trim() ? txObj.to : "missing"}
+                    <span style={{ textAlign: "right" }}>
+                      {knownFortSignTarget && (
+                        <div style={{ marginBottom: 2 }}>
+                          <span className="hp-badge green" style={{ fontSize: "0.66rem", padding: "1px 6px" }}>
+                            {knownFortSignTarget.name}
+                          </span>
+                        </div>
+                      )}
+                      <span className="hp-mono" style={{ wordBreak: "break-all" }}>
+                        {typeof txObj.to === "string" && txObj.to.trim() ? txObj.to : "missing"}
+                      </span>
                     </span>
                   </div>
                   <div className="hp-row" style={{ marginBottom: 4 }}>
@@ -1451,23 +1615,58 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                     <>
                       <div className="hp-row" style={{ marginBottom: 4 }}>
                         <span className="hp-muted">Decoded Call</span>
-                        <span className="hp-badge" style={{ color: decodedFrc20.isUnlimited ? "#f87171" : undefined }}>
+                        <span
+                          className="hp-badge"
+                          style={{
+                            color:
+                              decodedFrc20.isHighRisk || decodedFrc20.isUnlimited
+                                ? "#f87171"
+                                : undefined,
+                          }}
+                        >
                           {decodedFrc20.action}
                         </span>
                       </div>
-                      {decodedFrc20.fromTagHex && (
+                      {decodedFrc20.summary && (
+                        <div className="hp-muted" style={{ fontSize: "0.72rem", marginBottom: 4 }}>
+                          {decodedFrc20.summary}
+                        </div>
+                      )}
+                      {decodedFrc20.fromTag40 ? (
+                        <div className="hp-row" style={{ marginBottom: 4, alignItems: "flex-start", gap: 8 }}>
+                          <span className="hp-muted" style={{ flexShrink: 0 }}>From Tag40</span>
+                          <span className="hp-mono" style={{ wordBreak: "break-all", textAlign: "right" }}>
+                            {decodedFrc20.fromTag40}
+                          </span>
+                        </div>
+                      ) : decodedFrc20.fromTagHex ? (
                         <div className="hp-row" style={{ marginBottom: 4 }}>
                           <span className="hp-muted">From Tag</span>
                           <span className="hp-mono">
                             {decodedFrc20.fromTagHex.slice(0, 14)}…{decodedFrc20.fromTagHex.slice(-8)}
                           </span>
                         </div>
-                      )}
-                      {decodedFrc20.tagHex && (
+                      ) : null}
+                      {decodedFrc20.tag40 ? (
+                        <div className="hp-row" style={{ marginBottom: 4, alignItems: "flex-start", gap: 8 }}>
+                          <span className="hp-muted" style={{ flexShrink: 0 }}>Target Tag40</span>
+                          <span className="hp-mono" style={{ wordBreak: "break-all", textAlign: "right" }}>
+                            {decodedFrc20.tag40}
+                          </span>
+                        </div>
+                      ) : decodedFrc20.tagHex ? (
                         <div className="hp-row" style={{ marginBottom: 4 }}>
                           <span className="hp-muted">Target Tag</span>
                           <span className="hp-mono">
                             {decodedFrc20.tagHex.slice(0, 14)}…{decodedFrc20.tagHex.slice(-8)}
+                          </span>
+                        </div>
+                      ) : null}
+                      {decodedFrc20.targetAddress && (
+                        <div className="hp-row" style={{ marginBottom: 4, alignItems: "flex-start", gap: 8 }}>
+                          <span className="hp-muted" style={{ flexShrink: 0 }}>Target Address</span>
+                          <span className="hp-mono" style={{ wordBreak: "break-all", textAlign: "right" }}>
+                            {decodedFrc20.targetAddress}
                           </span>
                         </div>
                       )}
@@ -1481,9 +1680,14 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
                           </span>
                         </div>
                       )}
-                      {decodedFrc20.trailingBytes > 0 && (
+                      {decodedFrc20.riskMessage && (
                         <div className="hp-alert error" style={{ marginTop: 6, marginBottom: 6, fontSize: "0.72rem" }}>
-                          Warning: FRC-20 calldata includes {decodedFrc20.trailingBytes} unexpected
+                          {decodedFrc20.riskMessage}
+                        </div>
+                      )}
+                      {!decodedFrc20.riskMessage && decodedFrc20.trailingBytes > 0 && (
+                        <div className="hp-alert error" style={{ marginTop: 6, marginBottom: 6, fontSize: "0.72rem" }}>
+                          Warning: Calldata includes {decodedFrc20.trailingBytes} unexpected
                           trailing byte{decodedFrc20.trailingBytes === 1 ? "" : "s"} beyond standard
                           ABI arguments.
                         </div>

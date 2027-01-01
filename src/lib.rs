@@ -30,7 +30,10 @@ use wasi::io::streams::StreamError;
 #[cfg(target_arch = "wasm32")]
 use wasi::random::random as wasi_random;
 
+mod connect;
 mod mcp;
+mod ses;
+mod tag40;
 
 #[cfg(target_arch = "wasm32")]
 wit_bindgen::generate!({
@@ -507,6 +510,12 @@ const WS_PUSH_TIMEOUT_MS: u64 = 350;
 const MAX_WS_BACKLOG_RESP_BYTES: usize = 384 * 1024;
 const MAX_WC_PUBLISH_PER_MIN: u64 = 60;
 const MAX_WC_GLOBAL_PUBLISH_PER_MIN: u64 = 600;
+const MAX_TAG40_DELIVER_BODY: usize = 16 * 1024;
+const MAX_TAG40_USER_DATA_BYTES: usize = 4096;
+const MAX_WEBHOOK_RESP_BYTES: usize = 16 * 1024;
+const WEBHOOK_DELIVER_TIMEOUT_MS: u64 = 8_000;
+const MAX_TAG40_DELIVER_PER_IP_PER_MIN: u64 = 30;
+const MAX_TAG40_DELIVER_ANON_PER_MIN: u64 = 10;
 
 #[cfg(target_arch = "wasm32")]
 struct HoneypotServer;
@@ -529,7 +538,7 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 200,
                 "application/json; charset=utf-8",
                 "no-store",
-                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"0.9.0","fortitude_protocol":"v0.9.0-koalabear-v17","license":"MIT OR Apache-2.0","runtime":"solid-wasip2"}"#,
+                br#"{"status":"ok","service":"honeypot","tagline":"A pot to store your honey","version":"0.9.0","fortitude_protocol":"v0.9.4-koalabear-v17","license":"MIT OR Apache-2.0","runtime":"solid-wasip2"}"#,
                 false,
             );
             return;
@@ -574,6 +583,12 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                     handle_fortscan_sources_proxy(addr, &raw_path, response_out);
                     return;
                 }
+                if let Some(tok) = path.strip_prefix("/api/connect/") {
+                    if !tok.is_empty() && !tok.contains('/') {
+                        connect::handle_connect_get(tok, response_out);
+                        return;
+                    }
+                }
             }
             let body_cap = if is_wc_relay_path(path) {
                 MAX_WC_BODY
@@ -581,6 +596,14 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 MAX_SESSION_BODY
             } else if path.starts_with("/api/vault/") {
                 MAX_VAULT_BODY
+            } else if path == "/api/tag40/deliver" {
+                MAX_TAG40_DELIVER_BODY
+            } else if path == "/api/connect/create-batch" {
+                connect::MAX_CONNECT_CREATE_BODY
+            } else if path.starts_with("/api/connect/") {
+                connect::MAX_CONNECT_RESPOND_BODY
+            } else if path.starts_with("/api/email/") {
+                ses::MAX_EMAIL_BODY
             } else {
                 MAX_REQ_BODY
             };
@@ -623,6 +646,40 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
                 (Method::Post, "/api/swap/quote") => handle_swap_quote(body_str, response_out),
                 (Method::Post, "/api/bridge/status") => handle_bridge_status(body_str, response_out),
                 (Method::Post, "/api/prices") => handle_prices(body_str, response_out),
+                (Method::Post, "/api/tag40/deliver") => {
+                    handle_tag40_deliver(body_str, client_ip.as_deref(), response_out)
+                }
+                (Method::Post, "/api/connect/create-batch") => {
+                    connect::handle_connect_create_batch(body_str, response_out)
+                }
+                (Method::Post, "/api/connect/inbox") => {
+                    connect::handle_connect_inbox(body_str, response_out)
+                }
+                (Method::Post, "/api/connect/inbox/ack") => {
+                    connect::handle_connect_inbox_ack(body_str, response_out)
+                }
+                (Method::Post, "/api/email/status") => {
+                    ses::handle_email_status(body_str, response_out)
+                }
+                (Method::Post, "/api/email/verify/start") => {
+                    ses::handle_email_verify_start(body_str, response_out)
+                }
+                (Method::Post, "/api/email/verify/confirm") => {
+                    ses::handle_email_verify_confirm(body_str, response_out)
+                }
+                (Method::Post, "/api/email/unlink") => {
+                    ses::handle_email_unlink(body_str, response_out)
+                }
+                (Method::Post, "/api/email/send-request") => {
+                    ses::handle_email_send_request(body_str, response_out)
+                }
+                (Method::Post, "/api/email/send-request-batch") => {
+                    ses::handle_email_send_request_batch(body_str, response_out)
+                }
+                (Method::Post, p) if p.starts_with("/api/connect/") && p.ends_with("/respond") => {
+                    let tok = &p["/api/connect/".len()..p.len() - "/respond".len()];
+                    connect::handle_connect_respond(tok, body_str, response_out)
+                }
                 _ => send_err(response_out, 404, "unknown api route"),
             }
             return;
@@ -728,7 +785,12 @@ fn serve_static(
         return;
     }
     let trimmed = path.trim_start_matches('/').trim_end_matches('/');
-    if trimmed.is_empty() || trimmed == "index.html" || !trimmed.contains('.') {
+    if trimmed.is_empty()
+        || trimmed == "index.html"
+        || trimmed == "connect"
+        || trimmed.starts_with("connect/")
+        || !trimmed.contains('.')
+    {
         send_html_for_path(out, raw_path, 200, "no-cache", INDEX_HTML, is_head);
         return;
     }
@@ -4628,6 +4690,165 @@ fn handle_prices(body: &str, out: ResponseOutparam) {
     }
 }
 
+/// Validates and delivers a user-approved `ft1...` `tag40` to a verified HTTPS webhook server-side
+/// (`POST /api/tag40/deliver`), shielding the user's browser IP and avoiding CORS failures while
+/// enforcing strict SSRF protection, zero redirect following, and server-side `tag40` checksum verification.
+pub(crate) fn tag40_deliver_inner(body: &str, client_ip: Option<&str>) -> (u16, String) {
+    let trimmed = body.trim();
+    if trimmed.len() > MAX_TAG40_DELIVER_BODY || !is_valid_json_object(trimmed) {
+        return (400, json_err_body("invalid JSON body"));
+    }
+
+    let Some(raw_webhook) = json_get_str(trimmed, "webhook_url") else {
+        return (400, json_err_body("missing webhook_url"));
+    };
+    let webhook_url = match tag40::validate_tag40_webhook_url(&raw_webhook) {
+        Ok(u) => u,
+        Err(msg) => return (400, json_err_body(msg)),
+    };
+
+    let Some(chain_id) = json_get_u64(trimmed, "chain_id") else {
+        return (400, json_err_body("missing or invalid chain_id"));
+    };
+    if !matches!(chain_id, 4314 | 4134) {
+        return (400, json_err_body("unsupported chain_id (expected 4314 or 4134)"));
+    }
+
+    let Some(contract_raw) = json_get_str(trimmed, "contract") else {
+        return (400, json_err_body("missing contract"));
+    };
+    let contract = contract_raw.trim().to_ascii_lowercase();
+    let Some(contract_bytes) = tag40::decode_fort1_bech32m(&contract) else {
+        return (400, json_err_body("invalid Bech32m fort1... contract address"));
+    };
+
+    let Some(tag40_raw) = json_get_str(trimmed, "tag40") else {
+        return (400, json_err_body("missing tag40"));
+    };
+    let tag40_bytes = match tag40::decode_tag40_base36(&tag40_raw, chain_id, &contract_bytes) {
+        Ok(b) => b,
+        Err(msg) => return (400, json_err_body(msg)),
+    };
+    if !tag40::verify_tag40_nonzero(&tag40_bytes, chain_id, &contract_bytes) {
+        return (400, json_err_body("zero tag40 sentinel cannot be delivered"));
+    }
+    let canonical_tag40 = tag40::encode_tag40_base36(&tag40_bytes);
+    let canonical_tag40_hex = tag40::bytes_to_hex_lower(&tag40_bytes);
+
+    if let Some(provided_hex_raw) = json_get_raw(trimmed, "tag40_hex").map(|s| s.trim()) {
+        if provided_hex_raw != "null" {
+            let Some(provided_hex) = json_unescape_str(provided_hex_raw) else {
+                return (400, json_err_body("tag40_hex must be a string"));
+            };
+            let clean = provided_hex
+                .trim()
+                .strip_prefix("0x")
+                .or_else(|| provided_hex.trim().strip_prefix("0X"))
+                .unwrap_or(provided_hex.trim());
+            if clean.len() != 80 || !ct_eq_ascii_hex(clean, &canonical_tag40_hex) {
+                return (400, json_err_body("tag40_hex does not match decoded tag40 bytes"));
+            }
+        }
+    }
+
+    let user_data: Option<String> = match json_get_raw(trimmed, "user_data").map(|s| s.trim()) {
+        None | Some("null") => None,
+        Some(raw_ud) => {
+            let Some(ud) = json_unescape_str(raw_ud) else {
+                return (400, json_err_body("user_data must be a string or null"));
+            };
+            if ud.len() > MAX_TAG40_USER_DATA_BYTES {
+                return (400, json_err_body("user_data exceeds 4096-byte limit"));
+            }
+            if ud.bytes().any(|b| b == 0) {
+                return (400, json_err_body("user_data must not contain NUL bytes"));
+            }
+            Some(ud)
+        }
+    };
+
+    // Per-IP / anon rate limit to prevent outbound webhook spam amplification.
+    let now_ms = server_now_ms();
+    let min_bucket = now_ms / 60_000;
+    if let Err((st, msg)) = check_ip_or_anon_rate_limit(
+        TABLE_WC,
+        "TAG40_DELIVER_RL#",
+        min_bucket,
+        client_ip,
+        MAX_TAG40_DELIVER_PER_IP_PER_MIN,
+        MAX_TAG40_DELIVER_ANON_PER_MIN,
+        180,
+        "webhook delivery rate limit exceeded; retry shortly",
+    ) {
+        return (st, json_err_body(msg));
+    }
+
+    let approved_at = tag40::format_unix_s_iso8601(now_ms / 1000);
+    let mut payload = String::with_capacity(320 + user_data.as_ref().map(|s| s.len()).unwrap_or(0));
+    payload.push_str(r#"{"event":"fortitude.tag40.approved","version":1,"chain_id":"#);
+    push_u64(&mut payload, chain_id);
+    payload.push_str(r#","contract":""#);
+    push_json_escaped(&mut payload, &contract);
+    payload.push_str(r#"","tag40":""#);
+    push_json_escaped(&mut payload, &canonical_tag40);
+    payload.push_str(r#"","tag40_hex":""#);
+    payload.push_str(&canonical_tag40_hex);
+    payload.push_str(r#"","user_data":"#);
+    push_opt_json_str(&mut payload, user_data.as_deref());
+    payload.push_str(r#","approved_at":""#);
+    payload.push_str(&approved_at);
+    payload.push_str(r#""}"#);
+
+    // WASI P2 `outgoing_handler::handle` does NOT auto-follow redirects; explicitly reject 3xx.
+    match forward_http_with_timeout(
+        "POST",
+        &webhook_url,
+        Some(payload.as_bytes()),
+        &[
+            ("content-type", "application/json"),
+            ("accept", "application/json"),
+        ],
+        MAX_WEBHOOK_RESP_BYTES,
+        Some(WEBHOOK_DELIVER_TIMEOUT_MS),
+    ) {
+        Ok((st, _resp_bytes)) => {
+            if (200..300).contains(&st) {
+                let mut ok_resp = String::from(r#"{"ok":true,"status":"#);
+                push_u64(&mut ok_resp, st as u64);
+                ok_resp.push('}');
+                (200, ok_resp)
+            } else if (300..400).contains(&st) {
+                let mut err_resp = String::from(r#"{"ok":false,"status":"#);
+                push_u64(&mut err_resp, st as u64);
+                err_resp.push_str(r#","error":"webhook destination returned a redirect (redirects are blocked for security)"}"#);
+                (502, err_resp)
+            } else {
+                let mut err_resp = String::from(r#"{"ok":false,"status":"#);
+                push_u64(&mut err_resp, st as u64);
+                err_resp.push_str(r#","error":"webhook destination rejected delivery"}"#);
+                (502, err_resp)
+            }
+        }
+        Err(_) => (
+            502,
+            String::from(r#"{"ok":false,"error":"failed to reach webhook destination"}"#),
+        ),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn handle_tag40_deliver(body: &str, client_ip: Option<&str>, out: ResponseOutparam) {
+    let (st, resp) = tag40_deliver_inner(body, client_ip);
+    send_bytes(
+        out,
+        st,
+        "application/json; charset=utf-8",
+        "no-store",
+        resp.as_bytes(),
+        false,
+    );
+}
+
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn read_env_var(name: &str) -> Option<String> {
     for (k, v) in environment::get_environment() {
@@ -5834,9 +6055,8 @@ fn hex_nibble(n: u8) -> char {
     }
 }
 
-/// Zero-copy streaming SHA-256 over `&[u8]` (zero heap message copy so verifying 1.44 MiB
-/// `fort_zk.wasm` uses zero extra BumpAlloc heap beyond the 64-byte hex output — `[HP-03]`).
-fn sha256_hex(data: &[u8]) -> String {
+/// Zero-copy streaming SHA-256 over `&[u8]` returning raw 32-byte digest.
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -5917,12 +6137,21 @@ fn sha256_hex(data: &[u8]) -> String {
         compress(&mut h, &pad[64..128]);
     }
 
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Zero-copy streaming SHA-256 over `&[u8]` (zero heap message copy so verifying 1.44 MiB
+/// `fort_zk.wasm` uses zero extra BumpAlloc heap beyond the 64-byte hex output — `[HP-03]`).
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = sha256_bytes(data);
     let mut hex = String::with_capacity(64);
-    for word in h {
-        for byte in word.to_be_bytes() {
-            hex.push(hex_nibble(byte >> 4).to_ascii_lowercase());
-            hex.push(hex_nibble(byte & 0x0f).to_ascii_lowercase());
-        }
+    for byte in digest {
+        hex.push(hex_nibble(byte >> 4).to_ascii_lowercase());
+        hex.push(hex_nibble(byte & 0x0f).to_ascii_lowercase());
     }
     hex
 }
@@ -7190,7 +7419,7 @@ mod tests {
         let list_body = String::from_utf8(list_reqs[0].body.clone().unwrap()).unwrap();
         assert!(list_body.contains(r#""event":"$mcp_tools_list""#));
         assert!(list_body.contains(r#""$mcp_listed_tool_names""#));
-        assert!(list_body.contains(r#""tool_count":12"#));
+        assert!(list_body.contains(r#""tool_count":16"#));
 
         // 6. PRIVACY-002: tools/call strips `context`, emits ONLY coarse allow-listed fields
         //    (`tool_name`, `chain_id`, `ok`, `latency_bucket`) in `$mcp_intent` — ZERO amounts,
@@ -8249,5 +8478,772 @@ mod tests {
             .expect("WALLET-006: SESS# resume slide must set ttlEpochS");
         assert_eq!(ttl2, exp2.div_ceil(1000));
         assert!(ttl2 > ttl1);
+    }
+
+    #[test]
+    fn test_tag40_sha3_256_and_cross_language_vectors() {
+        // 1. NIST FIPS 202 SHA3-256 reference vectors (NOT Keccak-256!)
+        assert_eq!(
+            tag40::bytes_to_hex_lower(&tag40::sha3_256(b"")),
+            "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+        );
+        assert_eq!(
+            tag40::bytes_to_hex_lower(&tag40::sha3_256(b"abc")),
+            "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        );
+
+        // 2. Exact cross-language test vectors matching crates/fort-crypto/src/tag40.rs
+        fn hex32(h: &str) -> [u8; 32] {
+            let mut out = [0u8; 32];
+            for i in 0..32 {
+                out[i] = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).unwrap();
+            }
+            out
+        }
+        let vectors = [
+            (
+                "DAO",
+                4314u64,
+                "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h",
+                "39a81709cb75a268b8fd282e9135b814657c1a797672483130e9ef31e8595e7a",
+                "ft15ledawwp179ydqloi8l1nprfk57qidevxc26saraespm0die6yt0z32cn04b9l",
+            ),
+            (
+                "Advisory",
+                4314u64,
+                "fort1gwf3n5e83anvjfshezm6emh8lvye54acydph3plw5q08v8q6gasqzww66g",
+                "789deb4f44f66363ffd4063cee76172af8a68f46cdf672572172db42616ca93b",
+                "ft1bpbohigc6fh1t8wd9njfrlaao6lpcky4k1w04xnlsmymqbb3pup75k0j7swsse",
+            ),
+            (
+                "Investor",
+                4314u64,
+                "fort12gnftuytx3x4ktqynkrmavq7chvpa3jpe7ceqwc0lssvcyre5d0s5arcxu",
+                "6d252a3eae68c666ef4e0d242d326b4720c9da6554ca5f5caa881863d151513a",
+                "ft1al93qwhnh1bds8r2crxpxftq9h9lr4twirbslp6rp8t1z05wi4y338yk7ij8hc",
+            ),
+        ];
+
+        let advisory_bytes =
+            tag40::decode_fort1_bech32m("fort1gwf3n5e83anvjfshezm6emh8lvye54acydph3plw5q08v8q6gasqzww66g")
+                .unwrap();
+        let investor_bytes =
+            tag40::decode_fort1_bech32m("fort12gnftuytx3x4ktqynkrmavq7chvpa3jpe7ceqwc0lssvcyre5d0s5arcxu")
+                .unwrap();
+
+        for (label, chain_id, contract, raw_hex, expected_ft1) in vectors {
+            let contract_bytes = tag40::decode_fort1_bech32m(contract).expect(label);
+            let raw = hex32(raw_hex);
+            let derived = tag40::derive_tag40(raw, chain_id, &contract_bytes);
+            assert!(tag40::verify_tag40(&derived, chain_id, &contract_bytes));
+            assert!(tag40::verify_tag40_nonzero(&derived, chain_id, &contract_bytes));
+            let encoded = tag40::encode_tag40_base36(&derived);
+            assert_eq!(encoded, expected_ft1, "mismatch for {label}");
+            assert_eq!(encoded.len(), 65);
+            // Round-trip & case-insensitive decode
+            assert_eq!(
+                tag40::decode_tag40_base36(&encoded, chain_id, &contract_bytes).unwrap(),
+                derived
+            );
+            assert_eq!(
+                tag40::decode_tag40_base36(&encoded.to_ascii_uppercase(), chain_id, &contract_bytes)
+                    .unwrap(),
+                derived
+            );
+            // Wrong chain MUST fail
+            assert!(tag40::decode_tag40_base36(&encoded, 4134, &contract_bytes).is_err());
+            // Single-char flip MUST fail
+            let mut flipped = encoded.into_bytes();
+            flipped[25] = if flipped[25] == b'a' { b'b' } else { b'a' };
+            assert!(tag40::decode_tag40_base36(
+                core::str::from_utf8(&flipped).unwrap(),
+                chain_id,
+                &contract_bytes
+            )
+            .is_err());
+        }
+
+        // Cross-contract verification MUST fail (Advisory tag on Investor contract)
+        assert!(tag40::decode_tag40_base36(
+            "ft1bpbohigc6fh1t8wd9njfrlaao6lpcky4k1w04xnlsmymqbb3pup75k0j7swsse",
+            4314,
+            &investor_bytes
+        )
+        .is_err());
+
+        // Zero sentinel round-trip & malformed zero rejection
+        let zero = tag40::derive_tag40([0u8; 32], 4314, &advisory_bytes);
+        assert_eq!(zero, [0u8; 40]);
+        assert!(tag40::verify_tag40(&zero, 4314, &advisory_bytes));
+        assert!(!tag40::verify_tag40_nonzero(&zero, 4314, &advisory_bytes));
+        assert_eq!(tag40::encode_tag40_base36(&zero), format!("ft1{}", "0".repeat(62)));
+        let mut bad_zero = [0u8; 40];
+        bad_zero[39] = 1;
+        assert!(!tag40::verify_tag40(&bad_zero, 4314, &advisory_bytes));
+
+        // Max 40-byte value round-trips; 62 'z' overflows 320 bits
+        let max_b = [0xffu8; 40];
+        let max_s = tag40::encode_tag40_base36(&max_b);
+        assert_eq!(tag40::decode_tag40_base36_unchecked(&max_s).unwrap(), max_b);
+        assert!(tag40::decode_tag40_base36_unchecked(&format!("ft1{}", "z".repeat(62))).is_err());
+
+        // ISO-8601 UTC formatter check (2027-01-01T12:00:00Z = 1798804800)
+        assert_eq!(tag40::format_unix_s_iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(tag40::format_unix_s_iso8601(1_798_804_800), "2027-01-01T12:00:00Z");
+    }
+
+    #[test]
+    fn test_tag40_webhook_ssrf_and_deliver_endpoint() {
+        db::mock_clear();
+        clear_mock_http_requests();
+        set_mock_now_ms(1_798_804_800_000); // 2027-01-01T12:00:00Z
+
+        // 1. Exhaustive SSRF URL rejection
+        let disallowed_urls = [
+            "http://example.com/hook",
+            "file:///etc/passwd",
+            "https://user:pass@example.com/hook",
+            "https://example.com:8443/hook",
+            "https://example.com/hook#frag",
+            "https://localhost/hook",
+            "https://sub.localhost/hook",
+            "https://svc.local/hook",
+            "https://api.internal/hook",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://127.0.0.1/hook",
+            "https://10.0.0.1/hook",
+            "https://172.16.0.1/hook",
+            "https://192.168.1.1/hook",
+            "https://100.64.0.1/hook",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://0.0.0.0/hook",
+            "https://[::1]/hook",
+            "https://[fc00::1]/hook",
+            "https://[fe80::1]/hook",
+            "https://[::ffff:127.0.0.1]/hook",
+            "https://2130706433/hook",
+            "https://0x7f000001/hook",
+            "https://127.0.0.1.nip.io/hook",
+            "https://169.254.169.254.sslip.io/hook",
+            "https://honeypot.grexie.com/api/tag40/deliver",
+        ];
+        for bad in disallowed_urls {
+            assert!(
+                tag40::validate_tag40_webhook_url(bad).is_err(),
+                "SSRF guard MUST reject: {bad}"
+            );
+        }
+        assert!(tag40::validate_tag40_webhook_url("https://vesting.fortitude.grexie.com/api/webhook/tag40").is_ok());
+        assert!(tag40::validate_tag40_webhook_url("https://hooks.partner.example:443/fortitude").is_ok());
+
+        // Explicit CIDR range helpers
+        assert!(tag40::is_private_or_special_ipv4([127, 0, 0, 1]));
+        assert!(tag40::is_private_or_special_ipv4([10, 1, 2, 3]));
+        assert!(tag40::is_private_or_special_ipv4([172, 16, 0, 1]));
+        assert!(tag40::is_private_or_special_ipv4([192, 168, 0, 1]));
+        assert!(tag40::is_private_or_special_ipv4([100, 64, 1, 1]));
+        assert!(tag40::is_private_or_special_ipv4([169, 254, 169, 254]));
+        assert!(tag40::is_private_or_special_ipv4([0, 0, 0, 0]));
+        assert!(!tag40::is_private_or_special_ipv4([93, 184, 216, 34]));
+        assert!(tag40::is_private_or_special_ipv6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+        assert!(tag40::is_private_or_special_ipv6([0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+        assert!(tag40::is_private_or_special_ipv6([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+        assert!(tag40::is_private_or_special_ipv6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 169, 254, 169, 254]));
+
+        // 2. End-to-end POST /api/tag40/deliver with verified Advisory Pool tag40
+        let advisory_contract = "fort1gwf3n5e83anvjfshezm6emh8lvye54acydph3plw5q08v8q6gasqzww66g";
+        let investor_contract = "fort12gnftuytx3x4ktqynkrmavq7chvpa3jpe7ceqwc0lssvcyre5d0s5arcxu";
+        let advisory_ft1 = "ft1bpbohigc6fh1t8wd9njfrlaao6lpcky4k1w04xnlsmymqbb3pup75k0j7swsse";
+        let advisory_bytes = tag40::decode_fort1_bech32m(advisory_contract).unwrap();
+        let advisory_t40 = tag40::decode_tag40_base36(advisory_ft1, 4314, &advisory_bytes).unwrap();
+        let advisory_hex = tag40::bytes_to_hex_lower(&advisory_t40);
+
+        set_mock_http_response(Some((200, br#"{"received":true}"#.to_vec())));
+        let valid_req = format!(
+            r#"{{"webhook_url":"https://vesting.fortitude.grexie.com/api/tag40-cb","chain_id":4314,"contract":"{}","tag40":"{}","tag40_hex":"{}","user_data":"{{\"grant_id\":\"g_42\"}}"}}"#,
+            advisory_contract, advisory_ft1, advisory_hex
+        );
+        let (st, resp) = tag40_deliver_inner(&valid_req, Some("198.51.100.5"));
+        assert_eq!(st, 200, "valid tag40 delivery failed: {resp}");
+        assert_eq!(resp, r#"{"ok":true,"status":200}"#);
+
+        let reqs = captured_mock_http_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "POST");
+        assert_eq!(reqs[0].url, "https://vesting.fortitude.grexie.com/api/tag40-cb");
+        assert_eq!(reqs[0].timeout_ms, Some(WEBHOOK_DELIVER_TIMEOUT_MS));
+        let sent_body = String::from_utf8(reqs[0].body.clone().unwrap()).unwrap();
+        assert!(is_valid_json_object(&sent_body));
+        assert_eq!(json_get_str(&sent_body, "event").as_deref(), Some("fortitude.tag40.approved"));
+        assert_eq!(json_get_u64(&sent_body, "version"), Some(1));
+        assert_eq!(json_get_u64(&sent_body, "chain_id"), Some(4314));
+        assert_eq!(json_get_str(&sent_body, "contract").as_deref(), Some(advisory_contract));
+        assert_eq!(json_get_str(&sent_body, "tag40").as_deref(), Some(advisory_ft1));
+        assert_eq!(json_get_str(&sent_body, "tag40_hex").as_deref(), Some(advisory_hex.as_str()));
+        assert_eq!(json_get_str(&sent_body, "user_data").as_deref(), Some(r#"{"grant_id":"g_42"}"#));
+        assert_eq!(json_get_str(&sent_body, "approved_at").as_deref(), Some("2027-01-01T12:00:00Z"));
+
+        // 3. Reject wrong-contract tag40 before making any outbound HTTP call
+        clear_mock_http_requests();
+        let wrong_contract_req = format!(
+            r#"{{"webhook_url":"https://vesting.fortitude.grexie.com/cb","chain_id":4314,"contract":"{}","tag40":"{}"}}"#,
+            investor_contract, advisory_ft1
+        );
+        assert_eq!(tag40_deliver_inner(&wrong_contract_req, Some("198.51.100.5")).0, 400);
+        assert!(captured_mock_http_requests().is_empty());
+
+        // 4. Reject zero tag40 sentinel and mismatched tag40_hex
+        let zero_req = format!(
+            r#"{{"webhook_url":"https://vesting.fortitude.grexie.com/cb","chain_id":4314,"contract":"{}","tag40":"ft1{}"}}"#,
+            advisory_contract,
+            "0".repeat(62)
+        );
+        assert_eq!(tag40_deliver_inner(&zero_req, Some("198.51.100.5")).0, 400);
+
+        let bad_hex_req = format!(
+            r#"{{"webhook_url":"https://vesting.fortitude.grexie.com/cb","chain_id":4314,"contract":"{}","tag40":"{}","tag40_hex":"{}"}}"#,
+            advisory_contract,
+            advisory_ft1,
+            "ff".repeat(40)
+        );
+        assert_eq!(tag40_deliver_inner(&bad_hex_req, Some("198.51.100.5")).0, 400);
+
+        // 5. Block 3xx redirects cleanly
+        set_mock_http_response(Some((302, b"".to_vec())));
+        let (redir_st, redir_body) = tag40_deliver_inner(&valid_req, Some("198.51.100.6"));
+        assert_eq!(redir_st, 502);
+        assert!(redir_body.contains("redirect"));
+
+        // 6. Reject oversized user_data (> 4096 bytes)
+        let huge_ud = format!(
+            r#"{{"webhook_url":"https://vesting.fortitude.grexie.com/cb","chain_id":4314,"contract":"{}","tag40":"{}","user_data":"{}"}}"#,
+            advisory_contract,
+            advisory_ft1,
+            "x".repeat(4097)
+        );
+        assert_eq!(tag40_deliver_inner(&huge_ud, Some("198.51.100.7")).0, 400);
+
+        set_mock_http_response(None);
+        clear_mock_http_requests();
+    }
+
+    #[test]
+    fn test_mcp_honeypot_request_tag40_tool_and_completion() {
+        db::mock_clear();
+        set_mock_now_ms(1_798_804_800_000);
+        let tok = "ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34";
+        create_test_vault(
+            "hp_tag40_v1",
+            tok,
+            "8888888888888888888888888888888888888888888888888888888888888888",
+            1000,
+        );
+
+        let advisory = "fort1gwf3n5e83anvjfshezm6emh8lvye54acydph3plw5q08v8q6gasqzww66g";
+        let advisory_ft1 = "ft1bpbohigc6fh1t8wd9njfrlaao6lpcky4k1w04xnlsmymqbb3pup75k0j7swsse";
+        let investor_ft1 = "ft1al93qwhnh1bds8r2crxpxftq9h9lr4twirbslp6rp8t1z05wi4y338yk7ij8hc";
+
+        // Scope check: requires actions:link (never leaks without explicit user approval link)
+        assert!(!mcp::scope_allows_tool("accounts:read", "honeypot_request_tag40"));
+        assert!(mcp::scope_allows_tool("accounts:read actions:link", "honeypot_request_tag40"));
+        assert!(mcp::is_known_mcp_tool("honeypot_request_tag40"));
+
+        // Supports both 4314 and 4134, optional webhook_url + user_data
+        let ok_4314 = mcp::execute_honeypot_tool(
+            "honeypot_request_tag40",
+            &format!(
+                r#"{{"contract":"{}","chain_id":4314,"label":"Grexie Advisory Onboarding","webhook_url":"https://vesting.fortitude.grexie.com/api/tag40","user_data":"invite-77"}}"#,
+                advisory
+            ),
+            "hp_tag40_v1",
+            "https://honeypot.grexie.com",
+        );
+        assert!(ok_4314.contains(r#""isError":false"#), "request_tag40 failed: {ok_4314}");
+        let sc = json_get_raw(&ok_4314, "structuredContent").unwrap();
+        let act_id = json_get_str(sc, "action_id").unwrap();
+        assert_eq!(json_get_str(sc, "kind").as_deref(), Some("request_tag40"));
+        assert_eq!(json_get_u64(sc, "chain_id"), Some(4314));
+        assert!(json_get_str(sc, "authorize_url").unwrap().contains("/action?id=act_"));
+
+        // Mainnet 4134 offline tag40 derivation is also accepted
+        let ok_4134 = mcp::execute_honeypot_tool(
+            "honeypot_request_tag40",
+            &format!(
+                r#"{{"contract":"fort1cv77rm0pape4vwwkzjusz9mxdk2hkmkgjzvaxzgqnrj2y8543pgs4l68x3","chain_id":4134,"label":"Mainnet Advisory Pool"}}"#
+            ),
+            "hp_tag40_v1",
+            "https://honeypot.grexie.com",
+        );
+        assert!(ok_4134.contains(r#""isError":false"#), "4134 request_tag40 failed: {ok_4134}");
+
+        // SSRF webhook_url rejected
+        let bad_wh = mcp::execute_honeypot_tool(
+            "honeypot_request_tag40",
+            &format!(r#"{{"contract":"{}","chain_id":4314,"webhook_url":"http://169.254.169.254/latest"}}"#, advisory),
+            "hp_tag40_v1",
+            "https://honeypot.grexie.com",
+        );
+        assert!(bad_wh.contains(r#""isError":true"#));
+
+        // Completing action with wrong-contract tag40 MUST be rejected server-side (400)
+        let bad_comp = format!(r#"{{"tag40_result":{{"tag40":"{}","chain_id":4314}}}}"#, investor_ft1);
+        assert_eq!(
+            mcp::action_complete_inner(&act_id, &bad_comp, Some("hp_tag40_v1"), Some(tok)).0,
+            400
+        );
+
+        // Completing action with verified Advisory tag40 succeeds and is returned by honeypot_get_action_status
+        let ok_comp = format!(
+            r#"{{"tag40_result":{{"tag40":"{}","contract":"{}","chain_id":4314,"webhook_delivered":true,"webhook_status":200}}}}"#,
+            advisory_ft1, advisory
+        );
+        let (cst, cbody) = mcp::action_complete_inner(&act_id, &ok_comp, Some("hp_tag40_v1"), Some(tok));
+        assert_eq!(cst, 200, "tag40 completion failed: {cbody}");
+        assert!(cbody.contains(advisory_ft1));
+
+        let status_res = mcp::execute_honeypot_tool(
+            "honeypot_get_action_status",
+            &format!(r#"{{"action_id":"{}"}}"#, act_id),
+            "hp_tag40_v1",
+            "https://honeypot.grexie.com",
+        );
+        assert!(status_res.contains(r#""isError":false"#));
+        assert!(status_res.contains(advisory_ft1));
+        assert!(status_res.contains(r#""webhook_delivered":true"#));
+
+        // Analytics redactor scrubs ft1... tag40 strings too
+        let redacted = mcp::redact_mcp_analytics_text(&format!("Shared tag {advisory_ft1} ok"));
+        assert!(!redacted.contains("ft1bpbo"));
+        assert!(redacted.contains("[redacted]"));
+    }
+
+    #[test]
+    fn test_connect_tokens_90d_ttl_ciphertext_inbox_and_selective_webhook() {
+        db::mock_clear();
+        clear_mock_http_requests();
+        set_mock_http_response(Some((200, br#"{"received":true}"#.to_vec())));
+        let base_ms: u64 = 1_798_804_800_000;
+        set_mock_now_ms(base_ms);
+
+        let tok = "cd12ef34cd12ef34cd12ef34cd12ef34cd12ef34cd12ef34cd12ef34cd12ef34";
+        create_test_vault(
+            "hp_conn_v1",
+            tok,
+            "7777777777777777777777777777777777777777777777777777777777777777",
+            1000,
+        );
+
+        // 1. Base62 XXXXX-XXXXX-XXXXX token format & validator
+        for _ in 0..20 {
+            let gen = connect::generate_connect_token().expect("generate token");
+            assert_eq!(gen.len(), 17);
+            assert!(connect::is_valid_connect_token(&gen), "invalid token: {gen}");
+        }
+        assert!(!connect::is_valid_connect_token("abcde-fghij-klmn"));
+        assert!(!connect::is_valid_connect_token("abcde_fghij_klmno"));
+        assert!(!connect::is_valid_connect_token("abcde-fghij-klmn!"));
+
+        let pub_jwk = r#"{"kty":"EC","crv":"P-256","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}"#;
+        let priv_jwk = r#"{"kty":"EC","crv":"P-256","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0","d":"jpsQnnGQmL-YBIffH1BSy6-_DoR_eQ4b-b_yG27v40w"}"#;
+        let advisory = "fort1gwf3n5e83anvjfshezm6emh8lvye54acydph3plw5q08v8q6gasqzww66g";
+        let investor = "fort12gnftuytx3x4ktqynkrmavq7chvpa3jpe7ceqwc0lssvcyre5d0s5arcxu";
+        let advisory_ft1 = "ft1bpbohigc6fh1t8wd9njfrlaao6lpcky4k1w04xnlsmymqbb3pup75k0j7swsse";
+
+        // Reject private JWK ('d') in create-batch
+        let bad_jwk_body = format!(
+            r#"{{"vaultId":"hp_conn_v1","authToken":"{tok}","inboxPubKeyJwk":{priv_jwk},"requesterName":"Alice","requests":[{{"contactName":"Bob","items":[{{"kind":"evm","tokenSymbol":"USDC","amount":"$40 USDC"}}]}}]}}"#
+        );
+        assert_eq!(connect::connect_create_batch_inner(&bad_jwk_body).0, 400);
+
+        // Reject > 50 batch size
+        let mut reqs_51 = String::from("[");
+        for i in 0..51 {
+            if i > 0 {
+                reqs_51.push(',');
+            }
+            reqs_51.push_str(r#"{"contactName":"User","items":[{"kind":"evm"}]}"#);
+        }
+        reqs_51.push(']');
+        let over_body = format!(
+            r#"{{"vaultId":"hp_conn_v1","authToken":"{tok}","inboxPubKeyJwk":{pub_jwk},"requests":{reqs_51}}}"#
+        );
+        assert_eq!(connect::connect_create_batch_inner(&over_body).0, 400);
+
+        // Create a 2-recipient batch (one with multi-item EVM + Investor + Advisory + webhook, one to reject)
+        let create_body = format!(
+            r#"{{"vaultId":"hp_conn_v1","authToken":"{tok}","inboxPubKeyJwk":{pub_jwk},"requesterName":"Tim","requests":[{{"contactName":"Alice Smith","note":"Payroll + vesting","webhookUrl":"https://vesting.fortitude.grexie.com/api/hooks/connect","userData":"row-1","items":[{{"id":"usdc","kind":"evm","chainId":8453,"chainName":"Base","tokenSymbol":"USDC","label":"USDC Payment","amount":"$40 USDC"}},{{"id":"inv","kind":"fortitude_tag40","chainId":4314,"contract":"{investor}","label":"Grexie Investor Pool"}},{{"id":"adv","kind":"fortitude_tag40","chainId":4314,"contract":"{advisory}","label":"Grexie Advisory Pool"}}]}},{{"contactName":"Bob Jones","items":[{{"id":"fort","kind":"fortitude_native","chainId":4314,"amount":"100 FORT"}}]}}]}}"#
+        );
+        let (cst, cbody) = connect::connect_create_batch_inner(&create_body);
+        assert_eq!(cst, 200, "create-batch failed: {cbody}");
+        let reqs_raw = json_get_raw(&cbody, "requests").unwrap();
+        let req_elems = connect::split_json_array_elements(reqs_raw).unwrap();
+        assert_eq!(req_elems.len(), 2);
+        let tok_alice = json_get_str(req_elems[0], "token").unwrap();
+        let tok_bob = json_get_str(req_elems[1], "token").unwrap();
+        assert!(connect::is_valid_connect_token(&tok_alice));
+        assert!(connect::is_valid_connect_token(&tok_bob));
+        assert_eq!(
+            json_get_u64(req_elems[0], "expiresAtMs"),
+            Some(base_ms + connect::CONNECT_TTL_MS)
+        );
+
+        // Public GET /api/connect/<token> exposes ONLY public descriptor (NEVER requesterVaultId!)
+        let (gst, gbody) = connect::connect_get_inner(&tok_alice);
+        assert_eq!(gst, 200, "connect get failed: {gbody}");
+        assert!(!gbody.contains("hp_conn_v1"), "must never leak requesterVaultId");
+        assert!(gbody.contains("Alice Smith"));
+        assert!(gbody.contains("Grexie Advisory Pool"));
+        assert!(gbody.contains(r#""status":"pending""#));
+        assert!(gbody.contains(r#""requesterEmailVerified":false"#));
+
+        // Expired after 90 days + 1ms -> HTTP 410 Gone
+        set_mock_now_ms(base_ms + connect::CONNECT_TTL_MS + 1);
+        let (est, ebody) = connect::connect_get_inner(&tok_alice);
+        assert_eq!(est, 410, "expected 410 expired: {ebody}");
+        assert!(ebody.contains(r#""status":"expired""#));
+        assert_eq!(
+            connect::connect_respond_inner(&tok_alice, r#"{"action":"reject"}"#).0,
+            410
+        );
+
+        // Restore clock within TTL: Alice approves with E2E ciphertext + valid webhookItems
+        set_mock_now_ms(base_ms + 60_000);
+        let enc_env = format!(
+            r#"{{"v":1,"alg":"ECDH-P256-HKDF-SHA256-AES256GCM","epk":{pub_jwk},"iv":"AAAAAAAAAAAAAAAA","ct":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"}}"#
+        );
+        let approve_body = format!(
+            r#"{{"action":"approve","encryptedPayload":{enc_env},"webhookItems":[{{"id":"adv","kind":"fortitude_tag40","chainId":4314,"contract":"{advisory}","tag40":"{advisory_ft1}"}}]}}"#
+        );
+        let (ast, abody) = connect::connect_respond_inner(&tok_alice, &approve_body);
+        assert_eq!(ast, 200, "approve failed: {abody}");
+        assert!(abody.contains(r#""status":"approved""#));
+        assert!(abody.contains(r#""webhookDelivered":true"#));
+        // Double respond returns 409 Conflict
+        assert_eq!(connect::connect_respond_inner(&tok_alice, &approve_body).0, 409);
+
+        // Verify webhook POST received exact event payload with verified tag40
+        let wh_reqs = captured_mock_http_requests();
+        assert_eq!(wh_reqs.len(), 1);
+        let wh_body = String::from_utf8(wh_reqs[0].body.clone().unwrap()).unwrap();
+        assert!(wh_body.contains(r#""event":"fortitude.connect.approved""#));
+        assert!(wh_body.contains(advisory_ft1));
+        assert!(wh_body.contains(r#""user_data":"row-1""#));
+
+        // Bob rejects -> zero ciphertext stored, status=rejected
+        let (rst, rbody) = connect::connect_respond_inner(&tok_bob, r#"{"action":"reject"}"#);
+        assert_eq!(rst, 200, "reject failed: {rbody}");
+        assert!(rbody.contains(r#""status":"rejected""#));
+
+        // Requester pulls inbox: sees ciphertext-only for Alice & rejected notice for Bob (no plaintext tag40 stored in DB!)
+        let inbox_req = format!(r#"{{"vaultId":"hp_conn_v1","authToken":"{tok}"}}"#);
+        let (ist, ibody) = connect::connect_inbox_inner(&inbox_req);
+        assert_eq!(ist, 200, "inbox failed: {ibody}");
+        assert!(ibody.contains(&tok_alice));
+        assert!(ibody.contains(&tok_bob));
+        assert!(ibody.contains("ECDH-P256-HKDF-SHA256-AES256GCM"));
+        assert!(!ibody.contains(advisory_ft1), "server inbox MUST store ciphertext only!");
+
+        let entries_raw = json_get_raw(&ibody, "entries").unwrap();
+        let entry_elems = connect::split_json_array_elements(entries_raw).unwrap();
+        assert_eq!(entry_elems.len(), 2);
+        let sk0 = json_get_str(entry_elems[0], "sk").unwrap();
+        let sk1 = json_get_str(entry_elems[1], "sk").unwrap();
+
+        // ACK deletes entries from server inbox
+        let ack_req = format!(
+            r#"{{"vaultId":"hp_conn_v1","authToken":"{tok}","sks":["{sk0}","{sk1}"]}}"#
+        );
+        let (ack_st, ack_body) = connect::connect_inbox_ack_inner(&ack_req);
+        assert_eq!(ack_st, 200, "ack failed: {ack_body}");
+        assert!(ack_body.contains(r#""deleted":2"#));
+        let (_, empty_inbox) = connect::connect_inbox_inner(&inbox_req);
+        assert!(empty_inbox.contains(r#""entries":[]"#));
+
+        set_mock_http_response(None);
+        clear_mock_http_requests();
+    }
+
+    #[test]
+    fn test_ses_sigv4_signing_email_verification_and_rate_limits() {
+        db::mock_clear();
+        clear_mock_env_vars();
+        clear_mock_http_requests();
+        set_mock_http_response(Some((200, br#"{"MessageId":"msg_ses_test_001"}"#.to_vec())));
+        let base_ms: u64 = 1_798_804_800_000; // 2027-01-01T12:00:00Z
+        set_mock_now_ms(base_ms);
+
+        // 1. Pure-Rust HMAC-SHA256 RFC 4231 Test Case 2 ("Jefe" / "what do ya want for nothing?")
+        let mac = ses::hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            tag40::bytes_to_hex_lower(&mac),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        // 2. AWS SigV4 SES v2 request structure + deterministic signature
+        let cfg = ses::SesConfig {
+            access_key_id: Some(String::from("AKIAIOSFODNN7EXAMPLE")),
+            secret_access_key: Some(String::from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")),
+            session_token: Some(String::from("AQoDYXdzEJr///example")),
+            region: String::from("eu-west-2"),
+            from_noreply: String::from("Honeypot Wallet <noreply@grexie.com>"),
+        };
+        let signed = ses::build_ses_v2_signed_request(
+            &cfg,
+            &cfg.from_noreply,
+            &["recipient@example.com"],
+            Some("sender@example.com"),
+            "Test Subject",
+            "Plain text",
+            "<p>HTML</p>",
+            1_798_804_800,
+        )
+        .expect("sign ses");
+        assert_eq!(signed.url, "https://email.eu-west-2.amazonaws.com/v2/email/outbound-emails");
+        assert_eq!(signed.amz_date, "20270101T120000Z");
+        assert!(signed.authorization.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20270101/eu-west-2/ses/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature="
+        ));
+        let body_str = core::str::from_utf8(&signed.body).unwrap();
+        assert!(body_str.contains(r#""FromEmailAddress":"Honeypot Wallet <noreply@grexie.com>""#));
+        assert!(body_str.contains(r#""ReplyToAddresses":["sender@example.com"]"#));
+
+        // Configure SES env vars
+        set_mock_env_var("AWS_ACCESS_KEY_ID", Some("AKIAIOSFODNN7EXAMPLE"));
+        set_mock_env_var("AWS_SECRET_ACCESS_KEY", Some("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"));
+        set_mock_env_var("AWS_REGION", Some("eu-west-2"));
+
+        let tok = "ef12ab34ef12ab34ef12ab34ef12ab34ef12ab34ef12ab34ef12ab34ef12ab34";
+        create_test_vault(
+            "hp_email_v1",
+            tok,
+            "6666666666666666666666666666666666666666666666666666666666666666",
+            1000,
+        );
+
+        // Create a connect link owned by hp_email_v1
+        let pub_jwk = r#"{"kty":"EC","crv":"P-256","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}"#;
+        let (_, cbody) = connect::connect_create_batch_inner(&format!(
+            r#"{{"vaultId":"hp_email_v1","authToken":"{tok}","inboxPubKeyJwk":{pub_jwk},"requesterName":"Tim","requests":[{{"contactName":"Carol","items":[{{"kind":"evm","tokenSymbol":"USDC","amount":"$40 USDC"}}]}}]}}"#
+        ));
+        let reqs_raw = json_get_raw(&cbody, "requests").unwrap();
+        let req_elems = connect::split_json_array_elements(reqs_raw).unwrap();
+        let ctok = json_get_str(req_elems[0], "token").unwrap();
+
+        // 3. Unverified sender MUST be rejected with 403
+        let (ust, _) = ses::email_send_request_inner(&format!(
+            r#"{{"vaultId":"hp_email_v1","authToken":"{tok}","senderEmail":"tim@grexie.com","token":"{ctok}","recipientEmail":"carol@example.com"}}"#
+        ));
+        assert_eq!(ust, 403, "unverified sender must be rejected");
+
+        // 4. Start email verification -> sends email containing both link token & 6-digit code
+        let (vst, vbody) = ses::email_verify_start_inner(&format!(
+            r#"{{"vaultId":"hp_email_v1","authToken":"{tok}","email":"Tim@Grexie.com","displayName":"Tim"}}"#
+        ));
+        assert_eq!(vst, 200, "verify start failed: {vbody}");
+        // Verify zero plaintext email stored in solid:db record!
+        let code_rec = db::get_item(
+            mcp::TABLE_MCP,
+            &db::KeyValue { pk: String::from("EMAIL_VERIFY_CODE#hp_email_v1"), sk: None },
+            true,
+        ).unwrap().unwrap();
+        assert!(!code_rec.attributes_json.to_ascii_lowercase().contains("tim@grexie.com"));
+
+        // 60s dedup blocks immediate repeat
+        assert_eq!(
+            ses::email_verify_start_inner(&format!(
+                r#"{{"vaultId":"hp_email_v1","authToken":"{tok}","email":"tim@grexie.com"}}"#
+            )).0,
+            429
+        );
+
+        // Extract 6-digit code from mocked SES email body & confirm via code
+        let sent_reqs = captured_mock_http_requests();
+        assert_eq!(sent_reqs.len(), 1);
+        let sent_json = String::from_utf8(sent_reqs[0].body.clone().unwrap()).unwrap();
+        assert!(sent_json.contains("?action=verify-email&token=emv_"));
+        let code_idx = sent_json.find("    ").expect("6-digit code spacing in text");
+        let six_code = &sent_json[code_idx + 4..code_idx + 10];
+        assert_eq!(six_code.len(), 6);
+        assert!(six_code.bytes().all(|b| b.is_ascii_digit()));
+
+        // Wrong code rejected
+        assert_eq!(
+            ses::email_verify_confirm_inner(&format!(
+                r#"{{"vaultId":"hp_email_v1","authToken":"{tok}","email":"tim@grexie.com","code":"000000"}}"#
+            )).0,
+            400
+        );
+
+        // Valid 6-digit code verifies email!
+        let (cst, cconfirm) = ses::email_verify_confirm_inner(&format!(
+            r#"{{"vaultId":"hp_email_v1","authToken":"{tok}","email":"tim@grexie.com","code":"{six_code}"}}"#
+        ));
+        assert_eq!(cst, 200, "code confirm failed: {cconfirm}");
+
+        // Status confirms verified=true & sesConfigured=true
+        let (sst, sbody) = ses::email_status_inner(&format!(
+            r#"{{"vaultId":"hp_email_v1","authToken":"{tok}","email":"tim@grexie.com"}}"#
+        ));
+        assert_eq!(sst, 200);
+        assert!(sbody.contains(r#""verified":true"#));
+        assert!(sbody.contains(r#""sesConfigured":true"#));
+
+        // 5. Verified sender can now send address request email via noreply@grexie.com + Reply-To
+        clear_mock_http_requests();
+        let (send_st, send_body) = ses::email_send_request_inner(&format!(
+            r#"{{"vaultId":"hp_email_v1","authToken":"{tok}","senderEmail":"tim@grexie.com","senderName":"Tim","token":"{ctok}","recipientEmail":"carol@example.com"}}"#
+        ));
+        assert_eq!(send_st, 200, "verified email send failed: {send_body}");
+        let reqs_after = captured_mock_http_requests();
+        assert_eq!(reqs_after.len(), 1);
+        let req_mail = String::from_utf8(reqs_after[0].body.clone().unwrap()).unwrap();
+        assert!(req_mail.contains(&format!("https://honeypot.grexie.com/connect/{ctok}")));
+        assert!(req_mail.contains(r#""ReplyToAddresses":["tim@grexie.com"]"#));
+        assert!(req_mail.contains("$40 USDC"));
+
+        // 60s recipient dedup blocks duplicate email to same recipient
+        assert_eq!(
+            ses::email_send_request_inner(&format!(
+                r#"{{"vaultId":"hp_email_v1","authToken":"{tok}","senderEmail":"tim@grexie.com","token":"{ctok}","recipientEmail":"carol@example.com"}}"#
+            )).0,
+            429
+        );
+
+        // 6. Test link-token verification flow as well + unlink
+        assert_eq!(
+            ses::email_unlink_inner(&format!(r#"{{"vaultId":"hp_email_v1","authToken":"{tok}"}}"#)).0,
+            200
+        );
+        set_mock_now_ms(base_ms + 120_000);
+        clear_mock_http_requests();
+        assert_eq!(
+            ses::email_verify_start_inner(&format!(
+                r#"{{"vaultId":"hp_email_v1","authToken":"{tok}","email":"tim@grexie.com"}}"#
+            )).0,
+            200
+        );
+        let mail2 = String::from_utf8(captured_mock_http_requests()[0].body.clone().unwrap()).unwrap();
+        let emv_pos = mail2.find("emv_").unwrap();
+        let link_tok = &mail2[emv_pos..emv_pos + 52];
+        let (lt_st, _) = ses::email_verify_confirm_inner(&format!(r#"{{"token":"{link_tok}"}}"#));
+        assert_eq!(lt_st, 200);
+        // Single-use link token fails on replay
+        assert_eq!(ses::email_verify_confirm_inner(&format!(r#"{{"token":"{link_tok}"}}"#)).0, 404);
+
+        clear_mock_env_vars();
+        set_mock_http_response(None);
+        clear_mock_http_requests();
+    }
+
+    #[test]
+    fn test_mcp_contacts_lookup_and_bulk_address_request_link() {
+        db::mock_clear();
+        set_mock_now_ms(1_798_804_800_000);
+        let tok = "1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd";
+        create_test_vault(
+            "hp_mcp_contacts_v1",
+            tok,
+            "5555555555555555555555555555555555555555555555555555555555555555",
+            1000,
+        );
+
+        let advisory = "fort1gwf3n5e83anvjfshezm6emh8lvye54acydph3plw5q08v8q6gasqzww66g";
+        let investor = "fort12gnftuytx3x4ktqynkrmavq7chvpa3jpe7ceqwc0lssvcyre5d0s5arcxu";
+        let advisory_ft1 = "ft1bpbohigc6fh1t8wd9njfrlaao6lpcky4k1w04xnlsmymqbb3pup75k0j7swsse";
+        let pub_jwk = r#"{"kty":"EC","crv":"P-256","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}"#;
+
+        // Scope checks
+        assert!(mcp::scope_allows_tool("accounts:read", "honeypot_list_contacts"));
+        assert!(mcp::scope_allows_tool("accounts:read", "honeypot_lookup_contact"));
+        assert!(!mcp::scope_allows_tool("accounts:read", "honeypot_create_address_request_link"));
+        assert!(mcp::scope_allows_tool("accounts:read actions:link", "honeypot_create_address_request_link"));
+
+        // Save opt-in public profile with contacts + inboxPubKeyJwk
+        let profile = format!(
+            r#"{{"activeAccountId":"acc_0","accounts":[],"inboxPubKeyJwk":{pub_jwk},"contacts":[{{"id":"c_alice","name":"Alice Smith","evmAddress":"0x1111111111111111111111111111111111111111","fortitudeTags":[{{"chainId":4314,"contract":"{advisory}","label":"Grexie Advisory Pool","tag40":"{advisory_ft1}"}}]}},{{"id":"c_bob","name":"Bob Jones","fortitudeTags":[]}}]}}"#
+        );
+        db::put_item(
+            mcp::TABLE_MCP,
+            &db::Item {
+                pk: String::from("MCP_PROFILE#hp_mcp_contacts_v1"),
+                sk: None,
+                attributes_json: profile,
+            },
+        ).unwrap();
+
+        // 1. honeypot_list_contacts filters cleanly
+        let list_all = mcp::execute_honeypot_tool(
+            "honeypot_list_contacts",
+            r#"{}"#,
+            "hp_mcp_contacts_v1",
+            "https://honeypot.grexie.com",
+        );
+        assert!(list_all.contains(r#""count":2"#));
+        let list_adv = mcp::execute_honeypot_tool(
+            "honeypot_list_contacts",
+            &format!(r#"{{"chain_id":4314,"contract":"{advisory}"}}"#),
+            "hp_mcp_contacts_v1",
+            "https://honeypot.grexie.com",
+        );
+        assert!(list_adv.contains(r#""count":1"#));
+        assert!(list_adv.contains("Alice Smith"));
+
+        // 2. honeypot_lookup_contact resolves existing tag40 AND flags missing tag40 for Investor Pool
+        let lookup_ok = mcp::execute_honeypot_tool(
+            "honeypot_lookup_contact",
+            &format!(r#"{{"name":"  alice   smith ","chain_id":4314,"contract":"{advisory}"}}"#),
+            "hp_mcp_contacts_v1",
+            "https://honeypot.grexie.com",
+        );
+        assert!(lookup_ok.contains(r#""found":true"#));
+        assert!(lookup_ok.contains(advisory_ft1));
+        assert!(lookup_ok.contains(r#""fortitude_native""#)); // missing forts3
+
+        let lookup_missing = mcp::execute_honeypot_tool(
+            "honeypot_lookup_contact",
+            &format!(r#"{{"name":"Alice Smith","chain_id":4314,"contract":"{investor}"}}"#),
+            "hp_mcp_contacts_v1",
+            "https://honeypot.grexie.com",
+        );
+        assert!(lookup_missing.contains(&format!("fortitude_tag40:4314:{investor}")));
+
+        // 3. honeypot_create_address_request_link stages Passkey-gated batch (NEVER creates live /connect links directly!)
+        let batch_res = mcp::execute_honeypot_tool(
+            "honeypot_create_address_request_link",
+            &format!(
+                r#"{{"recipients":[{{"contact_name":"Alice Smith","recipient_email":"alice@example.com","channel":"email","items":[{{"kind":"evm","token_symbol":"USDC","amount":"$40 USDC"}},{{"kind":"fortitude_tag40","chain_id":4314,"contract":"{investor}","label":"Grexie Investor Pool"}}]}},{{"contact_name":"Bob Jones","channel":"social","items":[{{"kind":"fortitude_tag40","chain_id":4314,"contract":"{advisory}","label":"Grexie Advisory Pool"}}]}}]}}"#
+            ),
+            "hp_mcp_contacts_v1",
+            "https://honeypot.grexie.com",
+        );
+        assert!(batch_res.contains(r#""isError":false"#), "batch tool failed: {batch_res}");
+        let sc = json_get_raw(&batch_res, "structuredContent").unwrap();
+        let act_id = json_get_str(sc, "action_id").unwrap();
+        assert_eq!(json_get_str(sc, "kind").as_deref(), Some("approve_address_requests"));
+        assert!(
+            json_get_str(sc, "authorize_url")
+                .unwrap()
+                .contains("/?action=approve-address-requests&batch=act_")
+        );
+
+        // Complete batch action after Passkey approval with created_requests
+        let comp = r#"{"created_requests":[{"contact_name":"Alice Smith","token":"AbCd1-EfGh2-IjKl3","url":"https://honeypot.grexie.com/connect/AbCd1-EfGh2-IjKl3","email_sent":true}]}"#;
+        let (cst, cbody) = mcp::action_complete_inner(
+            &act_id,
+            comp,
+            Some("hp_mcp_contacts_v1"),
+            Some(tok),
+        );
+        assert_eq!(cst, 200, "batch complete failed: {cbody}");
+        assert!(cbody.contains("AbCd1-EfGh2-IjKl3"));
+
+        // Poll action status retrieves created_requests
+        let polled = mcp::execute_honeypot_tool(
+            "honeypot_get_action_status",
+            &format!(r#"{{"action_id":"{act_id}"}}"#),
+            "hp_mcp_contacts_v1",
+            "https://honeypot.grexie.com",
+        );
+        assert!(polled.contains("AbCd1-EfGh2-IjKl3"));
     }
 }
