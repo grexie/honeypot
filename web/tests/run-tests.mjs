@@ -14,6 +14,7 @@ try {
   fs.symlinkSync(path.join(webRoot, "node_modules"), path.join(outDir, "node_modules"), "dir");
 
   const entryPoints = [
+    "src/services/accountSelection.ts",
     "src/services/actionIntentParser.ts",
     "src/services/analytics.ts",
     "src/services/consoleSanitizer.ts",

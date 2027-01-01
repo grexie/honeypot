@@ -10,6 +10,7 @@ import {
   getFortShieldedContractTag40,
 } from "../crypto/fortitude";
 import type { AddressRequestItem } from "../crypto/passkey";
+import { formatAccountOptionLabel } from "../services/accountSelection";
 import {
   fetchConnectRequestApi,
   respondConnectRequestApi,
@@ -22,7 +23,6 @@ export interface ConnectApprovalModalProps {
   token: string;
   account: DerivedWalletAccount;
   accounts: DerivedWalletAccount[];
-  onSelectAccount: (accountId: string) => void;
   onAuthorizeAction: (actionLabel: string) => Promise<void>;
   onClose: () => void;
   onCompleted?: (info: {
@@ -30,6 +30,7 @@ export interface ConnectApprovalModalProps {
     action: "approved" | "rejected";
     requesterName: string;
     sharedCount: number;
+    accountLabel?: string;
   }) => void;
 }
 
@@ -37,6 +38,8 @@ interface DerivedItemPreview {
   ready: boolean;
   value?: string;
   tag40Hex?: string;
+  accountId?: string;
+  accountLabel?: string;
   error?: string;
 }
 
@@ -44,7 +47,6 @@ export const ConnectApprovalModal: React.FC<ConnectApprovalModalProps> = ({
   token,
   account,
   accounts,
-  onSelectAccount,
   onAuthorizeAction,
   onClose,
   onCompleted,
@@ -53,6 +55,10 @@ export const ConnectApprovalModal: React.FC<ConnectApprovalModalProps> = ({
   const [descriptor, setDescriptor] = useState<PublicConnectDescriptor | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [expired, setExpired] = useState(false);
+
+  // Local account choice — NEVER mutates Honeypot's globally selected active account!
+  const [selectedAccountId, setSelectedAccountId] = useState<string>(() => account.id);
+  const [itemAccountOverrides, setItemAccountOverrides] = useState<Record<string, string>>({});
 
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [previews, setPreviews] = useState<Record<string, DerivedItemPreview>>({});
@@ -68,11 +74,29 @@ export const ConnectApprovalModal: React.FC<ConnectApprovalModalProps> = ({
       }
   >(null);
 
+  const accountById = useMemo(() => {
+    const map = new Map<string, DerivedWalletAccount>();
+    for (const a of accounts) map.set(a.id, a);
+    if (!map.has(account.id)) map.set(account.id, account);
+    return map;
+  }, [accounts, account]);
+
+  const selectedAccount = useMemo(
+    () => accountById.get(selectedAccountId) ?? account,
+    [accountById, selectedAccountId, account]
+  );
+
+  const getAccountForItem = (itemId: string): DerivedWalletAccount => {
+    const overrideId = itemAccountOverrides[itemId];
+    return (overrideId ? accountById.get(overrideId) : undefined) ?? selectedAccount;
+  };
+
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setLoadErr(null);
     setExpired(false);
+    setItemAccountOverrides({});
     void fetchConnectRequestApi(token)
       .then((res) => {
         if (cancelled) return;
@@ -114,56 +138,96 @@ export const ConnectApprovalModal: React.FC<ConnectApprovalModalProps> = ({
 
     void (async () => {
       const next: Record<string, DerivedItemPreview> = {};
-      let cachedForts3: string | null = null;
-      let cachedForts3Err: string | null = null;
+      const forts3Cache = new Map<string, { value?: string; error?: string }>();
 
       for (const it of descriptor.items) {
+        const itemAcct =
+          (itemAccountOverrides[it.id] ? accountById.get(itemAccountOverrides[it.id]) : undefined) ??
+          selectedAccount;
+
         if (it.kind === "evm") {
-          if (account.evmAddress) {
-            next[it.id] = { ready: true, value: account.evmAddress };
+          if (itemAcct.evmAddress) {
+            next[it.id] = {
+              ready: true,
+              value: itemAcct.evmAddress,
+              accountId: itemAcct.id,
+              accountLabel: itemAcct.label,
+            };
           } else {
             next[it.id] = {
               ready: false,
-              error: "Active account has no EVM address (switch to an EVM/dual-chain account).",
+              accountId: itemAcct.id,
+              accountLabel: itemAcct.label,
+              error: `Account "${itemAcct.label}" has no EVM address — choose an EVM/dual-chain account.`,
             };
           }
         } else if (it.kind === "fortitude_native") {
-          if (!account.fortitude) {
+          if (!itemAcct.fortitude) {
             next[it.id] = {
               ready: false,
-              error: "Active account has no Fortitude key.",
+              accountId: itemAcct.id,
+              accountLabel: itemAcct.label,
+              error: `Account "${itemAcct.label}" has no Fortitude key — choose a Fortitude account.`,
             };
           } else {
-            if (cachedForts3 === null && cachedForts3Err === null) {
+            let cached = forts3Cache.get(itemAcct.id);
+            if (!cached) {
               try {
-                cachedForts3 = await getFortShieldedAddressString(account.fortitude);
+                const v = await getFortShieldedAddressString(itemAcct.fortitude);
+                cached = { value: v };
               } catch (e: any) {
-                cachedForts3Err = e?.message || "Failed to derive forts3 address.";
+                cached = { error: e?.message || "Failed to derive forts3 address." };
               }
+              forts3Cache.set(itemAcct.id, cached);
             }
-            next[it.id] = cachedForts3
-              ? { ready: true, value: cachedForts3 }
-              : { ready: false, error: cachedForts3Err || "Failed to derive forts3 address." };
+            next[it.id] = cached.value
+              ? {
+                  ready: true,
+                  value: cached.value,
+                  accountId: itemAcct.id,
+                  accountLabel: itemAcct.label,
+                }
+              : {
+                  ready: false,
+                  accountId: itemAcct.id,
+                  accountLabel: itemAcct.label,
+                  error: cached.error || "Failed to derive forts3 address.",
+                };
           }
         } else if (it.kind === "fortitude_tag40") {
-          if (!account.fortitude) {
+          if (!itemAcct.fortitude) {
             next[it.id] = {
               ready: false,
-              error: "Active account has no Fortitude key.",
+              accountId: itemAcct.id,
+              accountLabel: itemAcct.label,
+              error: `Account "${itemAcct.label}" has no Fortitude key — choose a Fortitude account.`,
             };
           } else if (!it.contract || (it.chainId !== 4314 && it.chainId !== 4134)) {
-            next[it.id] = { ready: false, error: "Invalid contract or chainId." };
+            next[it.id] = {
+              ready: false,
+              accountId: itemAcct.id,
+              accountLabel: itemAcct.label,
+              error: "Invalid contract or chainId.",
+            };
           } else {
             try {
               const d = await getFortShieldedContractTag40(
-                account.fortitude,
+                itemAcct.fortitude,
                 it.contract,
                 it.chainId
               );
-              next[it.id] = { ready: true, value: d.tag40, tag40Hex: d.tag40Hex };
+              next[it.id] = {
+                ready: true,
+                value: d.tag40,
+                tag40Hex: d.tag40Hex,
+                accountId: itemAcct.id,
+                accountLabel: itemAcct.label,
+              };
             } catch (e: any) {
               next[it.id] = {
                 ready: false,
+                accountId: itemAcct.id,
+                accountLabel: itemAcct.label,
                 error: e?.message || "Failed to derive contract tag40.",
               };
             }
@@ -175,12 +239,26 @@ export const ConnectApprovalModal: React.FC<ConnectApprovalModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [descriptor, account]);
+  }, [descriptor, selectedAccount, itemAccountOverrides, accountById]);
 
   const checkedReadyItems = useMemo(() => {
     if (!descriptor) return [];
     return descriptor.items.filter((it) => selectedIds[it.id] && previews[it.id]?.ready);
   }, [descriptor, selectedIds, previews]);
+
+  const usedAccountLabels = useMemo(() => {
+    const labels: string[] = [];
+    for (const it of checkedReadyItems) {
+      const lbl = previews[it.id]?.accountLabel ?? selectedAccount.label;
+      if (lbl && !labels.includes(lbl)) labels.push(lbl);
+    }
+    return labels.length > 0 ? labels : [selectedAccount.label];
+  }, [checkedReadyItems, previews, selectedAccount.label]);
+
+  const usesNonActiveAccount = useMemo(() => {
+    if (selectedAccount.id !== account.id) return true;
+    return Object.values(itemAccountOverrides).some((id) => id && id !== account.id);
+  }, [selectedAccount.id, account.id, itemAccountOverrides]);
 
   const isThirdPartyWh = useMemo(
     () => (descriptor?.webhookHost ? isThirdPartyWebhookHost(descriptor.webhookHost) : false),
@@ -192,8 +270,9 @@ export const ConnectApprovalModal: React.FC<ConnectApprovalModalProps> = ({
     setBusy(true);
     setSubmitErr(null);
     try {
+      const acctSummary = usedAccountLabels.join(", ");
       await onAuthorizeAction(
-        `Share ${checkedReadyItems.length} address(es) with ${descriptor.requesterName}`
+        `Share ${checkedReadyItems.length} address(es) from ${acctSummary} with ${descriptor.requesterName}`
       );
       const approvedItems: ConnectApprovedAddressItem[] = checkedReadyItems.map((it) => {
         const p = previews[it.id];
@@ -241,7 +320,7 @@ export const ConnectApprovalModal: React.FC<ConnectApprovalModalProps> = ({
         {
           v: 1,
           token: descriptor.token,
-          responderLabel: account.label,
+          responderLabel: acctSummary,
           approvedAt: Date.now(),
           items: approvedItems,
         },
@@ -264,6 +343,7 @@ export const ConnectApprovalModal: React.FC<ConnectApprovalModalProps> = ({
         action: "approved",
         requesterName: descriptor.requesterName,
         sharedCount: approvedItems.length,
+        accountLabel: acctSummary,
       });
     } catch (err: any) {
       setSubmitErr(err?.message || "Failed to encrypt and submit selected addresses.");
@@ -320,7 +400,7 @@ export const ConnectApprovalModal: React.FC<ConnectApprovalModalProps> = ({
         role="dialog"
         aria-modal="true"
         onClick={(e) => e.stopPropagation()}
-        style={{ maxWidth: 540 }}
+        style={{ maxWidth: 560 }}
       >
         <div className="hp-modal-header">
           <div className="hp-modal-title">
@@ -434,25 +514,37 @@ export const ConnectApprovalModal: React.FC<ConnectApprovalModalProps> = ({
               </div>
 
               <div className="hp-card-box" style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: "0.78rem" }}>
-                <div className="hp-row">
-                  <span className="hp-label" style={{ marginBottom: 0 }}>Sharing Account</span>
+                <div>
+                  <label className="hp-label" style={{ marginBottom: 4 }}>
+                    Account to Share
+                  </label>
                   {accounts.length > 1 ? (
                     <select
                       className="hp-select"
                       aria-label="Select wallet account to share from"
-                      value={account.id}
-                      onChange={(e) => onSelectAccount(e.target.value)}
+                      value={selectedAccount.id}
+                      onChange={(e) => {
+                        setSelectedAccountId(e.target.value);
+                        setItemAccountOverrides({});
+                      }}
                       disabled={busy}
-                      style={{ width: "auto", maxWidth: 220, padding: "4px 8px", fontSize: "0.75rem" }}
+                      style={{ width: "100%", padding: "6px 10px", fontSize: "0.78rem" }}
                     >
                       {accounts.map((a) => (
                         <option key={a.id} value={a.id}>
-                          {a.label}
+                          {formatAccountOptionLabel(a, account.id, "all")}
                         </option>
                       ))}
                     </select>
                   ) : (
-                    <span className="hp-mono" style={{ fontWeight: 600 }}>{account.label}</span>
+                    <div className="hp-mono" style={{ fontWeight: 600 }}>
+                      {formatAccountOptionLabel(selectedAccount, account.id, "all")}
+                    </div>
+                  )}
+                  {usesNonActiveAccount && (
+                    <div className="hp-muted" style={{ fontSize: "0.71rem", marginTop: 4 }}>
+                      Sharing from a different account does not change your currently active Honeypot account ({account.label}).
+                    </div>
                   )}
                 </div>
 
@@ -460,16 +552,18 @@ export const ConnectApprovalModal: React.FC<ConnectApprovalModalProps> = ({
                   Choose exactly which addresses to share. Uncheck any item you do not want to send:
                 </div>
 
-                <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 300, overflowY: "auto" }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 320, overflowY: "auto" }}>
                   {descriptor.items.map((it) => {
                     const prev = previews[it.id];
+                    const itemAcct = getAccountForItem(it.id);
                     const known =
                       it.kind === "fortitude_tag40" && it.contract
                         ? getKnownFortitudeContract(it.contract, it.chainId)
                         : null;
                     const checked = Boolean(selectedIds[it.id]);
+                    const optMode = it.kind === "evm" ? "evm" : "fortitude";
                     return (
-                      <label
+                      <div
                         key={it.id}
                         style={{
                           display: "flex",
@@ -481,30 +575,58 @@ export const ConnectApprovalModal: React.FC<ConnectApprovalModalProps> = ({
                           border: checked
                             ? "1px solid rgba(147, 64, 255, 0.35)"
                             : "1px solid var(--border)",
-                          cursor: "pointer",
                         }}
                       >
                         <input
                           type="checkbox"
                           checked={checked}
+                          aria-label={`Include ${renderItemTitle(it)}`}
                           onChange={(e) =>
                             setSelectedIds((cur) => ({ ...cur, [it.id]: e.target.checked }))
                           }
                           disabled={busy}
-                          style={{ accentColor: "#9340ff", marginTop: 3 }}
+                          style={{ accentColor: "#9340ff", marginTop: 3, cursor: "pointer" }}
                         />
                         <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                            <strong style={{ fontSize: "0.81rem" }}>{renderItemTitle(it)}</strong>
-                            {it.amount && (
-                              <span className="hp-badge" style={{ fontSize: "0.68rem" }}>
-                                {it.amount}
-                              </span>
-                            )}
-                            {known && (
-                              <span className="hp-badge green" style={{ fontSize: "0.66rem" }}>
-                                <ShieldCheck size={10} /> {known.badge}
-                              </span>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                            <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                              <strong style={{ fontSize: "0.81rem" }}>{renderItemTitle(it)}</strong>
+                              {it.amount && (
+                                <span className="hp-badge" style={{ fontSize: "0.68rem" }}>
+                                  {it.amount}
+                                </span>
+                              )}
+                              {known && (
+                                <span className="hp-badge green" style={{ fontSize: "0.66rem" }}>
+                                  <ShieldCheck size={10} /> {known.badge}
+                                </span>
+                              )}
+                            </div>
+                            {accounts.length > 1 && descriptor.items.length > 1 && (
+                              <select
+                                className="hp-select"
+                                aria-label={`Account for ${renderItemTitle(it)}`}
+                                value={itemAcct.id}
+                                onChange={(e) =>
+                                  setItemAccountOverrides((cur) => ({
+                                    ...cur,
+                                    [it.id]: e.target.value,
+                                  }))
+                                }
+                                disabled={busy || !checked}
+                                style={{
+                                  width: "auto",
+                                  maxWidth: 190,
+                                  padding: "2px 6px",
+                                  fontSize: "0.69rem",
+                                }}
+                              >
+                                {accounts.map((a) => (
+                                  <option key={a.id} value={a.id}>
+                                    {formatAccountOptionLabel(a, account.id, optMode)}
+                                  </option>
+                                ))}
+                              </select>
                             )}
                           </div>
                           <div className="hp-muted" style={{ fontSize: "0.7rem", marginTop: 2 }}>
@@ -525,7 +647,7 @@ export const ConnectApprovalModal: React.FC<ConnectApprovalModalProps> = ({
                               : prev?.error || "Deriving address preview…"}
                           </div>
                         </div>
-                      </label>
+                      </div>
                     );
                   })}
                 </div>

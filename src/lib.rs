@@ -9246,4 +9246,28 @@ mod tests {
         );
         assert!(polled.contains("AbCd1-EfGh2-IjKl3"));
     }
+
+    #[test]
+    fn mcp_action_links_optional_requested_account_pinning() {
+        let to = "0x1111111111111111111111111111111111111111";
+        // 1. Omitting `account` leaves `requested_account` absent so user may pick any account in Honeypot UI
+        let free_res = mcp::execute_honeypot_tool(
+            "honeypot_create_send_link",
+            &format!(r#"{{"chain_id":1,"to":"{to}","amount":"0.5"}}"#),
+            "hp_mcp_acct_v1",
+            "https://honeypot.grexie.com",
+        );
+        assert!(free_res.contains(r#""isError":false"#), "free send failed: {free_res}");
+        assert!(!free_res.contains("requested_account"));
+
+        // 2. Providing `account` pins `requested_account` on the staged action
+        let pinned_res = mcp::execute_honeypot_tool(
+            "honeypot_create_send_link",
+            &format!(r#"{{"chain_id":1,"to":"{to}","amount":"0.5","account":"Grexie Treasury"}}"#),
+            "hp_mcp_acct_v1",
+            "https://honeypot.grexie.com",
+        );
+        assert!(pinned_res.contains(r#""isError":false"#), "pinned send failed: {pinned_res}");
+        assert!(pinned_res.contains(r#"\"requested_account\":\"Grexie Treasury\""#) || pinned_res.contains(r#""requested_account":"Grexie Treasury""#));
+    }
 }

@@ -198,6 +198,7 @@ import {
   type WcPendingRequest,
   type WcSessionProposal,
 } from "./services/walletConnect";
+import { resolveWcSessionAccount } from "./services/accountSelection";
 import { AccountsModal } from "./components/AccountsModal";
 import { BulkAddressRequestApprovalPanel } from "./components/BulkAddressRequestApprovalPanel";
 import { ConnectApprovalModal } from "./components/ConnectApprovalModal";
@@ -403,6 +404,7 @@ export const App: React.FC = () => {
     new Map()
   );
   const activeAccountRef = useRef<DerivedWalletAccount | null>(null);
+  const derivedAccountsRef = useRef<DerivedWalletAccount[]>([]);
   const allNetworksRef = useRef<NetworkConfig[]>(DEFAULT_NETWORKS);
   const [wcSessions, setWcSessions] = useState<WcActiveSession[]>([]);
   const [wcProposal, setWcProposal] = useState<WcSessionProposal | null>(null);
@@ -1021,6 +1023,7 @@ export const App: React.FC = () => {
     );
   }, [session, derivedAccounts]);
   activeAccountRef.current = activeAccount;
+  derivedAccountsRef.current = derivedAccounts;
 
   const allNetworks = useMemo<NetworkConfig[]>(() => {
     const custom: NetworkConfig[] = (session?.payload.customNetworks ?? []).map((n) => ({
@@ -1490,7 +1493,13 @@ export const App: React.FC = () => {
       // always re-prompts!
       if (r.method === "fort_getShieldedBalance") {
         const liveSess = engine.getSession(r.sessionTopic);
-        const liveAcct = activeAccountRef.current;
+        const liveMatch = resolveWcSessionAccount(
+          liveSess,
+          r.chainId,
+          derivedAccountsRef.current,
+          activeAccountRef.current
+        );
+        const liveAcct = liveMatch?.account ?? null;
         const liveNets = allNetworksRef.current;
         if (
           liveSess &&
@@ -1928,6 +1937,15 @@ export const App: React.FC = () => {
       flash(msg);
       return;
     }
+    // Resolve the exact account bound to this WalletConnect session (may differ from Honeypot's globally selected account).
+    const sessionAcctMatch = resolveWcSessionAccount(
+      wcSession,
+      req.chainId,
+      derivedAccounts,
+      activeAccount
+    );
+    const runWithSessionAccount = async (activeAccount: DerivedWalletAccount) => {
+    if (!wcRef.current) return;
     let targetNet: NetworkConfig | undefined;
     let result: unknown;
 
@@ -1935,13 +1953,13 @@ export const App: React.FC = () => {
       const expectedCaip10 = `${caipChain}:${addr}`.toLowerCase();
       if (!wcSession.accounts.some((a) => a.toLowerCase() === expectedCaip10)) {
         throw new Error(
-          `Active account (${addr}) is not authorized in this WalletConnect session for ${caipChain}. Switch back to the connected account.`
+          `Account (${addr}) is not authorized in this WalletConnect session for ${caipChain}.`
         );
       }
     };
 
     if (req.method !== "wallet_switchEthereumChain") {
-      await authorizeDestructiveAction(`Approve ${req.method} for ${req.peer.name}`);
+      await authorizeDestructiveAction(`Approve ${req.method} (${activeAccount.label}) for ${req.peer.name}`);
     }
 
     if (req.method === "fort_signTransaction") {
@@ -2894,6 +2912,8 @@ export const App: React.FC = () => {
     }));
     popRequest();
     flash(`Confirmed ${req.method} for ${req.peer.name}`);
+    };
+    await runWithSessionAccount(sessionAcctMatch?.account ?? activeAccount);
   };
 
   const handlePassConfirmSubmit = async (e: React.FormEvent) => {
@@ -4829,9 +4849,6 @@ export const App: React.FC = () => {
           token={pendingConnectToken}
           account={activeAccount}
           accounts={derivedAccounts}
-          onSelectAccount={(accountId) => {
-            void persistPayload((prev) => ({ ...prev, activeAccountId: accountId }));
-          }}
           onAuthorizeAction={authorizeDestructiveAction}
           onClose={() => {
             clearPendingConnectToken();
@@ -4854,9 +4871,6 @@ export const App: React.FC = () => {
           request={pendingTag40Request}
           account={activeAccount}
           accounts={derivedAccounts}
-          onSelectAccount={(accountId) => {
-            void persistPayload((prev) => ({ ...prev, activeAccountId: accountId }));
-          }}
           onAuthorizeAction={authorizeDestructiveAction}
           onClose={() => {
             clearPendingTag40Request();
@@ -4930,6 +4944,7 @@ export const App: React.FC = () => {
       {showWcModal && (
         <WalletConnectModal
           sessions={wcSessions}
+          accounts={derivedAccounts}
           onPairUri={async (uri) => {
             if (!wcRef.current) return;
             await wcRef.current.pairFromUri(uri);
@@ -4954,11 +4969,8 @@ export const App: React.FC = () => {
           proposal={wcProposal}
           account={activeAccount}
           accounts={derivedAccounts}
-          onSelectAccount={(accountId) => {
-            void persistPayload((prev) => ({ ...prev, activeAccountId: accountId }));
-          }}
           allNetworks={allNetworks}
-          onApprove={async (approvedContractTagTargets) => {
+          onApprove={async (approvedContractTagTargets, chosenAccount) => {
             if (!wcRef.current) return;
             const approvedChains: string[] = [];
             const caipAccounts: string[] = [];
@@ -4970,17 +4982,17 @@ export const App: React.FC = () => {
                   allNetworks.some(
                     (n) => n.kind === "fortitude" && n.caip2 === c && n.chainId === cid
                   );
-                if (supported && activeAccount.fortitude) {
+                if (supported && chosenAccount.fortitude) {
                   approvedChains.push(c);
-                  caipAccounts.push(`${c}:${activeAccount.fortitude.address}`);
+                  caipAccounts.push(`${c}:${chosenAccount.fortitude.address}`);
                 }
               } else if (c.startsWith("eip155:")) {
                 const supported = allNetworks.some(
                   (n) => n.kind === "evm" && n.caip2 === c
                 );
-                if (supported && activeAccount.evmAddress) {
+                if (supported && chosenAccount.evmAddress) {
                   approvedChains.push(c);
-                  caipAccounts.push(`${c}:${activeAccount.evmAddress}`);
+                  caipAccounts.push(`${c}:${chosenAccount.evmAddress}`);
                 }
               }
             }
@@ -4996,9 +5008,9 @@ export const App: React.FC = () => {
             let fortitudeMeta: WcFortitudeMeta | undefined;
             if (
               approvedChains.some((c) => c.startsWith("fortitude:")) &&
-              activeAccount.fortitude
+              chosenAccount.fortitude
             ) {
-              const fortAcct = activeAccount.fortitude;
+              const fortAcct = chosenAccount.fortitude;
               fortitudeMeta = {
                 publicKeyHex: bytesToHex(fortAcct.publicKey),
               };
@@ -5074,7 +5086,7 @@ export const App: React.FC = () => {
               fortitudeMeta
             );
             setWcProposal(null);
-            flash(`Connected to ${s.peer.name} (E2E Code: ${s.safetyCode})`);
+            flash(`Connected ${chosenAccount.label} to ${s.peer.name} (E2E Code: ${s.safetyCode})`);
           }}
           onReject={async () => {
             await wcRef.current?.rejectProposal(wcProposal);
@@ -5084,18 +5096,28 @@ export const App: React.FC = () => {
       )}
 
       {/* WalletConnect Incoming Tx / Signature Confirmation */}
-      {wcRequest && (
+      {wcRequest && (() => {
+        const reqSession = wcRef.current?.getSession(wcRequest.sessionTopic);
+        const reqAcctMatch = resolveWcSessionAccount(
+          reqSession,
+          wcRequest.chainId,
+          derivedAccounts,
+          activeAccount
+        );
+        const modalAccount = reqAcctMatch?.account ?? activeAccount;
+        return (
         <WcRequestModal
           key={wcRequest.id}
           request={wcRequest}
-          account={activeAccount}
+          account={modalAccount}
+          isNonActiveSessionAccount={Boolean(reqAcctMatch?.isDifferentFromActive)}
           activeNetwork={activeNetwork}
           allNetworks={allNetworks}
           initialGrantedBalanceKeys={(() => {
             if (wcRequest.method !== "fort_getShieldedBalance") return [];
             try {
               const norm = normalizeShieldedBalanceRequests(wcRequest.params[0]);
-              const scopeKey = `${wcRequest.sessionTopic}:${wcRequest.chainId}:${norm.mode}:${activeAccount.id}`;
+              const scopeKey = `${wcRequest.sessionTopic}:${wcRequest.chainId}:${norm.mode}:${modalAccount.id}`;
               return Array.from(balanceConsentRef.current.get(scopeKey)?.granted ?? []);
             } catch {
               return [];
@@ -5110,7 +5132,8 @@ export const App: React.FC = () => {
             setWcRequestQueue((prev) => prev.filter((item) => item.id !== rejectedId));
           }}
         />
-      )}
+        );
+      })()}
       {weakPassphraseModal}
       {passConfirmModal}
     </div>

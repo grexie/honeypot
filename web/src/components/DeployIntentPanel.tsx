@@ -31,6 +31,10 @@ import {
   submitFortitudeTx,
   waitForFortitudeTxReceipt,
 } from "../services/rpc";
+import {
+  formatAccountOptionLabel,
+  resolveRequestedAccount,
+} from "../services/accountSelection";
 import { normalizeGenesisHash, resolveLiveFortitudeIdentity } from "../services/wcGuard";
 import { decodeFrc20Calldata } from "../services/calldataDecoders";
 import { simulateFortitudeWriteCall } from "../services/oracleBridge";
@@ -60,6 +64,7 @@ interface StagedDeployIntent {
   contract_address?: string | null;
   tx_url?: string | null;
   contract_url?: string | null;
+  requested_account?: string | null;
 }
 
 interface DeployBundleRef {
@@ -118,6 +123,7 @@ interface StagedDeployBundle {
   expires_at?: string;
   steps: StagedBundleStep[];
   calls: StagedBundleCall[];
+  requested_account?: string | null;
 }
 
 export interface DeployIntentPanelProps {
@@ -125,7 +131,7 @@ export interface DeployIntentPanelProps {
   activeAccount: DerivedWalletAccount | null;
   derivedAccounts: DerivedWalletAccount[];
   allNetworks: NetworkConfig[];
-  onSelectAccount: (accountId: string) => void;
+  onSelectAccount?: (accountId: string) => void;
   onAuthorizeAction: (actionLabel: string) => Promise<void>;
   onLock: () => void;
   onRecordActivity?: (entry: {
@@ -173,10 +179,9 @@ function decodeBase64Bytes(b64: string): Uint8Array {
 
 export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
   unlocked,
-  activeAccount,
+  activeAccount: globalActiveAccount,
   derivedAccounts,
   allNetworks,
-  onSelectAccount,
   onAuthorizeAction,
   onLock,
   onRecordActivity,
@@ -188,6 +193,10 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
   );
   const bundleId = useMemo(
     () => (new URLSearchParams(window.location.search).get("bundle") || "").trim(),
+    []
+  );
+  const urlRequestedAccount = useMemo(
+    () => (new URLSearchParams(window.location.search).get("account") || "").trim(),
     []
   );
   const sourceOrigin = useMemo(() => resolveIntentSource(), []);
@@ -233,6 +242,63 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
     () => derivedAccounts.filter((a) => Boolean(a.fortitude)),
     [derivedAccounts]
   );
+
+  // Local deployer account choice when MCP did NOT explicitly specify an account — NEVER mutates Honeypot's active account!
+  const [selectedAccountId, setSelectedAccountId] = useState<string>(
+    () =>
+      (globalActiveAccount?.fortitude ? globalActiveAccount.id : undefined) ||
+      fortAccounts[0]?.id ||
+      ""
+  );
+  useEffect(() => {
+    if (!selectedAccountId || !fortAccounts.some((a) => a.id === selectedAccountId)) {
+      const next =
+        (globalActiveAccount?.fortitude ? globalActiveAccount.id : undefined) ||
+        fortAccounts[0]?.id ||
+        "";
+      if (next) setSelectedAccountId(next);
+    }
+  }, [globalActiveAccount, fortAccounts, selectedAccountId]);
+
+  const mcpRequestedAccountRef = useMemo(
+    () =>
+      (typeof bundle?.requested_account === "string" && bundle.requested_account.trim()) ||
+      (typeof intent?.requested_account === "string" && intent.requested_account.trim()) ||
+      urlRequestedAccount ||
+      "",
+    [bundle, intent, urlRequestedAccount]
+  );
+
+  const mcpAccountResolution = useMemo(
+    () =>
+      mcpRequestedAccountRef
+        ? resolveRequestedAccount(derivedAccounts, mcpRequestedAccountRef)
+        : null,
+    [derivedAccounts, mcpRequestedAccountRef]
+  );
+
+  const mcpAccountMismatchErr = useMemo(() => {
+    if (!mcpAccountResolution) return null;
+    if (!mcpAccountResolution.ok) return mcpAccountResolution.error;
+    if (!mcpAccountResolution.account.fortitude) {
+      return `Requested deployer account "${mcpAccountResolution.account.label}" has no Fortitude key.`;
+    }
+    return null;
+  }, [mcpAccountResolution]);
+
+  const activeAccount = useMemo(() => {
+    if (mcpAccountResolution) {
+      return mcpAccountResolution.ok && mcpAccountResolution.account.fortitude
+        ? mcpAccountResolution.account
+        : null;
+    }
+    return (
+      fortAccounts.find((a) => a.id === selectedAccountId) ??
+      (globalActiveAccount?.fortitude ? globalActiveAccount : null) ??
+      fortAccounts[0] ??
+      null
+    );
+  }, [mcpAccountResolution, fortAccounts, selectedAccountId, globalActiveAccount]);
 
   useEffect(() => {
     let active = true;
@@ -1061,19 +1127,59 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
               {bundle.status !== "completed" && (
                 <>
                   <div>
-                    <label className="hp-label">Deployer Honeypot Account</label>
-                    <select
-                      className="hp-select"
-                      value={activeAccount?.id || ""}
-                      onChange={(e) => onSelectAccount(e.target.value)}
-                      disabled={busy}
-                    >
-                      {fortAccounts.map((a) => (
-                        <option key={a.id} value={a.id}>
-                          {a.label} ({a.fortitude?.address.slice(0, 12)}…{a.fortitude?.address.slice(-6)})
-                        </option>
-                      ))}
-                    </select>
+                    <label className="hp-label">
+                      {mcpRequestedAccountRef
+                        ? "Deployer Honeypot Account (Selected by MCP)"
+                        : "Deployer Honeypot Account"}
+                    </label>
+                    {mcpRequestedAccountRef ? (
+                      mcpAccountMismatchErr ? (
+                        <div className="hp-alert error" style={{ marginBottom: 0 }}>
+                          <AlertTriangle size={14} style={{ display: "inline", marginRight: 6 }} />
+                          {mcpAccountMismatchErr}
+                        </div>
+                      ) : activeAccount ? (
+                        <div
+                          className="hp-card-box"
+                          style={{
+                            marginBottom: 0,
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            fontSize: "0.8rem",
+                          }}
+                        >
+                          <span className="hp-mono" style={{ fontWeight: 600 }}>
+                            {formatAccountOptionLabel(activeAccount, globalActiveAccount?.id, "fortitude")}
+                          </span>
+                          <span className="hp-badge" style={{ flexShrink: 0 }}>
+                            Pinned by MCP
+                          </span>
+                        </div>
+                      ) : null
+                    ) : (
+                      <>
+                        <select
+                          className="hp-select"
+                          aria-label="Select deployer Honeypot account"
+                          value={activeAccount?.id || ""}
+                          onChange={(e) => setSelectedAccountId(e.target.value)}
+                          disabled={busy}
+                        >
+                          {fortAccounts.map((a) => (
+                            <option key={a.id} value={a.id}>
+                              {formatAccountOptionLabel(a, globalActiveAccount?.id, "fortitude")}
+                            </option>
+                          ))}
+                        </select>
+                        {activeAccount && globalActiveAccount && activeAccount.id !== globalActiveAccount.id && (
+                          <div className="hp-muted" style={{ fontSize: "0.72rem", marginTop: 4 }}>
+                            Deploying from <strong>{activeAccount.label}</strong> — your active Honeypot account ({globalActiveAccount.label}) stays unchanged.
+                          </div>
+                        )}
+                      </>
+                    )}
                   </div>
 
                   {stepMsg && (
@@ -1084,7 +1190,7 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
 
                   <button
                     className="hp-btn-primary"
-                    disabled={busy || !activeAccount?.fortitude}
+                    disabled={busy || !activeAccount?.fortitude || Boolean(mcpAccountMismatchErr)}
                     onClick={() => void handleRunBundle()}
                   >
                     <Fingerprint size={16} />
@@ -1305,19 +1411,59 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
               </div>
 
               <div>
-                <label className="hp-label">Deployer Honeypot Account</label>
-                <select
-                  className="hp-select"
-                  value={activeAccount?.id || ""}
-                  onChange={(e) => onSelectAccount(e.target.value)}
-                  disabled={busy}
-                >
-                  {fortAccounts.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.label} ({a.fortitude?.address.slice(0, 12)}…{a.fortitude?.address.slice(-6)})
-                    </option>
-                  ))}
-                </select>
+                <label className="hp-label">
+                  {mcpRequestedAccountRef
+                    ? "Deployer Honeypot Account (Selected by MCP)"
+                    : "Deployer Honeypot Account"}
+                </label>
+                {mcpRequestedAccountRef ? (
+                  mcpAccountMismatchErr ? (
+                    <div className="hp-alert error" style={{ marginBottom: 0 }}>
+                      <AlertTriangle size={14} style={{ display: "inline", marginRight: 6 }} />
+                      {mcpAccountMismatchErr}
+                    </div>
+                  ) : activeAccount ? (
+                    <div
+                      className="hp-card-box"
+                      style={{
+                        marginBottom: 0,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        fontSize: "0.8rem",
+                      }}
+                    >
+                      <span className="hp-mono" style={{ fontWeight: 600 }}>
+                        {formatAccountOptionLabel(activeAccount, globalActiveAccount?.id, "fortitude")}
+                      </span>
+                      <span className="hp-badge" style={{ flexShrink: 0 }}>
+                        Pinned by MCP
+                      </span>
+                    </div>
+                  ) : null
+                ) : (
+                  <>
+                    <select
+                      className="hp-select"
+                      aria-label="Select deployer Honeypot account"
+                      value={activeAccount?.id || ""}
+                      onChange={(e) => setSelectedAccountId(e.target.value)}
+                      disabled={busy}
+                    >
+                      {fortAccounts.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {formatAccountOptionLabel(a, globalActiveAccount?.id, "fortitude")}
+                        </option>
+                      ))}
+                    </select>
+                    {activeAccount && globalActiveAccount && activeAccount.id !== globalActiveAccount.id && (
+                      <div className="hp-muted" style={{ fontSize: "0.72rem", marginTop: 4 }}>
+                        Deploying from <strong>{activeAccount.label}</strong> — your active Honeypot account ({globalActiveAccount.label}) stays unchanged.
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
 
               {stepMsg && (
@@ -1328,7 +1474,7 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
 
               <button
                 className="hp-btn-primary"
-                disabled={busy || !bytecode || !activeAccount?.fortitude}
+                disabled={busy || !bytecode || !activeAccount?.fortitude || Boolean(mcpAccountMismatchErr)}
                 onClick={() => void handleDeploy()}
               >
                 <Fingerprint size={16} />

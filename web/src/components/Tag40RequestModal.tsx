@@ -5,6 +5,7 @@ import {
   getFortShieldedContractTag40,
   type DerivedContractTag40,
 } from "../crypto/fortitude";
+import { formatAccountOptionLabel } from "../services/accountSelection";
 import {
   deliverTag40ViaServer,
   type PendingTag40Request,
@@ -15,13 +16,14 @@ export interface Tag40RequestModalProps {
   request: PendingTag40Request;
   account: DerivedWalletAccount;
   accounts: DerivedWalletAccount[];
-  onSelectAccount: (accountId: string) => void;
   onAuthorizeAction: (actionLabel: string) => Promise<void>;
   onClose: () => void;
   onApproved?: (info: {
     tag40: string;
     contract: string;
     chainId: number;
+    accountId: string;
+    accountLabel: string;
     webhookHost?: string;
     deliveredViaWebhook: boolean;
   }) => void;
@@ -43,11 +45,17 @@ export const Tag40RequestModal: React.FC<Tag40RequestModalProps> = ({
   request,
   account,
   accounts,
-  onSelectAccount,
   onAuthorizeAction,
   onClose,
   onApproved,
 }) => {
+  // Local account choice — NEVER mutates Honeypot's globally selected active account!
+  const [selectedAccountId, setSelectedAccountId] = useState<string>(() => account.id);
+  const selectedAccount = useMemo(
+    () => accounts.find((a) => a.id === selectedAccountId) ?? account,
+    [accounts, selectedAccountId, account]
+  );
+
   const [derived, setDerived] = useState<DerivedContractTag40 | null>(null);
   const [deriveErr, setDeriveErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -78,12 +86,14 @@ export const Tag40RequestModal: React.FC<Tag40RequestModalProps> = ({
   useEffect(() => {
     setDerived(null);
     setDeriveErr(null);
-    if (!account.fortitude) {
-      setDeriveErr("Selected account does not have a Fortitude key. Switch to a Fortitude account.");
+    if (!selectedAccount.fortitude) {
+      setDeriveErr(
+        `Account "${selectedAccount.label}" does not have a Fortitude key. Choose a Fortitude account above.`
+      );
       return;
     }
     let cancelled = false;
-    getFortShieldedContractTag40(account.fortitude, request.contract, request.chainId)
+    getFortShieldedContractTag40(selectedAccount.fortitude, request.contract, request.chainId)
       .then((res) => {
         if (!cancelled) setDerived(res);
       })
@@ -95,7 +105,7 @@ export const Tag40RequestModal: React.FC<Tag40RequestModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [account.fortitude, request.contract, request.chainId]);
+  }, [selectedAccount, request.contract, request.chainId]);
 
   const handleCopyTag40 = async () => {
     if (!derived) return;
@@ -109,14 +119,14 @@ export const Tag40RequestModal: React.FC<Tag40RequestModalProps> = ({
   };
 
   const handleApprove = async () => {
-    if (!derived || !account.fortitude) return;
+    if (!derived || !selectedAccount.fortitude) return;
     setBusy(true);
     setActionErr(null);
     try {
       const targetDesc = knownContract?.name || `${request.contract.slice(0, 12)}…`;
       const actionLabel = request.webhookUrl
-        ? `Share tag40 for ${targetDesc} to ${request.webhookHost ?? "webhook"}`
-        : `Approve & copy tag40 for ${targetDesc}`;
+        ? `Share ${selectedAccount.label} tag40 for ${targetDesc} to ${request.webhookHost ?? "webhook"}`
+        : `Approve & copy ${selectedAccount.label} tag40 for ${targetDesc}`;
       await onAuthorizeAction(actionLabel);
 
       if (request.webhookUrl) {
@@ -134,6 +144,8 @@ export const Tag40RequestModal: React.FC<Tag40RequestModalProps> = ({
             tag40: derived.tag40,
             contract: request.contract,
             chainId: request.chainId,
+            accountId: selectedAccount.id,
+            accountLabel: selectedAccount.label,
             webhookHost: request.webhookHost,
             deliveredViaWebhook: true,
           });
@@ -155,6 +167,8 @@ export const Tag40RequestModal: React.FC<Tag40RequestModalProps> = ({
           tag40: derived.tag40,
           contract: request.contract,
           chainId: request.chainId,
+          accountId: selectedAccount.id,
+          accountLabel: selectedAccount.label,
           deliveredViaWebhook: false,
         });
       }
@@ -184,6 +198,8 @@ export const Tag40RequestModal: React.FC<Tag40RequestModalProps> = ({
           tag40: derived.tag40,
           contract: request.contract,
           chainId: request.chainId,
+          accountId: selectedAccount.id,
+          accountLabel: selectedAccount.label,
           webhookHost: request.webhookHost,
           deliveredViaWebhook: true,
         });
@@ -241,7 +257,7 @@ export const Tag40RequestModal: React.FC<Tag40RequestModalProps> = ({
             <div className="hp-alert success" style={{ marginBottom: 0 }}>
               <Check size={14} style={{ display: "inline", marginRight: 6 }} />
               <strong>Tag40 Approved &amp; Copied!</strong> Your contract-scoped{" "}
-              <code>ft1…</code> tag40 is on your clipboard.
+              <code>ft1…</code> tag40 for <strong>{selectedAccount.label}</strong> is on your clipboard.
             </div>
           )}
 
@@ -289,25 +305,34 @@ export const Tag40RequestModal: React.FC<Tag40RequestModalProps> = ({
           </div>
 
           <div className="hp-card-box" style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: "0.78rem" }}>
-            <div className="hp-row">
-              <span className="hp-label" style={{ marginBottom: 0 }}>Active Wallet Account</span>
+            <div>
+              <label className="hp-label" style={{ marginBottom: 4 }}>
+                Account to Share
+              </label>
               {accounts.length > 1 && !completed ? (
                 <select
                   className="hp-select"
                   aria-label="Select Fortitude account for tag40"
-                  value={account.id}
-                  onChange={(e) => onSelectAccount(e.target.value)}
+                  value={selectedAccount.id}
+                  onChange={(e) => setSelectedAccountId(e.target.value)}
                   disabled={busy}
-                  style={{ width: "auto", maxWidth: 210, padding: "4px 8px", fontSize: "0.75rem" }}
+                  style={{ width: "100%", padding: "6px 10px", fontSize: "0.78rem" }}
                 >
                   {accounts.map((a) => (
                     <option key={a.id} value={a.id}>
-                      {a.label} ({a.fortitude ? a.fortitude.address.slice(0, 12) + "…" : "EVM-only"})
+                      {formatAccountOptionLabel(a, account.id, "fortitude")}
                     </option>
                   ))}
                 </select>
               ) : (
-                <span className="hp-mono" style={{ fontWeight: 600 }}>{account.label}</span>
+                <div className="hp-mono" style={{ fontWeight: 600 }}>
+                  {formatAccountOptionLabel(selectedAccount, account.id, "fortitude")}
+                </div>
+              )}
+              {selectedAccount.id !== account.id && (
+                <div className="hp-muted" style={{ fontSize: "0.71rem", marginTop: 4 }}>
+                  Sharing from <strong>{selectedAccount.label}</strong> — your currently active Honeypot account ({account.label}) stays unchanged.
+                </div>
               )}
             </div>
 

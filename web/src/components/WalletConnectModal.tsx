@@ -22,6 +22,10 @@ import {
 import type { NetworkConfig } from "../services/networks";
 import { getKnownFortitudeContract } from "../services/tokens";
 import {
+  describeSessionAccounts,
+  formatAccountOptionLabel,
+} from "../services/accountSelection";
+import {
   normalizeGenesisHash,
   parseFortitudeCaip2,
   validateFortGetTag40Request,
@@ -34,6 +38,7 @@ import type {
 
 interface WalletConnectModalProps {
   sessions: WcActiveSession[];
+  accounts?: DerivedWalletAccount[];
   onPairUri: (uri: string) => Promise<void>;
   onDisconnect: (sessionTopic: string) => Promise<void>;
   onClose: () => void;
@@ -41,6 +46,7 @@ interface WalletConnectModalProps {
 
 export const WalletConnectModal: React.FC<WalletConnectModalProps> = ({
   sessions,
+  accounts,
   onPairUri,
   onDisconnect,
   onClose,
@@ -122,7 +128,9 @@ export const WalletConnectModal: React.FC<WalletConnectModalProps> = ({
               No connected dApps yet. Open the dApp tester tab or paste a `wc:` URI above.
             </div>
           ) : (
-            sessions.map((s) => (
+            sessions.map((s) => {
+              const sessionAcctLabels = accounts ? describeSessionAccounts(s, accounts) : [];
+              return (
               <div key={s.sessionTopic} className="hp-card-box">
                 <div className="hp-row" style={{ marginBottom: 6 }}>
                   <div>
@@ -130,6 +138,11 @@ export const WalletConnectModal: React.FC<WalletConnectModalProps> = ({
                     <div className="hp-muted" style={{ fontSize: "0.74rem" }}>
                       {s.peer.url}
                     </div>
+                    {sessionAcctLabels.length > 0 && (
+                      <div className="hp-muted" style={{ fontSize: "0.72rem", marginTop: 2 }}>
+                        Account: <strong>{sessionAcctLabels.join(", ")}</strong>
+                      </div>
+                    )}
                   </div>
                   <button
                     className="hp-icon-btn"
@@ -149,7 +162,8 @@ export const WalletConnectModal: React.FC<WalletConnectModalProps> = ({
                   <span className="hp-muted">{s.chains.length} chains</span>
                 </div>
               </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>
@@ -161,9 +175,11 @@ interface WcProposalModalProps {
   proposal: WcSessionProposal;
   account: DerivedWalletAccount;
   accounts?: DerivedWalletAccount[];
-  onSelectAccount?: (accountId: string) => void;
   allNetworks?: NetworkConfig[];
-  onApprove: (approvedContractTagTargets: string[]) => Promise<void>;
+  onApprove: (
+    approvedContractTagTargets: string[],
+    selectedAccount: DerivedWalletAccount
+  ) => Promise<void>;
   onReject: () => Promise<void>;
 }
 
@@ -171,12 +187,16 @@ export const WcProposalModal: React.FC<WcProposalModalProps> = ({
   proposal,
   account,
   accounts,
-  onSelectAccount,
   allNetworks,
   onApprove,
   onReject,
 }) => {
   const [busy, setBusy] = useState(false);
+  // Local account choice — NEVER mutates Honeypot's globally selected active account!
+  const [selectedAccountId, setSelectedAccountId] = useState<string>(() => account.id);
+  const availableAccounts = accounts && accounts.length > 0 ? accounts : [account];
+  const selectedAccount =
+    availableAccounts.find((a) => a.id === selectedAccountId) ?? account;
   const requestedTagTargets = proposal.contractTagTargets ?? [];
   const [selectedTagTargets, setSelectedTagTargets] = useState<Record<string, boolean>>(() => {
     const init: Record<string, boolean> = {};
@@ -195,6 +215,16 @@ export const WcProposalModal: React.FC<WcProposalModalProps> = ({
   };
 
   const unsupportedFortChains = proposal.requiredChains.filter(isUnsupportedFortChain);
+  const hasAnySupportedKey = proposal.requiredChains.some((c) => {
+    if (c.startsWith("fortitude:")) {
+      return !isUnsupportedFortChain(c) && Boolean(selectedAccount.fortitude);
+    }
+    if (c.startsWith("eip155:")) {
+      const supported = !allNetworks || allNetworks.some((n) => n.kind === "evm" && n.caip2 === c);
+      return supported && Boolean(selectedAccount.evmAddress);
+    }
+    return false;
+  });
 
   return (
     <div className="hp-modal-backdrop">
@@ -227,41 +257,49 @@ export const WcProposalModal: React.FC<WcProposalModalProps> = ({
           </div>
 
           <div className="hp-card-box" style={{ fontSize: "0.79rem" }}>
-            <div className="hp-row" style={{ marginBottom: accounts && accounts.length > 1 && onSelectAccount ? 8 : 0 }}>
-              <div className="hp-label" style={{ marginBottom: 0 }}>
-                Sharing Account ({account.label})
-              </div>
-              {accounts && accounts.length > 1 && onSelectAccount && (
+            <div style={{ marginBottom: 8 }}>
+              <label className="hp-label" style={{ marginBottom: 4 }}>
+                Account to Connect
+              </label>
+              {availableAccounts.length > 1 ? (
                 <select
                   aria-label="Select account to connect"
-                  value={account.id}
-                  onChange={(e) => onSelectAccount(e.target.value)}
-                  className="hp-input"
+                  value={selectedAccount.id}
+                  onChange={(e) => setSelectedAccountId(e.target.value)}
+                  disabled={busy}
+                  className="hp-select"
                   style={{
-                    width: "auto",
-                    maxWidth: 210,
-                    padding: "4px 8px",
-                    fontSize: "0.75rem",
-                    height: "auto",
+                    width: "100%",
+                    padding: "6px 10px",
+                    fontSize: "0.77rem",
                   }}
                 >
-                  {accounts.map((a) => (
+                  {availableAccounts.map((a) => (
                     <option key={a.id} value={a.id}>
-                      {a.label}
+                      {formatAccountOptionLabel(a, account.id, "all")}
                     </option>
                   ))}
                 </select>
+              ) : (
+                <div className="hp-mono" style={{ fontWeight: 600 }}>
+                  {formatAccountOptionLabel(selectedAccount, account.id, "all")}
+                </div>
+              )}
+              {selectedAccount.id !== account.id && (
+                <div className="hp-muted" style={{ fontSize: "0.71rem", marginTop: 4 }}>
+                  Connecting <strong>{selectedAccount.label}</strong> to this dApp — your currently active Honeypot account ({account.label}) stays unchanged.
+                </div>
               )}
             </div>
-            {account.evmAddress && (
+            {selectedAccount.evmAddress && (
               <div className="hp-mono" style={{ marginBottom: 4 }}>
-                EVM: {account.evmAddress}
+                EVM: {selectedAccount.evmAddress}
               </div>
             )}
-            {account.fortitude && (
+            {selectedAccount.fortitude && (
               <>
                 <div className="hp-mono" style={{ color: "var(--fortitude-addr)" }}>
-                  FORT: {account.fortitude.address}
+                  FORT: {selectedAccount.fortitude.address}
                 </div>
                 {proposal.requiredChains.some((c) => c.startsWith("fortitude:")) && (
                   <div className="hp-muted" style={{ fontSize: "0.72rem", marginTop: 6 }}>
@@ -270,6 +308,11 @@ export const WcProposalModal: React.FC<WcProposalModalProps> = ({
                   </div>
                 )}
               </>
+            )}
+            {!hasAnySupportedKey && (
+              <div className="hp-alert error" style={{ fontSize: "0.73rem", marginTop: 8, marginBottom: 0 }}>
+                Account &ldquo;{selectedAccount.label}&rdquo; has no key matching the requested supported networks. Choose another account above.
+              </div>
             )}
           </div>
 
@@ -377,13 +420,13 @@ export const WcProposalModal: React.FC<WcProposalModalProps> = ({
             </button>
             <button
               className="hp-btn-primary"
-              disabled={busy}
+              disabled={busy || !hasAnySupportedKey}
               onClick={async () => {
                 setBusy(true);
                 const consented = requestedTagTargets.filter(
                   (t) => selectedTagTargets[t] !== false
                 );
-                await onApprove(consented);
+                await onApprove(consented, selectedAccount);
                 setBusy(false);
               }}
             >
@@ -400,6 +443,7 @@ export const WcProposalModal: React.FC<WcProposalModalProps> = ({
 interface WcRequestModalProps {
   request: WcPendingRequest;
   account: DerivedWalletAccount;
+  isNonActiveSessionAccount?: boolean;
   activeNetwork?: NetworkConfig;
   allNetworks?: NetworkConfig[];
   initialGrantedBalanceKeys?: string[];
@@ -470,6 +514,7 @@ function decodePersonalSignPreview(raw: unknown): string | null {
 export const WcRequestModal: React.FC<WcRequestModalProps> = ({
   request,
   account,
+  isNonActiveSessionAccount,
   activeNetwork,
   allNetworks,
   initialGrantedBalanceKeys,
@@ -686,8 +731,15 @@ export const WcRequestModal: React.FC<WcRequestModalProps> = ({
             <div className="hp-muted" style={{ fontSize: "0.78rem" }}>
               Method: <span className="hp-mono" style={{ color: "var(--honey-bright)" }}>{request.method}</span>
             </div>
-            <div className="hp-muted" style={{ fontSize: "0.76rem", marginTop: 4 }}>
-              Account: {account.label} ({(account.evmAddress ?? account.fortitude?.address ?? "").slice(0, 10)}…)
+            <div className="hp-muted" style={{ fontSize: "0.76rem", marginTop: 4, display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+              <span>
+                Session Account: <strong>{account.label}</strong> ({(account.evmAddress ?? account.fortitude?.address ?? "").slice(0, 10)}…)
+              </span>
+              {isNonActiveSessionAccount && (
+                <span className="hp-badge" style={{ fontSize: "0.66rem" }}>
+                  Connected Account (Not Active)
+                </span>
+              )}
             </div>
           </div>
 

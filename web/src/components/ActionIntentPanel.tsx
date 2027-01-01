@@ -77,6 +77,10 @@ import {
   waitForFortitudeTxReceipt,
 } from "../services/rpc";
 import {
+  formatAccountOptionLabel,
+  resolveRequestedAccount,
+} from "../services/accountSelection";
+import {
   normalizeGenesisHash,
   resolveLiveFortitudeIdentity,
   validateSlotSpecsForBytes,
@@ -105,6 +109,7 @@ interface StagedActionIntent {
   gas_limit?: number;
   sponsored?: boolean;
   description?: string;
+  requested_account?: string;
   payload?: Record<string, any>;
   status: string;
   tx_hash?: string;
@@ -126,7 +131,7 @@ export interface ActionIntentPanelProps {
   activeAccount: DerivedWalletAccount | null;
   derivedAccounts: DerivedWalletAccount[];
   allNetworks: NetworkConfig[];
-  onSelectAccount: (accountId: string) => void;
+  onSelectAccount?: (accountId: string) => void;
   onAuthorizeAction: (actionLabel: string) => Promise<void>;
   onLock: () => void;
   onSaveClaims?: (claims: SavedClaimEntry[]) => Promise<void>;
@@ -159,10 +164,9 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
   unlocked,
   vaultId,
   authToken,
-  activeAccount,
+  activeAccount: globalActiveAccount,
   derivedAccounts,
   allNetworks,
-  onSelectAccount,
   onAuthorizeAction,
   onLock,
   onSaveClaims,
@@ -176,7 +180,60 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
     () => (new URLSearchParams(window.location.search).get("id") || "").trim(),
     []
   );
+  const urlRequestedAccount = useMemo(
+    () => (new URLSearchParams(window.location.search).get("account") || "").trim(),
+    []
+  );
   const [action, setAction] = useState<StagedActionIntent | null>(null);
+  // Local account choice when MCP did NOT explicitly pin an account — NEVER mutates Honeypot's globally selected account!
+  const [selectedAccountId, setSelectedAccountId] = useState<string>(
+    () => globalActiveAccount?.id || derivedAccounts[0]?.id || ""
+  );
+  useEffect(() => {
+    if (
+      !selectedAccountId ||
+      !derivedAccounts.some((a) => a.id === selectedAccountId)
+    ) {
+      const next = globalActiveAccount?.id || derivedAccounts[0]?.id || "";
+      if (next) setSelectedAccountId(next);
+    }
+  }, [globalActiveAccount?.id, derivedAccounts, selectedAccountId]);
+
+  const mcpRequestedAccountRef = useMemo(() => {
+    const raw =
+      (typeof action?.requested_account === "string" && action.requested_account.trim()) ||
+      (typeof action?.payload?.requested_account === "string" && action.payload.requested_account.trim()) ||
+      (typeof action?.payload?.account === "string" && action.payload.account.trim()) ||
+      (typeof action?.payload?.account_id === "string" && action.payload.account_id.trim()) ||
+      (typeof action?.payload?.from_account === "string" && action.payload.from_account.trim()) ||
+      urlRequestedAccount;
+    return raw || "";
+  }, [action, urlRequestedAccount]);
+
+  const mcpAccountResolution = useMemo(
+    () =>
+      mcpRequestedAccountRef
+        ? resolveRequestedAccount(derivedAccounts, mcpRequestedAccountRef)
+        : null,
+    [derivedAccounts, mcpRequestedAccountRef]
+  );
+
+  // If MCP explicitly chose an account, lock to that account (fail closed if not in vault).
+  // Otherwise, use the user's local picker choice (defaulting to globalActiveAccount without mutating it).
+  const activeAccount = useMemo(() => {
+    if (mcpAccountResolution) {
+      return mcpAccountResolution.ok ? mcpAccountResolution.account : null;
+    }
+    return (
+      derivedAccounts.find((a) => a.id === selectedAccountId) ??
+      globalActiveAccount ??
+      derivedAccounts[0] ??
+      null
+    );
+  }, [mcpAccountResolution, derivedAccounts, selectedAccountId, globalActiveAccount]);
+
+  const mcpAccountMismatchErr =
+    mcpAccountResolution && !mcpAccountResolution.ok ? mcpAccountResolution.error : null;
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [busyLabel, setBusyLabel] = useState("Signing & Broadcasting...");
@@ -2395,23 +2452,67 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
               </details>
 
               <div>
-                <label className="hp-label">Signing Honeypot Account</label>
-                <select
-                  className="hp-select"
-                  value={activeAccount?.id || ""}
-                  onChange={(e) => onSelectAccount(e.target.value)}
-                  disabled={busy}
-                >
-                  {derivedAccounts.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.label} (
-                      {targetNetwork?.kind === "fortitude"
-                        ? a.fortitude?.address.slice(0, 14) ?? "EVM-only"
-                        : a.evmAddress?.slice(0, 14) ?? "Fortitude-only"}
-                      )
-                    </option>
-                  ))}
-                </select>
+                <label className="hp-label">
+                  {mcpRequestedAccountRef
+                    ? "Signing Honeypot Account (Selected by MCP)"
+                    : "Signing Honeypot Account"}
+                </label>
+                {mcpRequestedAccountRef ? (
+                  mcpAccountMismatchErr ? (
+                    <div className="hp-alert error" style={{ marginBottom: 0 }}>
+                      <AlertTriangle size={14} style={{ display: "inline", marginRight: 6 }} />
+                      {mcpAccountMismatchErr}
+                    </div>
+                  ) : activeAccount ? (
+                    <div
+                      className="hp-card-box"
+                      style={{
+                        marginBottom: 0,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        fontSize: "0.8rem",
+                      }}
+                    >
+                      <span className="hp-mono" style={{ fontWeight: 600 }}>
+                        {formatAccountOptionLabel(
+                          activeAccount,
+                          globalActiveAccount?.id,
+                          targetNetwork?.kind === "fortitude" ? "fortitude" : "evm"
+                        )}
+                      </span>
+                      <span className="hp-badge" style={{ flexShrink: 0 }}>
+                        Pinned by MCP
+                      </span>
+                    </div>
+                  ) : null
+                ) : (
+                  <>
+                    <select
+                      className="hp-select"
+                      aria-label="Select signing Honeypot account"
+                      value={activeAccount?.id || ""}
+                      onChange={(e) => setSelectedAccountId(e.target.value)}
+                      disabled={busy}
+                    >
+                      {derivedAccounts.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {formatAccountOptionLabel(
+                            a,
+                            globalActiveAccount?.id,
+                            targetNetwork?.kind === "fortitude" ? "fortitude" : "evm"
+                          )}
+                        </option>
+                      ))}
+                    </select>
+                    {activeAccount && globalActiveAccount && activeAccount.id !== globalActiveAccount.id && (
+                      <div className="hp-muted" style={{ fontSize: "0.72rem", marginTop: 4 }}>
+                        Signing with <strong>{activeAccount.label}</strong> for this action only — your active Honeypot account ({globalActiveAccount.label}) stays unchanged.
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
 
               <button
@@ -2419,6 +2520,8 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                 disabled={
                   busy ||
                   !targetNetwork ||
+                  !activeAccount ||
+                  Boolean(mcpAccountMismatchErr) ||
                   invalidCanonicalIntent ||
                   Boolean(
                     action.kind === "request_tag40" &&
