@@ -26,8 +26,11 @@ const {
   verifyRevealPassphrase,
   wrapSessionSecrets,
 } = await import(pathToFileURL(path.join(compiledDir, "crypto/passkey.js")).href);
-const { pushEncryptedVaultToCloud, reconcileVaultRecords } = await import(
+const { LOCAL_VAULT_KEY, pushEncryptedVaultToCloud, reconcileVaultRecords } = await import(
   pathToFileURL(path.join(compiledDir, "services/vaultApi.js")).href
+);
+const { mergeVaultPayloads } = await import(
+  pathToFileURL(path.join(compiledDir, "services/vaultMerge.js")).href
 );
 
 if (!globalThis.crypto) {
@@ -394,4 +397,155 @@ test("Grok WALLET-006: confirmPasskeyAction and authorizeDestructiveActionWithSe
       }),
     /locked/i
   );
+});
+
+test("Multi-tab sync: mergeVaultPayloads combines concurrent contacts/requests/tags without losing data and respects deletions", () => {
+  const base = {
+    ...samplePayload(),
+    updatedAt: 1000,
+    contacts: [
+      {
+        id: "ct_tim",
+        name: "Tim Behrsin",
+        email: "timothy@behrsin.org",
+        fortitudeTags: [],
+        status: "pending",
+        createdAt: 900,
+        updatedAt: 950,
+      },
+      {
+        id: "ct_drop",
+        name: "Old Contact",
+        evmAddress: "0x1111111111111111111111111111111111111111",
+        fortitudeTags: [],
+        status: "active",
+        createdAt: 800,
+        updatedAt: 850,
+      },
+    ],
+    pendingAddressRequests: [
+      {
+        token: "VpnSV-9YoHI-BQ7ta",
+        contactId: "ct_tim",
+        contactName: "Tim Behrsin",
+        recipientEmail: "timothy@behrsin.org",
+        channel: "email",
+        items: [{ id: "fort_1", kind: "fortitude_native", chainId: 4314 }],
+        createdAt: 950,
+        expiresAt: 9999999,
+        status: "pending",
+      },
+    ],
+  };
+
+  // Tab 2 approved Tim's forts3 address and synced inbox (remote)
+  const remote = {
+    ...base,
+    updatedAt: 2000,
+    contacts: [
+      {
+        id: "ct_tim",
+        name: "Tim Behrsin",
+        email: "timothy@behrsin.org",
+        fortitudeForts3: "forts3:AqqSGgVHEnVrO78TEST",
+        fortitudeTags: [],
+        status: "active",
+        createdAt: 900,
+        updatedAt: 2000,
+      },
+      base.contacts[1],
+    ],
+    pendingAddressRequests: [
+      {
+        ...base.pendingAddressRequests[0],
+        status: "approved",
+        respondedAt: 1990,
+      },
+    ],
+  };
+
+  // Tab 1 concurrently deleted Old Contact, added Alice, and added an EVM address on Tim
+  const local = {
+    ...base,
+    updatedAt: 1800,
+    contacts: [
+      {
+        id: "ct_tim",
+        name: "Tim Behrsin",
+        email: "timothy@behrsin.org",
+        evmAddress: "0x2222222222222222222222222222222222222222",
+        fortitudeTags: [],
+        status: "active",
+        createdAt: 900,
+        updatedAt: 1800,
+      },
+      {
+        id: "ct_alice",
+        name: "Alice",
+        evmAddress: "0x3333333333333333333333333333333333333333",
+        fortitudeTags: [],
+        status: "active",
+        createdAt: 1750,
+        updatedAt: 1750,
+      },
+    ],
+    pendingAddressRequests: base.pendingAddressRequests,
+  };
+
+  const merged = mergeVaultPayloads(base, remote, local);
+  assert.equal(merged.contacts.length, 2, "Old Contact deleted in local must stay deleted while keeping Tim + Alice");
+  const tim = merged.contacts.find((c) => c.name === "Tim Behrsin");
+  const alice = merged.contacts.find((c) => c.name === "Alice");
+  assert.ok(tim && alice);
+  assert.equal(tim.fortitudeForts3, "forts3:AqqSGgVHEnVrO78TEST", "Remote forts3 must survive merge");
+  assert.equal(tim.evmAddress, "0x2222222222222222222222222222222222222222", "Local EVM address must survive merge");
+  assert.equal(tim.status, "active");
+  assert.equal(merged.pendingAddressRequests[0].status, "approved", "Approved request status must win over pending");
+  assert.ok(merged.updatedAt > 2000);
+});
+
+test("Multi-tab sync: pushEncryptedVaultToCloud does NOT clobber newer localStorage ciphertext on 409 conflict", async () => {
+  const store = new Map();
+  const prevStorage = globalThis.localStorage;
+  const prevFetch = globalThis.fetch;
+  try {
+    globalThis.localStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    };
+    const newerRec = {
+      vaultId: "hp_tab_cas",
+      envelope: { version: 2, scheme: "webauthn-prf-aes256gcm", saltB64: "new", ivB64: "new", ciphertextB64: "new" },
+      updatedAt: 2000,
+    };
+    store.set(LOCAL_VAULT_KEY, JSON.stringify(newerRec));
+
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 409,
+      json: async () => ({ ok: false, error: "stale vault update: refresh before saving" }),
+    });
+
+    const res = await pushEncryptedVaultToCloud({
+      vaultId: "hp_tab_cas",
+      authHash: "aa".repeat(32),
+      authToken: "bb".repeat(32),
+      envelope: { version: 2, scheme: "webauthn-prf-aes256gcm", saltB64: "old", ivB64: "old", ciphertextB64: "old" },
+      updatedAt: 3000,
+      expectedUpdatedAt: 1000,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.synced, false);
+    assert.equal(res.conflict, true);
+
+    // localStorage MUST still contain the newer Tab 2 ciphertext, never overwritten by stale Tab 1!
+    const storedAfter = JSON.parse(store.get(LOCAL_VAULT_KEY));
+    assert.equal(storedAfter.updatedAt, 2000);
+    assert.equal(storedAfter.envelope.ciphertextB64, "new");
+  } finally {
+    if (prevStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevStorage;
+    globalThis.fetch = prevFetch;
+  }
 });

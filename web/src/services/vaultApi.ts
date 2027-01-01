@@ -11,7 +11,7 @@
 
 import type { EncryptedVaultEnvelope, WrappedSessionSecrets } from "../crypto/passkey";
 
-const LOCAL_VAULT_KEY = "honeypot:encrypted_vault:v1";
+export const LOCAL_VAULT_KEY = "honeypot:encrypted_vault:v1";
 const SESSION_STORAGE_KEY = "honeypot:session:v1";
 
 export interface StoredVaultRecord {
@@ -135,6 +135,7 @@ export async function pushEncryptedVaultToCloud(params: {
   previousAuthToken?: string;
   envelope: EncryptedVaultEnvelope;
   updatedAt: number;
+  expectedUpdatedAt?: number;
 }): Promise<{ ok: boolean; synced: boolean; conflict?: boolean; error?: string }> {
   // Never sync a legacy PBKDF2-encrypted vault back to the server (`Grok WALLET-005`)!
   if (
@@ -145,13 +146,24 @@ export async function pushEncryptedVaultToCloud(params: {
       "Security block: refusing to sync a legacy PBKDF2-encrypted vault; upgrade encryption to Argon2id first."
     );
   }
-  saveLocalVaultRecord({
-    vaultId: params.vaultId,
-    credentialId: params.credentialId,
-    seedFingerprint: params.seedFingerprint,
-    envelope: params.envelope,
-    updatedAt: params.updatedAt,
-  });
+
+  const persistLocalIfNewer = () => {
+    const existing = loadLocalVaultRecord();
+    if (
+      existing &&
+      existing.vaultId === params.vaultId &&
+      (Number(existing.updatedAt) || 0) > params.updatedAt
+    ) {
+      return;
+    }
+    saveLocalVaultRecord({
+      vaultId: params.vaultId,
+      credentialId: params.credentialId,
+      seedFingerprint: params.seedFingerprint,
+      envelope: params.envelope,
+      updatedAt: params.updatedAt,
+    });
+  };
 
   const bodyStr = JSON.stringify(params);
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -163,9 +175,11 @@ export async function pushEncryptedVaultToCloud(params: {
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.ok) {
+        persistLocalIfNewer();
         return { ok: true, synced: true };
       }
       if (res.status === 409) {
+        // Never overwrite localStorage with stale ciphertext when server detects a newer revision!
         return {
           ok: false,
           synced: false,
@@ -177,15 +191,18 @@ export async function pushEncryptedVaultToCloud(params: {
         await new Promise((r) => setTimeout(r, 1200));
         continue;
       }
+      persistLocalIfNewer();
       return { ok: false, synced: false, error: data?.error || `HTTP ${res.status}` };
     } catch (err: any) {
       if (attempt === 0) {
         await new Promise((r) => setTimeout(r, 600));
         continue;
       }
+      persistLocalIfNewer();
       return { ok: false, synced: false, error: err?.message || "cloud sync unreachable" };
     }
   }
+  persistLocalIfNewer();
   return { ok: false, synced: false, error: "cloud sync failed" };
 }
 

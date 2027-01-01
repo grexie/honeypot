@@ -63,6 +63,8 @@ export interface WrappedSessionSecrets {
 export interface SessionSecretsPlaintext {
   /** Ephemeral in-session copy of decrypted vault payload (`WALLET-005` — never stores permanent `prfSecretB64` / `passphrase` in sessionStorage). */
   ephemeralPayload?: VaultPayload;
+  /** Last known cloud/local vault revision timestamp matching `ephemeralPayload` for stale-tab detection. */
+  serverUpdatedAt?: number;
   prfSecretB64?: string;
   passphrase?: string;
   passphraseSaltB64?: string;

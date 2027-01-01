@@ -67,6 +67,7 @@ export interface ContactsModalProps {
   pendingEmailVerification?: PendingEmailVerificationRecord;
   walletFortitudeTokens?: WalletFortitudeTokenPreset[];
   mcpShareContacts: boolean;
+  remoteUpdateAvailable?: boolean;
   initialTab?: "book" | "request" | "bulk" | "email";
   initialRequestPreset?: AddressRequestItem;
   onUpdateContacts: (contacts: VaultContact[]) => Promise<void>;
@@ -90,6 +91,10 @@ export interface ContactsModalProps {
   onToggleMcpShareContacts: (enabled: boolean) => Promise<void>;
   onEnsureInboxKey: () => Promise<VaultContactInboxKey>;
   onSyncInbox: () => Promise<{ merged: number; rejected: number }>;
+  onSyncCloudVault?: (opts?: { interactive?: boolean }) => Promise<{
+    updated: boolean;
+    needsUnlock?: boolean;
+  }>;
   onAuthorizeAction: (actionLabel: string) => Promise<void>;
   onClose: () => void;
 }
@@ -108,6 +113,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
   pendingEmailVerification,
   walletFortitudeTokens = [],
   mcpShareContacts,
+  remoteUpdateAvailable = false,
   initialTab = "book",
   initialRequestPreset,
   onUpdateContacts,
@@ -118,6 +124,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
   onToggleMcpShareContacts,
   onEnsureInboxKey,
   onSyncInbox,
+  onSyncCloudVault,
   onAuthorizeAction,
   onClose,
 }) => {
@@ -205,6 +212,10 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
   const [emailBusy, setEmailBusy] = useState(false);
 
   useEffect(() => {
+    void onSyncCloudVault?.({ interactive: false }).catch(() => {});
+  }, [vaultId]);
+
+  useEffect(() => {
     void fetchEmailStatusApi({
       vaultId,
       authToken,
@@ -272,17 +283,25 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
     setSyncingInbox(true);
     setBanner(null);
     try {
+      const cloudRes = onSyncCloudVault
+        ? await onSyncCloudVault({ interactive: true })
+        : { updated: false };
       const res = await onSyncInbox();
       if (res.merged > 0 || res.rejected > 0) {
         setBanner({
           kind: "ok",
-          text: `Inbox synced: ${res.merged} address(es) merged${res.rejected ? `, ${res.rejected} rejected` : ""}.`,
+          text: `Synced: ${res.merged} new address(es) merged${res.rejected ? `, ${res.rejected} rejected` : ""}.`,
+        });
+      } else if (cloudRes.updated) {
+        setBanner({
+          kind: "ok",
+          text: "Synced latest encrypted contacts & vault changes from cloud!",
         });
       } else {
-        setBanner({ kind: "ok", text: "Inbox up to date (no new recipient responses)." });
+        setBanner({ kind: "ok", text: "Contacts & inbox are up to date." });
       }
     } catch (err: any) {
-      setBanner({ kind: "err", text: err?.message || "Failed to sync inbox." });
+      setBanner({ kind: "err", text: err?.message || "Failed to sync contacts & inbox." });
     } finally {
       setSyncingInbox(false);
     }
@@ -921,6 +940,33 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
               Email &amp; Sent
             </button>
           </div>
+
+          {remoteUpdateAvailable && (
+            <div
+              className="hp-alert"
+              style={{
+                marginBottom: 0,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+              }}
+            >
+              <span style={{ fontSize: "0.76rem" }}>
+                Newer contacts or vault updates exist from another tab or device.
+              </span>
+              <button
+                type="button"
+                className="hp-btn-primary"
+                style={{ width: "auto", padding: "5px 10px", fontSize: "0.73rem", flexShrink: 0 }}
+                disabled={syncingInbox}
+                onClick={() => void handleRefreshInbox()}
+              >
+                <RefreshCw size={12} className={syncingInbox ? "hp-spin" : ""} />
+                Sync Latest
+              </button>
+            </div>
+          )}
 
           {banner && (
             <div className={`hp-alert ${banner.kind === "err" ? "error" : "success"}`} style={{ marginBottom: 0 }}>

@@ -29,6 +29,7 @@ try {
     "src/services/tokens.ts",
     "src/services/swapBridge.ts",
     "src/services/vaultApi.ts",
+    "src/services/vaultMerge.ts",
     "src/services/verifiedCircuits.ts",
     "src/services/oracleBridge.ts",
     "src/services/rpc.ts",

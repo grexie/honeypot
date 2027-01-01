@@ -1095,6 +1095,7 @@ pub(crate) fn vault_put_inner_with_ip(body: &str, client_ip: Option<&str>) -> (u
     }
     let prev_auth_token = json_get_str(body, "previousAuthToken");
     let updated_at = json_get_u64(body, "updatedAt").unwrap_or(0);
+    let expected_updated_at = json_get_u64(body, "expectedUpdatedAt");
 
     let pk = prefixed("VAULT#", &vault_id);
     let key = db::KeyValue { pk: pk.clone(), sk: Some("LATEST".to_string()) };
@@ -1117,10 +1118,18 @@ pub(crate) fn vault_put_inner_with_ip(body: &str, client_ip: Option<&str>) -> (u
             if !ok_cur && !ok_prev {
                 return (403, json_err_body("vault auth verification failed"));
             }
-            // Enforce monotonic `updatedAt` CAS check so stale tabs never silently clobber newer claims (`WALLET-012`).
+            // Enforce monotonic `updatedAt` + optimistic `expectedUpdatedAt` CAS check so stale tabs
+            // never silently clobber newer contacts, claims, or edits (`WALLET-012`).
             let existing_updated_at = json_get_u64(&existing.attributes_json, "updatedAt").unwrap_or(0);
-            if existing_updated_at > 0 && updated_at <= existing_updated_at {
-                return (409, json_err_body("stale vault update: refresh before saving"));
+            if existing_updated_at > 0 {
+                if updated_at <= existing_updated_at {
+                    return (409, json_err_body("stale vault update: refresh before saving"));
+                }
+                if let Some(exp) = expected_updated_at {
+                    if exp != existing_updated_at {
+                        return (409, json_err_body("stale vault update: refresh before saving"));
+                    }
+                }
             }
             old_cred_id = json_get_str(&existing.attributes_json, "credentialId");
         }
@@ -6329,6 +6338,20 @@ mod tests {
             tok1, auth_hash1
         );
         assert_eq!(vault_put_inner(&newer).0, 200);
+
+        // Stale tab sending a higher wall-clock updatedAt but an outdated expectedUpdatedAt MUST fail 409!
+        let stale_cas = format!(
+            r#"{{"vaultId":"hp_v_orig","authToken":"{}","authHash":"{}","expectedUpdatedAt":1000,"updatedAt":5000,"envelope":{{"v":3}}}}"#,
+            tok1, auth_hash1
+        );
+        assert_eq!(vault_put_inner(&stale_cas).0, 409);
+
+        // Matching expectedUpdatedAt succeeds cleanly
+        let ok_cas = format!(
+            r#"{{"vaultId":"hp_v_orig","authToken":"{}","authHash":"{}","expectedUpdatedAt":1001,"updatedAt":5000,"envelope":{{"v":3}}}}"#,
+            tok1, auth_hash1
+        );
+        assert_eq!(vault_put_inner(&ok_cas).0, 200);
     }
 
     #[test]

@@ -59,6 +59,7 @@ import {
   confirmPasskeyAction,
   createPasskeyWithPrf,
   DEFAULT_ARGON2_PARAMS,
+  decryptVaultWithPassphrase,
   decryptVaultWithPrf,
   deriveCloudAuth,
   derivePassphraseCloudAuth,
@@ -184,14 +185,18 @@ import {
   createApiSession,
   deleteEncryptedVaultFromCloud,
   fetchEncryptedVaultFromCloud,
+  LOCAL_VAULT_KEY,
   loadLocalVaultRecord,
   loadSessionStorageRecord,
   pushEncryptedVaultToCloud,
   reconcileVaultRecords,
   resumeApiSession,
   revokeApiSession,
+  saveLocalVaultRecord,
   saveSessionStorageRecord,
+  type StoredVaultRecord,
 } from "./services/vaultApi";
+import { mergeVaultPayloads } from "./services/vaultMerge";
 import { FortitudeWsDeltaPacer, SelfHealingFortitudeWs } from "./services/fortitudeWs";
 import {
   clearWcSessions,
@@ -292,6 +297,17 @@ export const App: React.FC = () => {
   const latestSessionRef = useRef<UnlockedSession | null>(null);
   latestSessionRef.current = session;
   const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const lastSyncedPayloadRef = useRef<VaultPayload | null>(null);
+  const sessionWrapMetaRef = useRef<{
+    sessionId: string;
+    sessionToken: string;
+    wrapSecret: string;
+    vaultId: string;
+    credentialId?: string;
+    expiresAt: number;
+  } | null>(null);
+  const lastCloudCheckAtRef = useRef<number>(0);
+  const [staleSyncNotice, setStaleSyncNotice] = useState<string | null>(null);
   const [pendingWcUri, setPendingWcUri] = useState<string | null>(() => {
     if (typeof window === "undefined") return null;
     return extractWcUriFromLocation(window.location).uri;
@@ -628,6 +644,7 @@ export const App: React.FC = () => {
     if (!created) return;
     const secrets: SessionSecretsPlaintext = {
       ephemeralPayload: unlocked.payload,
+      serverUpdatedAt: unlocked.serverUpdatedAt ?? unlocked.payload.updatedAt,
       ...(unlocked.passphraseSaltB64 ? { passphraseSaltB64: unlocked.passphraseSaltB64 } : {}),
       ...(unlocked.passphraseScheme ? { passphraseScheme: unlocked.passphraseScheme } : {}),
       ...(unlocked.passphraseKdfParams ? { passphraseKdfParams: unlocked.passphraseKdfParams } : {}),
@@ -641,6 +658,14 @@ export const App: React.FC = () => {
       created.sessionId,
       unlocked.vaultId
     );
+    sessionWrapMetaRef.current = {
+      sessionId: created.sessionId,
+      sessionToken: created.sessionToken,
+      wrapSecret: created.wrapSecret,
+      vaultId: unlocked.vaultId,
+      credentialId: unlocked.credentialId,
+      expiresAt: created.expiresAt,
+    };
     saveSessionStorageRecord({
       version: 1,
       sessionId: created.sessionId,
@@ -658,11 +683,66 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  /**
+   * Re-wraps the latest `ephemeralPayload` into this tab's `sessionStorage` locally (~0.2ms, zero network
+   * roundtrips, never storing permanent PRF/passphrase keys per `WALLET-005`) so refreshing this tab
+   * NEVER reverts contacts, address requests, verified email, or synced cloud updates.
+   */
+  const refreshStoredSessionPayload = useCallback(
+    async (unlocked: UnlockedSession) => {
+      const meta = sessionWrapMetaRef.current;
+      if (!meta || meta.vaultId !== unlocked.vaultId) {
+        await establishBrowserSession(unlocked);
+        return;
+      }
+      try {
+        const secrets: SessionSecretsPlaintext = {
+          ephemeralPayload: unlocked.payload,
+          serverUpdatedAt: unlocked.serverUpdatedAt ?? unlocked.payload.updatedAt,
+          ...(unlocked.passphraseSaltB64 ? { passphraseSaltB64: unlocked.passphraseSaltB64 } : {}),
+          ...(unlocked.passphraseScheme ? { passphraseScheme: unlocked.passphraseScheme } : {}),
+          ...(unlocked.passphraseKdfParams
+            ? { passphraseKdfParams: unlocked.passphraseKdfParams }
+            : {}),
+          authToken: unlocked.authToken,
+          authHash: unlocked.authHash,
+        };
+        const wrappedSession = await wrapSessionSecrets(
+          secrets,
+          meta.wrapSecret,
+          meta.sessionToken,
+          meta.sessionId,
+          unlocked.vaultId
+        );
+        saveSessionStorageRecord({
+          version: 1,
+          sessionId: meta.sessionId,
+          sessionToken: meta.sessionToken,
+          vaultId: unlocked.vaultId,
+          credentialId: unlocked.credentialId ?? meta.credentialId,
+          wrappedSession,
+          expiresAt: meta.expiresAt,
+        });
+      } catch {
+        // Non-fatal: fall back to minting a fresh wrapped session if local re-wrap fails
+        await establishBrowserSession(unlocked);
+      }
+    },
+    [establishBrowserSession]
+  );
+
   const handleSessionUnlocked = useCallback(
     (unlocked: UnlockedSession) => {
-      latestSessionRef.current = unlocked;
-      setSession(unlocked);
-      void establishBrowserSession(unlocked);
+      const normalized: UnlockedSession = {
+        ...unlocked,
+        serverUpdatedAt: unlocked.serverUpdatedAt ?? unlocked.payload.updatedAt,
+        remoteUpdateAvailable: false,
+      };
+      setStaleSyncNotice(null);
+      lastSyncedPayloadRef.current = normalized.payload;
+      latestSessionRef.current = normalized;
+      setSession(normalized);
+      void establishBrowserSession(normalized);
     },
     [establishBrowserSession]
   );
@@ -718,6 +798,7 @@ export const App: React.FC = () => {
         const prfSecret = secrets.prfSecretB64 ? fromBase64Url(secrets.prfSecretB64) : undefined;
         let payload: VaultPayload;
         let cloudSynced = !needsCloudPush;
+        let resolvedServerUpdatedAt = cloudRec?.updatedAt ?? rec.updatedAt ?? 0;
         let resolvedScheme = secrets.passphraseScheme ?? rec.envelope.scheme;
         let resolvedKdfParams = secrets.passphraseKdfParams ?? rec.envelope.kdfParams;
         let resolvedAuthToken = secrets.authToken;
@@ -728,6 +809,8 @@ export const App: React.FC = () => {
         if (prfSecret) {
           payload = await decryptVaultWithPrf(rec.envelope, prfSecret);
           if (needsCloudPush) {
+            const nextTs = Math.max(Date.now(), (rec.updatedAt || 0) + 1, (payload.updatedAt || 0) + 1);
+            payload = { ...payload, updatedAt: nextTs };
             const reEnvelope = await encryptVaultWithPrf(payload, prfSecret, { vaultId: rec.vaultId });
             const pushed = await pushEncryptedVaultToCloud({
               vaultId: rec.vaultId,
@@ -736,9 +819,13 @@ export const App: React.FC = () => {
               authHash: resolvedAuthHash,
               authToken: resolvedAuthToken,
               envelope: reEnvelope,
-              updatedAt: Math.max(Date.now(), (rec.updatedAt || 0) + 1, (payload.updatedAt || 0) + 1),
+              updatedAt: nextTs,
+              ...(cloudRec?.updatedAt ? { expectedUpdatedAt: cloudRec.updatedAt } : {}),
             });
             cloudSynced = pushed.synced;
+            if (pushed.synced) resolvedServerUpdatedAt = nextTs;
+          } else {
+            resolvedServerUpdatedAt = rec.updatedAt || payload.updatedAt || 0;
           }
         } else if (secrets.passphrase) {
           // Always upgrade any legacy PBKDF2 envelope (even 8..=11 char passphrases) to Argon2id (`Grok WALLET-005`)
@@ -750,19 +837,19 @@ export const App: React.FC = () => {
           resolvedAuthHash = upgraded.authHash;
           requiresPassphraseStrengthUpgrade = upgraded.requiresPassphraseStrengthUpgrade;
           if (upgraded.upgradedFromLegacyKdf || needsCloudPush) {
-            const envelopeToPush = upgraded.upgradedFromLegacyKdf
-              ? upgraded.upgradedEnvelope
-              : await encryptVaultWithPassphrase(
-                  payload,
-                  secrets.passphrase,
-                  upgraded.saltB64,
-                  {
-                    scheme: "passphrase-argon2id-hkdf-aes256gcm",
-                    kdfParams: upgraded.kdfParams,
-                    enforceMinLength: false,
-                    vaultId: rec.vaultId,
-                  }
-                );
+            const nextTs = Math.max(Date.now(), (rec.updatedAt || 0) + 1, (payload.updatedAt || 0) + 1);
+            payload = { ...payload, updatedAt: nextTs };
+            const envelopeToPush = await encryptVaultWithPassphrase(
+              payload,
+              secrets.passphrase,
+              upgraded.saltB64,
+              {
+                scheme: "passphrase-argon2id-hkdf-aes256gcm",
+                kdfParams: upgraded.kdfParams,
+                enforceMinLength: false,
+                vaultId: rec.vaultId,
+              }
+            );
             const pushed = await pushEncryptedVaultToCloud({
               vaultId: rec.vaultId,
               credentialId: stored.credentialId,
@@ -773,19 +860,41 @@ export const App: React.FC = () => {
                 ? { previousAuthToken: upgraded.previousAuthToken }
                 : {}),
               envelope: envelopeToPush,
-              updatedAt: Math.max(Date.now(), (rec.updatedAt || 0) + 1, (payload.updatedAt || 0) + 1),
+              updatedAt: nextTs,
+              ...(cloudRec?.updatedAt ? { expectedUpdatedAt: cloudRec.updatedAt } : {}),
             });
             cloudSynced = pushed.synced;
+            if (pushed.synced) resolvedServerUpdatedAt = nextTs;
             if (!pushed.synced && upgraded.previousAuthToken) {
               // Cloud still stores the legacy PBKDF2 authHash; retain previousAuthToken so
               // the next cloud sync completes migration cleanly instead of hitting 403.
               pendingLegacyAuthToken = upgraded.previousAuthToken;
             }
+          } else {
+            resolvedServerUpdatedAt = rec.updatedAt || payload.updatedAt || 0;
           }
         } else if (secrets.ephemeralPayload) {
           // WALLET-005: Ephemeral session-copy resume without storing permanent PRF/passphrase in sessionStorage.
+          const sessionRev = secrets.serverUpdatedAt ?? secrets.ephemeralPayload.updatedAt ?? 0;
+          const latestRev = rec.updatedAt ?? 0;
+          if (latestRev > sessionRev) {
+            // Another tab or device wrote a strictly newer encrypted vault! Never trap the user on
+            // an outdated cached snapshot across reloads — prompt a quick Passkey unlock to decrypt it.
+            clearSessionStorageRecord();
+            void revokeApiSession({
+              sessionId: stored.sessionId,
+              sessionToken: stored.sessionToken,
+            });
+            if (!cancelled) {
+              setStaleSyncNotice(
+                "Your vault was updated in another tab or device — unlock with your Passkey to load the latest contacts and vault data."
+              );
+            }
+            return;
+          }
           payload = secrets.ephemeralPayload;
-          cloudSynced = (rec.updatedAt ?? 0) <= (payload.updatedAt ?? 0);
+          resolvedServerUpdatedAt = Math.max(sessionRev, latestRev, payload.updatedAt || 0);
+          cloudSynced = true;
         } else {
           clearSessionStorageRecord();
           return;
@@ -808,7 +917,18 @@ export const App: React.FC = () => {
           authHash: resolvedAuthHash,
           payload,
           cloudSynced,
+          serverUpdatedAt: resolvedServerUpdatedAt || payload.updatedAt,
+          remoteUpdateAvailable: false,
         };
+        sessionWrapMetaRef.current = {
+          sessionId: stored.sessionId,
+          sessionToken: stored.sessionToken,
+          wrapSecret: resumed.wrapSecret,
+          vaultId: rec.vaultId,
+          credentialId: stored.credentialId,
+          expiresAt: resumed.expiresAt,
+        };
+        lastSyncedPayloadRef.current = payload;
         const authHashRotated = resolvedAuthHash !== secrets.authHash;
         const kdfMetadataChanged =
           resolvedScheme !== secrets.passphraseScheme ||
@@ -823,10 +943,18 @@ export const App: React.FC = () => {
             expiresAt: resumed.expiresAt,
           });
           void establishBrowserSession(restored);
-        } else if (!authHashRotated && (resolvedAuthToken !== secrets.authToken || kdfMetadataChanged || secrets.prfSecretB64 || secrets.passphrase)) {
+        } else if (
+          !authHashRotated &&
+          (resolvedAuthToken !== secrets.authToken ||
+            kdfMetadataChanged ||
+            secrets.prfSecretB64 ||
+            secrets.passphrase ||
+            secrets.serverUpdatedAt !== restored.serverUpdatedAt)
+        ) {
           const updatedWrappedSession = await wrapSessionSecrets(
             {
               ephemeralPayload: payload,
+              serverUpdatedAt: restored.serverUpdatedAt,
               ...(resolvedScheme ? { passphraseScheme: resolvedScheme } : {}),
               ...(resolvedKdfParams ? { passphraseKdfParams: resolvedKdfParams } : {}),
               authToken: resolvedAuthToken,
@@ -976,6 +1104,8 @@ export const App: React.FC = () => {
       }
       latestSessionRef.current?.prfSecret?.fill(0);
       latestSessionRef.current = null;
+      sessionWrapMetaRef.current = null;
+      lastSyncedPayloadRef.current = null;
       zeroizeDerivedAccounts(derivedAccounts);
       clearVolatileNoteSyncCache();
       clearVolatileFrc34Cache();
@@ -1086,8 +1216,247 @@ export const App: React.FC = () => {
     };
   }, [activeNetwork.kind, activeAccount?.fortitude]);
 
+  const encryptPayloadForSession = useCallback(
+    async (active: UnlockedSession, payloadToEncrypt: VaultPayload) => {
+      // NEVER encrypt or sync passphrase vaults under legacy PBKDF2 (`Grok WALLET-005`)!
+      return active.prfSecret
+        ? await encryptVaultWithPrf(payloadToEncrypt, active.prfSecret, {
+            vaultId: active.vaultId,
+          })
+        : await encryptVaultWithPassphrase(
+            payloadToEncrypt,
+            active.passphrase ?? "",
+            active.passphraseSaltB64,
+            {
+              scheme: "passphrase-argon2id-hkdf-aes256gcm",
+              kdfParams: active.passphraseKdfParams ?? { ...DEFAULT_ARGON2_PARAMS },
+              enforceMinLength: false,
+              vaultId: active.vaultId,
+            }
+          );
+    },
+    []
+  );
+
+  const decryptRecordForSession = useCallback(
+    async (active: UnlockedSession, rec: StoredVaultRecord): Promise<VaultPayload> => {
+      if (active.prfSecret) {
+        return await decryptVaultWithPrf(rec.envelope, active.prfSecret);
+      }
+      if (active.passphrase) {
+        return await decryptVaultWithPassphrase(rec.envelope, active.passphrase);
+      }
+      throw new Error("Vault encryption key is not loaded in memory.");
+    },
+    []
+  );
+
+  /**
+   * Pulls and decrypts a newer encrypted vault revision written by another tab (`localStorage`
+   * `"storage"` event) or another device (`/api/vault/get`).
+   * - When `prfSecret` / `passphrase` is in RAM, decrypts & adopts seamlessly with zero prompts!
+   * - When resumed from `sessionStorage` without `prfSecret`, flags `remoteUpdateAvailable: true`
+   *   on background checks, or prompts Passkey once when `interactive: true` (hydrating RAM for
+   *   subsequent silent cross-tab syncs).
+   * - If this tab had unsynced local edits, merges non-destructively via 3-way `mergeVaultPayloads`
+   *   and pushes the merged result so neither tab loses contacts, requests, or claims.
+   */
+  const syncVaultFromRemote = useCallback(
+    async (opts?: {
+      interactive?: boolean;
+      preferredRec?: StoredVaultRecord | null;
+      skipCloudFetch?: boolean;
+    }): Promise<{ updated: boolean; needsUnlock?: boolean }> => {
+      const result: { updated: boolean; needsUnlock?: boolean } = { updated: false };
+      const job = persistQueueRef.current.then(async () => {
+        let cur = latestSessionRef.current;
+        if (!cur) return;
+
+        let bestRec: StoredVaultRecord | null = null;
+        const consider = (cand: StoredVaultRecord | null | undefined) => {
+          if (!cand || cand.vaultId !== cur!.vaultId || !cand.envelope) return;
+          if (!bestRec || (Number(cand.updatedAt) || 0) > (Number(bestRec.updatedAt) || 0)) {
+            bestRec = cand;
+          }
+        };
+
+        consider(opts?.preferredRec);
+        consider(loadLocalVaultRecord());
+        if (!opts?.skipCloudFetch) {
+          const cloudRec = await fetchEncryptedVaultFromCloud({
+            vaultId: cur.vaultId,
+            credentialId: cur.credentialId,
+            authToken: cur.authToken,
+          });
+          consider(cloudRec);
+        }
+
+        const currentRev = cur.serverUpdatedAt ?? cur.payload.updatedAt ?? 0;
+        const bestRev = bestRec ? Number((bestRec as StoredVaultRecord).updatedAt) || 0 : 0;
+        if (!bestRec || bestRev <= currentRev) {
+          if (cur.remoteUpdateAvailable) {
+            const cleared: UnlockedSession = {
+              ...cur,
+              remoteUpdateAvailable: false,
+              cloudSynced:
+                lastSyncedPayloadRef.current?.updatedAt === cur.payload.updatedAt
+                  ? true
+                  : cur.cloudSynced,
+            };
+            latestSessionRef.current = cleared;
+            setSession(cleared);
+          }
+          return;
+        }
+
+        const targetRec = bestRec as StoredVaultRecord;
+        if (!cur.prfSecret && !cur.passphrase) {
+          if (!opts?.interactive) {
+            if (!cur.remoteUpdateAvailable || cur.cloudSynced) {
+              const flagged: UnlockedSession = {
+                ...cur,
+                cloudSynced: false,
+                remoteUpdateAvailable: true,
+              };
+              latestSessionRef.current = flagged;
+              setSession(flagged);
+            }
+            result.needsUnlock = true;
+            return;
+          }
+          cur = await ensureVaultEncryptionKey("Sync latest encrypted vault from cloud");
+        }
+
+        const remotePayload = await decryptRecordForSession(cur, targetRec);
+        // Mirror newer cloud ciphertext into localStorage so other same-origin tabs see it too.
+        const curLocal = loadLocalVaultRecord();
+        if (
+          !curLocal ||
+          curLocal.vaultId !== targetRec.vaultId ||
+          (Number(curLocal.updatedAt) || 0) < bestRev
+        ) {
+          saveLocalVaultRecord(targetRec);
+        }
+
+        const liveNow = latestSessionRef.current;
+        if (!liveNow || liveNow.vaultId !== cur.vaultId) return;
+        const active: UnlockedSession = {
+          ...liveNow,
+          prfSecret: liveNow.prfSecret ?? cur.prfSecret,
+          passphrase: liveNow.passphrase ?? cur.passphrase,
+          authToken: cur.authToken,
+          authHash: cur.authHash,
+        };
+
+        const hasUnsyncedLocalEdits =
+          active.cloudSynced === false &&
+          !active.remoteUpdateAvailable &&
+          (active.payload.updatedAt || 0) > (lastSyncedPayloadRef.current?.updatedAt ?? 0);
+
+        if (hasUnsyncedLocalEdits) {
+          const merged = mergeVaultPayloads(
+            lastSyncedPayloadRef.current,
+            remotePayload,
+            active.payload
+          );
+          merged.updatedAt = Math.max(Date.now(), bestRev + 1, merged.updatedAt);
+          const env = await encryptPayloadForSession(active, merged);
+          const pushed = await pushEncryptedVaultToCloud({
+            vaultId: active.vaultId,
+            credentialId: active.credentialId,
+            seedFingerprint: computeSeedFingerprint(merged.mnemonic),
+            authHash: active.authHash,
+            authToken: active.authToken,
+            ...(active.pendingLegacyAuthToken
+              ? { previousAuthToken: active.pendingLegacyAuthToken }
+              : {}),
+            envelope: env,
+            updatedAt: merged.updatedAt,
+            expectedUpdatedAt: bestRev,
+          });
+          const nextRev = pushed.synced ? merged.updatedAt : bestRev;
+          if (pushed.synced) lastSyncedPayloadRef.current = merged;
+          const updated: UnlockedSession = {
+            ...active,
+            payload: merged,
+            serverUpdatedAt: nextRev,
+            cloudSynced: pushed.synced,
+            remoteUpdateAvailable: false,
+            ...(active.pendingLegacyAuthToken && pushed.synced
+              ? { pendingLegacyAuthToken: undefined }
+              : {}),
+          };
+          latestSessionRef.current = updated;
+          setSession(updated);
+          void refreshStoredSessionPayload(updated);
+          result.updated = true;
+          return;
+        }
+
+        lastSyncedPayloadRef.current = remotePayload;
+        const adopted: UnlockedSession = {
+          ...active,
+          payload: remotePayload,
+          serverUpdatedAt: Math.max(bestRev, remotePayload.updatedAt || 0),
+          cloudSynced: true,
+          remoteUpdateAvailable: false,
+        };
+        latestSessionRef.current = adopted;
+        setSession(adopted);
+        void refreshStoredSessionPayload(adopted);
+        result.updated = true;
+      });
+      persistQueueRef.current = job.catch(() => {});
+      await job;
+      return result;
+    },
+    [
+      decryptRecordForSession,
+      encryptPayloadForSession,
+      ensureVaultEncryptionKey,
+      refreshStoredSessionPayload,
+    ]
+  );
+
+  // Live cross-tab sync: whenever another Honeypot tab writes an encrypted vault update to
+  // `localStorage`, decrypt & apply it in real time (zero plaintext ever crosses storage!).
+  useEffect(() => {
+    if (!session || typeof window === "undefined") return;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== LOCAL_VAULT_KEY || !e.newValue) return;
+      try {
+        const parsed = JSON.parse(e.newValue) as StoredVaultRecord;
+        const cur = latestSessionRef.current;
+        if (!cur || !parsed || parsed.vaultId !== cur.vaultId) return;
+        const curRev = cur.serverUpdatedAt ?? cur.payload.updatedAt ?? 0;
+        if ((Number(parsed.updatedAt) || 0) <= curRev) return;
+        void syncVaultFromRemote({
+          interactive: false,
+          preferredRec: parsed,
+          skipCloudFetch: true,
+        }).catch(() => {});
+      } catch {}
+    };
+    const onFocusOrVisible = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (now - lastCloudCheckAtRef.current < 5_000) return;
+      lastCloudCheckAtRef.current = now;
+      void syncVaultFromRemote({ interactive: false }).catch(() => {});
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+    };
+  }, [session?.vaultId, syncVaultFromRemote]);
+
   // Persist encrypted vault to localStorage + cloud backup on every state mutation.
   // Serialized via `persistQueueRef` and `latestSessionRef` so rapid updates never race or drop fields.
+  // Automatically resolves 409 conflicts from other tabs/devices via 3-way merge + retry!
   const persistPayload = useCallback(
     async (nextOrUpdater: VaultPayload | ((prev: VaultPayload) => VaultPayload)) => {
       const cur = latestSessionRef.current;
@@ -1120,7 +1489,7 @@ export const App: React.FC = () => {
               const unsynced: UnlockedSession = { ...latestNow, cloudSynced: false };
               latestSessionRef.current = unsynced;
               setSession(unsynced);
-              void establishBrowserSession(unsynced);
+              void refreshStoredSessionPayload(unsynced);
             }
             flash(
               reauthErr?.message
@@ -1130,68 +1499,118 @@ export const App: React.FC = () => {
             return;
           }
         }
-        const latestPayload = active.payload;
-        // NEVER encrypt or sync passphrase vaults under legacy PBKDF2 (`Grok WALLET-005`)!
-        const envelope = active.prfSecret
-          ? await encryptVaultWithPrf(latestPayload, active.prfSecret, { vaultId: active.vaultId })
-          : await encryptVaultWithPassphrase(
-              latestPayload,
-              active.passphrase ?? "",
-              active.passphraseSaltB64,
-              {
-                scheme: "passphrase-argon2id-hkdf-aes256gcm",
-                kdfParams: active.passphraseKdfParams ?? { ...DEFAULT_ARGON2_PARAMS },
-                enforceMinLength: false,
-                vaultId: active.vaultId,
-              }
-            );
 
-        const seedFingerprint = computeSeedFingerprint(latestPayload.mnemonic);
-        const sync = await pushEncryptedVaultToCloud({
-          vaultId: active.vaultId,
-          credentialId: active.credentialId,
-          seedFingerprint,
-          authHash: active.authHash,
-          authToken: active.authToken,
-          ...(active.pendingLegacyAuthToken
-            ? { previousAuthToken: active.pendingLegacyAuthToken }
-            : {}),
-          envelope,
-          updatedAt: latestPayload.updatedAt,
-        });
+        let payloadToPush = active.payload;
+        let expectedRev = active.serverUpdatedAt && active.serverUpdatedAt > 0
+          ? active.serverUpdatedAt
+          : undefined;
+        let sync: { ok: boolean; synced: boolean; conflict?: boolean; error?: string } = {
+          ok: false,
+          synced: false,
+        };
+
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const envelope = await encryptPayloadForSession(active, payloadToPush);
+          const seedFingerprint = computeSeedFingerprint(payloadToPush.mnemonic);
+          sync = await pushEncryptedVaultToCloud({
+            vaultId: active.vaultId,
+            credentialId: active.credentialId,
+            seedFingerprint,
+            authHash: active.authHash,
+            authToken: active.authToken,
+            ...(active.pendingLegacyAuthToken
+              ? { previousAuthToken: active.pendingLegacyAuthToken }
+              : {}),
+            envelope,
+            updatedAt: payloadToPush.updatedAt,
+            ...(expectedRev !== undefined ? { expectedUpdatedAt: expectedRev } : {}),
+          });
+
+          if (sync.synced || !sync.conflict || attempt === 2) {
+            break;
+          }
+
+          // 409 conflict: another tab or device pushed a newer revision — fetch, decrypt, 3-way merge & retry!
+          const cloudRec = await fetchEncryptedVaultFromCloud({
+            vaultId: active.vaultId,
+            credentialId: active.credentialId,
+            authToken: active.authToken,
+          });
+          const localRec = loadLocalVaultRecord();
+          const latestRec =
+            cloudRec &&
+            localRec &&
+            localRec.vaultId === active.vaultId &&
+            (Number(localRec.updatedAt) || 0) > (Number(cloudRec.updatedAt) || 0)
+              ? localRec
+              : (cloudRec ?? (localRec?.vaultId === active.vaultId ? localRec : null));
+          if (!latestRec) break;
+          try {
+            const remotePayload = await decryptRecordForSession(active, latestRec);
+            const merged = mergeVaultPayloads(
+              lastSyncedPayloadRef.current,
+              remotePayload,
+              latestSessionRef.current?.payload ?? payloadToPush
+            );
+            const remoteRev = Number(latestRec.updatedAt) || remotePayload.updatedAt || 0;
+            merged.updatedAt = Math.max(Date.now(), remoteRev + 1, merged.updatedAt);
+            payloadToPush = merged;
+            expectedRev = remoteRev > 0 ? remoteRev : undefined;
+            lastSyncedPayloadRef.current = remotePayload;
+          } catch {
+            break;
+          }
+        }
+
         const migratedLegacyNow = Boolean(active.pendingLegacyAuthToken && sync.synced);
-        setSession((prev) => {
-          if (!prev || prev.vaultId !== active.vaultId) return prev;
-          const updated: UnlockedSession = {
-            ...prev,
-            cloudSynced: sync.synced,
-            ...(migratedLegacyNow ? { pendingLegacyAuthToken: undefined } : {}),
-          };
-          latestSessionRef.current = updated;
-          return updated;
-        });
+        if (sync.synced) {
+          lastSyncedPayloadRef.current = payloadToPush;
+        }
+        const liveBeforeUpdate = latestSessionRef.current;
+        const sessionSnapshot: UnlockedSession = {
+          ...(liveBeforeUpdate && liveBeforeUpdate.vaultId === active.vaultId
+            ? liveBeforeUpdate
+            : active),
+          prfSecret: liveBeforeUpdate?.prfSecret ?? active.prfSecret,
+          passphrase: liveBeforeUpdate?.passphrase ?? active.passphrase,
+          payload: sync.synced ? payloadToPush : (liveBeforeUpdate?.payload ?? active.payload),
+          serverUpdatedAt: sync.synced
+            ? payloadToPush.updatedAt
+            : (expectedRev ?? liveBeforeUpdate?.serverUpdatedAt ?? active.serverUpdatedAt),
+          cloudSynced: sync.synced,
+          remoteUpdateAvailable: sync.synced ? false : Boolean(sync.conflict),
+          ...(migratedLegacyNow ? { pendingLegacyAuthToken: undefined } : {}),
+        };
+        if (liveBeforeUpdate && liveBeforeUpdate.vaultId === active.vaultId) {
+          latestSessionRef.current = sessionSnapshot;
+          setSession(sessionSnapshot);
+        }
         if (!sync.synced) {
           if (sync.conflict) {
             flash(
-              "Cloud vault has a newer update from another device (409 conflict) — reload to merge before editing."
+              "Cloud vault has a newer update from another tab/device — tap Sync Latest to reconcile."
             );
           } else {
             flash(`Saved locally — cloud sync failed (${sync.error || "retry needed"}).`);
           }
         }
-        if (latestPayload.autoLockMinutes !== prevAutoLock || migratedLegacyNow || reauthenticatedNow) {
-          void establishBrowserSession({
-            ...active,
-            payload: latestPayload,
-            cloudSynced: sync.synced,
-            ...(migratedLegacyNow ? { pendingLegacyAuthToken: undefined } : {}),
-          });
+        if (payloadToPush.autoLockMinutes !== prevAutoLock || migratedLegacyNow) {
+          void establishBrowserSession(sessionSnapshot);
+        } else if (sync.synced || reauthenticatedNow) {
+          void refreshStoredSessionPayload(sessionSnapshot);
         }
       });
       persistQueueRef.current = job.catch(() => {});
       await job;
     },
-    [ensureVaultEncryptionKey, establishBrowserSession, flash]
+    [
+      decryptRecordForSession,
+      encryptPayloadForSession,
+      ensureVaultEncryptionKey,
+      establishBrowserSession,
+      flash,
+      refreshStoredSessionPayload,
+    ]
   );
 
   // Complete email verification link AFTER Passkey unlock so we bind it to the unlocked
@@ -1722,7 +2141,10 @@ export const App: React.FC = () => {
       authHash,
       payload: stampedPayload,
       cloudSynced: sync.synced,
+      serverUpdatedAt: sync.synced ? stampedPayload.updatedAt : cur.serverUpdatedAt,
+      remoteUpdateAvailable: false,
     };
+    if (sync.synced) lastSyncedPayloadRef.current = stampedPayload;
     latestSessionRef.current = nextUnlocked;
     setSession(nextUnlocked);
     void establishBrowserSession(nextUnlocked);
@@ -3190,7 +3612,10 @@ export const App: React.FC = () => {
         authHash: rotated.authHash,
         payload: nextPayload,
         cloudSynced: sync.synced,
+        serverUpdatedAt: sync.synced ? nextPayload.updatedAt : cur.serverUpdatedAt,
+        remoteUpdateAvailable: false,
       };
+      if (sync.synced) lastSyncedPayloadRef.current = nextPayload;
       latestSessionRef.current = upgradedSession;
       setSession(upgradedSession);
       void establishBrowserSession(upgradedSession);
@@ -3389,6 +3814,7 @@ export const App: React.FC = () => {
             pendingConnectToken={pendingConnectToken}
             pendingBatchId={pendingApproveBatchId}
             pendingVerifyEmailToken={pendingVerifyEmailToken}
+            staleSyncNotice={staleSyncNotice}
           />
         </BulkAddressRequestApprovalPanel>
         {weakPassphraseModal}
@@ -3610,6 +4036,7 @@ export const App: React.FC = () => {
         pendingTag40Request={pendingTag40Request}
         pendingConnectToken={pendingConnectToken}
         pendingVerifyEmailToken={pendingVerifyEmailToken}
+        staleSyncNotice={staleSyncNotice}
       />
     );
   }
@@ -3794,15 +4221,35 @@ export const App: React.FC = () => {
             <button
               className="hp-icon-btn"
               title={
-                session.cloudSynced
-                  ? "Encrypted Cloud Backup Synced"
-                  : "Local Cache Only — Click to retry cloud backup sync"
+                session.remoteUpdateAvailable
+                  ? "Newer vault update from another tab or device — Click to sync"
+                  : session.cloudSynced
+                    ? "Encrypted Cloud Backup Synced"
+                    : "Local Cache Only — Click to retry cloud backup sync"
               }
-              onClick={() => setShowSeedVault(true)}
+              onClick={() => {
+                if (session.remoteUpdateAvailable) {
+                  void syncVaultFromRemote({ interactive: true })
+                    .then((res) => {
+                      if (res.updated) {
+                        flash("Synced latest encrypted vault from cloud!");
+                      }
+                    })
+                    .catch((err: any) =>
+                      flash(err?.message || "Failed to sync latest cloud vault.")
+                    );
+                } else {
+                  setShowSeedVault(true);
+                }
+              }}
             >
               <Cloud
                 size={15}
-                color={session.cloudSynced ? "var(--success)" : "var(--honey)"}
+                color={
+                  session.cloudSynced && !session.remoteUpdateAvailable
+                    ? "var(--success)"
+                    : "var(--honey)"
+                }
               />
             </button>
 
@@ -3825,6 +4272,45 @@ export const App: React.FC = () => {
           style={{ width: "100%", maxWidth: 500, marginBottom: 12 }}
         >
           {toast}
+        </div>
+      )}
+
+      {session.remoteUpdateAvailable && (
+        <div
+          className="hp-alert ph-no-capture"
+          data-pii="true"
+          style={{
+            width: "100%",
+            maxWidth: 500,
+            marginBottom: 12,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+          }}
+        >
+          <span style={{ fontSize: "0.78rem" }}>
+            Your vault was updated in another tab or device.
+          </span>
+          <button
+            type="button"
+            className="hp-btn-primary"
+            style={{ width: "auto", padding: "6px 12px", fontSize: "0.75rem", flexShrink: 0 }}
+            onClick={() => {
+              void syncVaultFromRemote({ interactive: true })
+                .then((res) => {
+                  if (res.updated) {
+                    flash("Synced latest encrypted vault from cloud!");
+                  }
+                })
+                .catch((err: any) =>
+                  flash(err?.message || "Failed to sync latest cloud vault.")
+                );
+            }}
+          >
+            <RefreshCw size={13} />
+            Sync Latest
+          </button>
         </div>
       )}
 
@@ -4933,6 +5419,7 @@ export const App: React.FC = () => {
                 }))
             )}
           mcpShareContacts={Boolean(session.payload.mcpShareContacts)}
+          remoteUpdateAvailable={Boolean(session.remoteUpdateAvailable)}
           initialTab={contactsInitialTab}
           initialRequestPreset={contactsInitialPreset}
           onUpdateContacts={async (nextContacts) => {
@@ -4977,6 +5464,7 @@ export const App: React.FC = () => {
           }}
           onEnsureInboxKey={ensureContactInboxKey}
           onSyncInbox={syncConnectInbox}
+          onSyncCloudVault={syncVaultFromRemote}
           onAuthorizeAction={authorizeDestructiveAction}
           onClose={() => {
             setShowContacts(false);
@@ -5003,6 +5491,10 @@ export const App: React.FC = () => {
                 ? `Encrypted & shared ${info.sharedCount} address(es) with ${info.requesterName}.`
                 : `Rejected address request from ${info.requesterName}.`
             );
+            // If this vault also owns the connect inbox (e.g. approving own-org request), sync immediately!
+            if (latestSessionRef.current?.payload.contactInboxKey?.privateJwk) {
+              void syncConnectInbox().catch(() => {});
+            }
           }}
         />
       )}
@@ -5068,6 +5560,7 @@ export const App: React.FC = () => {
         <SeedVaultModal
           payload={session.payload}
           cloudSynced={session.cloudSynced}
+          remoteUpdateAvailable={Boolean(session.remoteUpdateAvailable)}
           vaultId={session.vaultId}
           authToken={session.authToken}
           activeNetwork={activeNetwork}
@@ -5077,6 +5570,9 @@ export const App: React.FC = () => {
           credentialId={session.credentialId}
           onAuthorizeAction={authorizeDestructiveAction}
           onUpdatePayload={persistPayload}
+          onSyncCloudVault={async () => {
+            await syncVaultFromRemote({ interactive: true });
+          }}
           onRebindPasskey={handleRebindPasskey}
           onClose={() => setShowSeedVault(false)}
         />

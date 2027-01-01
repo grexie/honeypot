@@ -60,6 +60,7 @@ import { normalizeGenesisHash, resolveLiveFortitudeIdentity } from "../services/
 interface SeedVaultModalProps {
   payload: VaultPayload;
   cloudSynced: boolean;
+  remoteUpdateAvailable?: boolean;
   vaultId?: string;
   authToken?: string;
   activeNetwork: NetworkConfig;
@@ -69,6 +70,7 @@ interface SeedVaultModalProps {
   credentialId?: string;
   onAuthorizeAction: (actionLabel: string) => Promise<void>;
   onUpdatePayload: (next: VaultPayload | ((prev: VaultPayload) => VaultPayload)) => Promise<void>;
+  onSyncCloudVault?: () => Promise<void>;
   onRebindPasskey: (passkeyName?: string) => Promise<void>;
   onClose: () => void;
 }
@@ -86,6 +88,7 @@ function constantTimeStringEqual(a: string, b: string): boolean {
 export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
   payload,
   cloudSynced,
+  remoteUpdateAvailable = false,
   vaultId,
   authToken,
   activeNetwork,
@@ -95,6 +98,7 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
   credentialId,
   onAuthorizeAction,
   onUpdatePayload,
+  onSyncCloudVault,
   onRebindPasskey,
   onClose,
 }) => {
@@ -1198,8 +1202,12 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                     <Cloud size={17} color="var(--honey)" />
                     <strong>Encrypted Cloud Backup</strong>
                   </div>
-                  <span className={`hp-badge ${cloudSynced ? "green" : ""}`}>
-                    {cloudSynced ? "Synced & Encrypted" : "Local Cache"}
+                  <span className={`hp-badge ${cloudSynced && !remoteUpdateAvailable ? "green" : ""}`}>
+                    {remoteUpdateAvailable
+                      ? "Update Available"
+                      : cloudSynced
+                        ? "Synced & Encrypted"
+                        : "Local Cache"}
                   </span>
                 </div>
                 <p style={{ margin: 0, fontSize: "0.8rem", color: "var(--text-muted)", lineHeight: 1.5 }}>
@@ -1207,7 +1215,7 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                   before upload. Grexie servers never receive your seed phrase, passkey name, or
                   decryption key.
                 </p>
-                {!cloudSynced && (
+                {(!cloudSynced || remoteUpdateAvailable) && (
                   <button
                     className="hp-btn-secondary"
                     type="button"
@@ -1218,8 +1226,13 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                       setError(null);
                       setMessage(null);
                       try {
-                        await onUpdatePayload((prev) => ({ ...prev }));
-                        setMessage("Triggered encrypted cloud backup sync.");
+                        if (remoteUpdateAvailable && onSyncCloudVault) {
+                          await onSyncCloudVault();
+                          setMessage("Synced latest encrypted vault from cloud!");
+                        } else {
+                          await onUpdatePayload((prev) => ({ ...prev }));
+                          setMessage("Triggered encrypted cloud backup sync.");
+                        }
                       } catch (e: any) {
                         setError(e?.message || "Cloud backup sync failed.");
                       } finally {
@@ -1228,7 +1241,11 @@ export const SeedVaultModal: React.FC<SeedVaultModalProps> = ({
                     }}
                   >
                     <RefreshCw size={14} />
-                    {busy ? "Syncing..." : "Retry Cloud Backup Sync"}
+                    {busy
+                      ? "Syncing..."
+                      : remoteUpdateAvailable
+                        ? "Sync Latest Cloud Vault"
+                        : "Retry Cloud Backup Sync"}
                   </button>
                 )}
               </div>

@@ -61,6 +61,10 @@ export interface UnlockedSession {
   authHash: string;
   payload: VaultPayload;
   cloudSynced: boolean;
+  /** Last known cloud/local revision `updatedAt` matching `payload` for optimistic CAS & stale-tab detection. */
+  serverUpdatedAt?: number;
+  /** Set when another tab or device wrote a newer encrypted vault and this resumed tab needs Passkey unlock to decrypt it. */
+  remoteUpdateAvailable?: boolean;
 }
 
 import type { PendingTag40Request } from "../services/tag40Request";
@@ -72,6 +76,7 @@ interface OnboardingProps {
   pendingConnectToken?: string | null;
   pendingBatchId?: string | null;
   pendingVerifyEmailToken?: string | null;
+  staleSyncNotice?: string | null;
 }
 
 type Mode = "home" | "restore" | "passphrase-fallback";
@@ -83,6 +88,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({
   pendingConnectToken,
   pendingBatchId,
   pendingVerifyEmailToken,
+  staleSyncNotice,
 }) => {
   const localRec = loadLocalVaultRecord();
   const theme = useTheme();
@@ -157,7 +163,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({
     const vaultId = `hp_${credentialId.slice(0, 24)}`;
     const seedFingerprint = computeSeedFingerprint(payload.mnemonic);
     const { authToken, authHash } = await deriveCloudAuth(prfSecret);
-    const envelope = await encryptVaultWithPrf(payload, prfSecret);
+    const envelope = await encryptVaultWithPrf(payload, prfSecret, { vaultId });
     setStatus("Backing up encrypted vault to cloud...");
     const sync = await pushEncryptedVaultToCloud({
       vaultId,
@@ -176,6 +182,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({
       authHash,
       payload,
       cloudSynced: sync.synced,
+      serverUpdatedAt: sync.synced ? payload.updatedAt : 0,
     });
   }
 
@@ -272,11 +279,14 @@ export const Onboarding: React.FC<OnboardingProps> = ({
       }
 
       setStatus("Decrypting vault locally with AES-256-GCM...");
-      const payload = await decryptVaultWithPrf(rec.envelope, auth.prfSecret);
+      let payload = await decryptVaultWithPrf(rec.envelope, auth.prfSecret);
       let cloudSynced = !needsCloudPush;
+      let serverUpdatedAt = cloudRec?.updatedAt ?? rec.updatedAt ?? payload.updatedAt ?? 0;
       if (needsCloudPush) {
         setStatus("Syncing newer local vault changes to cloud...");
-        const envelope = await encryptVaultWithPrf(payload, auth.prfSecret);
+        const nextTs = Math.max(Date.now(), (rec.updatedAt || 0) + 1, (payload.updatedAt || 0) + 1);
+        payload = { ...payload, updatedAt: nextTs };
+        const envelope = await encryptVaultWithPrf(payload, auth.prfSecret, { vaultId: rec.vaultId });
         const seedFingerprint = computeSeedFingerprint(payload.mnemonic);
         const pushed = await pushEncryptedVaultToCloud({
           vaultId: rec.vaultId,
@@ -285,9 +295,11 @@ export const Onboarding: React.FC<OnboardingProps> = ({
           authHash,
           authToken,
           envelope,
-          updatedAt: Math.max(Date.now(), rec.updatedAt || payload.updatedAt || 0),
+          updatedAt: nextTs,
+          ...(cloudRec?.updatedAt ? { expectedUpdatedAt: cloudRec.updatedAt } : {}),
         });
         cloudSynced = pushed.synced;
+        if (pushed.synced) serverUpdatedAt = nextTs;
       }
       onUnlocked({
         vaultId: rec.vaultId,
@@ -297,6 +309,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({
         authHash,
         payload,
         cloudSynced,
+        serverUpdatedAt,
       });
     } catch (e: any) {
       setError(e?.message || "Passkey unlock failed.");
@@ -403,33 +416,42 @@ export const Onboarding: React.FC<OnboardingProps> = ({
           activeRec.envelope,
           fallbackPassphrase
         );
+        let finalPayload = upgraded.payload;
         let cloudSynced = !needsCloudPush;
+        let serverUpdatedAt = cloudRec?.updatedAt ?? activeRec.updatedAt ?? finalPayload.updatedAt ?? 0;
 
         if (upgraded.upgradedFromLegacyKdf || needsCloudPush) {
-          const envelopeToPush = upgraded.upgradedFromLegacyKdf
-            ? upgraded.upgradedEnvelope
-            : await encryptVaultWithPassphrase(
-                upgraded.payload,
-                fallbackPassphrase,
-                upgraded.saltB64,
-                {
-                  scheme: "passphrase-argon2id-hkdf-aes256gcm",
-                  kdfParams: upgraded.kdfParams,
-                  enforceMinLength: false,
-                }
-              );
+          const nextTs = Math.max(
+            Date.now(),
+            (activeRec.updatedAt || 0) + 1,
+            (finalPayload.updatedAt || 0) + 1
+          );
+          finalPayload = { ...finalPayload, updatedAt: nextTs };
+          const envelopeToPush = await encryptVaultWithPassphrase(
+            finalPayload,
+            fallbackPassphrase,
+            upgraded.saltB64,
+            {
+              scheme: "passphrase-argon2id-hkdf-aes256gcm",
+              kdfParams: upgraded.kdfParams,
+              enforceMinLength: false,
+              vaultId: activeRec.vaultId,
+            }
+          );
           const pushed = await pushEncryptedVaultToCloud({
             vaultId: activeRec.vaultId,
-            seedFingerprint: computeSeedFingerprint(upgraded.payload.mnemonic),
+            seedFingerprint: computeSeedFingerprint(finalPayload.mnemonic),
             authHash: upgraded.authHash,
             authToken: upgraded.authToken,
             ...(upgraded.previousAuthToken
               ? { previousAuthToken: upgraded.previousAuthToken }
               : {}),
             envelope: envelopeToPush,
-            updatedAt: Math.max(Date.now(), activeRec.updatedAt || upgraded.payload.updatedAt || 0),
+            updatedAt: nextTs,
+            ...(cloudRec?.updatedAt ? { expectedUpdatedAt: cloudRec.updatedAt } : {}),
           });
           cloudSynced = pushed.synced;
+          if (pushed.synced) serverUpdatedAt = nextTs;
         }
         onUnlocked({
           vaultId: activeRec.vaultId,
@@ -443,8 +465,9 @@ export const Onboarding: React.FC<OnboardingProps> = ({
             : {}),
           authToken: upgraded.authToken,
           authHash: upgraded.authHash,
-          payload: upgraded.payload,
+          payload: finalPayload,
           cloudSynced,
+          serverUpdatedAt,
         });
         return;
       }
@@ -491,6 +514,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({
         authHash,
         payload,
         cloudSynced: sync.synced,
+        serverUpdatedAt: sync.synced ? payload.updatedAt : 0,
       });
     } catch (err: any) {
       setError(err?.message || "Decryption failed. Check your passphrase.");
@@ -570,6 +594,12 @@ export const Onboarding: React.FC<OnboardingProps> = ({
           <div className="hp-alert">
             <strong>Email Verification Ready:</strong> Unlock your Honeypot with your Passkey to
             confirm and save your verified email address inside your encrypted vault.
+          </div>
+        )}
+
+        {staleSyncNotice && (
+          <div className="hp-alert">
+            <strong>Newer Vault Data Available:</strong> {staleSyncNotice}
           </div>
         )}
 
