@@ -29,6 +29,7 @@ import {
   generateSymKeyHex,
   generateX25519Keypair,
   parseWcUri,
+  type WcE2eKeySep,
   type WcE2eSuite,
 } from "../crypto/wcCrypto";
 import { fromBase64Url, toBase64Url } from "../crypto/passkey";
@@ -54,6 +55,7 @@ export interface WcSessionProposal {
   proposerPublicKey: string;
   /** Required 1,568-byte ML-KEM-1024 encapsulation key hex for hybrid PQ E2E handshake (`PQ-008`, `WALLET-016`). */
   proposerMlKemEk: string;
+  e2eKeySep?: WcE2eKeySep;
   proposer: WcPeerMeta;
   requiredChains: string[]; // e.g. ["eip155:1", "eip155:8453", "fortitude:4314"]
   methods: string[];
@@ -64,8 +66,11 @@ export interface WcSessionProposal {
 export interface WcActiveSession {
   sessionTopic: string;
   sessionKeyHex: string;
+  /** Domain-separated relay auth secret derived independently from AES-GCM key (`WALLET-005` / `hkdf-v4`). */
+  sessionAuthHex?: string;
   safetyCode: string;
   e2eSuite?: WcE2eSuite;
+  e2eKeySep?: WcE2eKeySep;
   peer: WcPeerMeta;
   chains: string[];
   methods: string[];
@@ -956,7 +961,8 @@ async function publishEncrypted(
   senderId: string,
   payload: unknown,
   relay: SelfHealingRelaySocket,
-  bc?: BroadcastChannel | null
+  bc?: BroadcastChannel | null,
+  authOverrideHex?: string
 ): Promise<void> {
   const id = generateCsprngId("msg", 12);
   const ts = Date.now();
@@ -965,7 +971,7 @@ async function publishEncrypted(
       ? { ...(payload as Record<string, unknown>), envId: id }
       : payload;
   const ciphertext = await e2eEncrypt(keyHex, boundPayload, wcAad(topic, senderId));
-  const auth = await deriveRelayAuthHex(keyHex);
+  const auth = authOverrideHex ?? (await deriveRelayAuthHex(keyHex));
   const env: RelayEnvelope = { id, topic, sender: senderId, ciphertext, ts };
 
   // 1. Instant cross-tab broadcast (same origin)
@@ -1085,6 +1091,10 @@ export class HoneypotWcWalletEngine {
   }
 
   private async getSessionAuth(session: WcActiveSession): Promise<string> {
+    if (session.sessionAuthHex) {
+      this.sessionAuths.set(session.sessionTopic, session.sessionAuthHex);
+      return session.sessionAuthHex;
+    }
     const cached = this.sessionAuths.get(session.sessionTopic);
     if (cached) return cached;
     const auth = await deriveRelayAuthHex(session.sessionKeyHex);
@@ -1192,12 +1202,15 @@ export class HoneypotWcWalletEngine {
               return;
             }
             const proposerMlKemEk = rawKemEk;
+            const e2eKeySep: WcE2eKeySep =
+              dec.e2eKeySep === "hkdf-v4" ? "hkdf-v4" : "legacy-pq-v3";
             const proposal: WcSessionProposal = {
               id: propId,
               pairingTopic: parsed.topic,
               pairingSymKey: parsed.symKey,
               proposerPublicKey: dec.proposerPublicKey,
               proposerMlKemEk,
+              e2eKeySep,
               proposer,
               requiredChains: Array.isArray(dec.requiredChains)
                 ? dec.requiredChains
@@ -1270,17 +1283,20 @@ export class HoneypotWcWalletEngine {
       throw new Error("Security block (PQ-008): missing valid ML-KEM-1024 proposerMlKemEk.");
     }
     const walletKp = generateX25519Keypair();
+    const keySep: WcE2eKeySep = proposal.e2eKeySep ?? "legacy-pq-v3";
     const hybrid = await deriveHybridSessionKeyAsWallet(
       walletKp.privateKeyHex,
       proposal.proposerPublicKey,
       proposal.proposerMlKemEk,
-      { pairingTopic: proposal.pairingTopic, proposalId: proposal.id }
+      { pairingTopic: proposal.pairingTopic, proposalId: proposal.id, keySep }
     );
     const sessionKeyHex = hybrid.sessionKeyHex;
     const sessionTopic = hybrid.sessionTopic;
+    const sessionAuthHex = hybrid.sessionAuthHex;
     const safetyCode = hybrid.safetyCode;
     const mlKemCiphertext = hybrid.mlKemCiphertextHex;
     const e2eSuite: WcE2eSuite = hybrid.e2eSuite;
+    const e2eKeySep: WcE2eKeySep = hybrid.e2eKeySep;
 
     const chainsFromAccounts = Array.from(
       new Set(
@@ -1304,8 +1320,10 @@ export class HoneypotWcWalletEngine {
     const session: WcActiveSession = {
       sessionTopic,
       sessionKeyHex,
+      sessionAuthHex,
       safetyCode,
       e2eSuite,
+      e2eKeySep,
       peer: proposal.proposer,
       chains,
       methods,
@@ -1335,6 +1353,7 @@ export class HoneypotWcWalletEngine {
         responderPublicKey: walletKp.publicKeyHex,
         mlKemCiphertext,
         e2eSuite,
+        ...(e2eKeySep === "hkdf-v4" ? { e2eKeySep: "hkdf-v4" } : {}),
         accounts,
         chains,
         methods,
@@ -1377,6 +1396,7 @@ export class HoneypotWcWalletEngine {
   ): Promise<void> {
     const session = this.sessions.get(req.sessionTopic);
     if (!session) throw new Error("WalletConnect session no longer active");
+    const sessionAuth = await this.getSessionAuth(session);
     await publishEncrypted(
       session.sessionTopic,
       session.sessionKeyHex,
@@ -1388,20 +1408,23 @@ export class HoneypotWcWalletEngine {
         ts: Date.now(),
       },
       this.relay,
-      this.bc
+      this.bc,
+      sessionAuth
     );
   }
 
   async disconnectSession(sessionTopic: string): Promise<void> {
     const session = this.sessions.get(sessionTopic);
     if (session) {
+      const sessionAuth = await this.getSessionAuth(session);
       await publishEncrypted(
         session.sessionTopic,
         session.sessionKeyHex,
         this.selfId,
         { type: "wc_session_delete", reason: "Disconnected by user", ts: Date.now() },
         this.relay,
-        this.bc
+        this.bc,
+        sessionAuth
       ).catch(() => {});
     }
     this.sessions.delete(sessionTopic);
@@ -1625,19 +1648,23 @@ export class HoneypotWcDappClient {
               this.relay.setCursor(pairingTopic, m.sk);
               void this.relay.ack(pairingTopic, pairingAuth, [m.sk]);
             }
+            const settleKeySep: WcE2eKeySep =
+              dec.e2eKeySep === "hkdf-v4" ? "hkdf-v4" : "legacy-pq-v3";
             const derived = await deriveHybridSessionKeyAsDapp(
               proposerKp.privateKeyHex,
               dec.responderPublicKey,
               proposerKem.secretKeyHex,
               dec.mlKemCiphertext,
               proposerKem.publicKeyHex,
-              { pairingTopic, proposalId }
+              { pairingTopic, proposalId, keySep: settleKeySep }
             );
             const activeSession: WcActiveSession = {
               sessionTopic: derived.sessionTopic,
               sessionKeyHex: derived.sessionKeyHex,
+              sessionAuthHex: derived.sessionAuthHex,
               safetyCode: derived.safetyCode,
               e2eSuite: derived.e2eSuite,
+              e2eKeySep: derived.e2eKeySep,
               peer: dec.walletMeta ?? {
                 name: "Honeypot",
                 description: "Honeypot Wallet",
@@ -1649,7 +1676,7 @@ export class HoneypotWcDappClient {
               connectedAt: Date.now(),
             };
             this.session = activeSession;
-            this.sessionAuth = await deriveRelayAuthHex(activeSession.sessionKeyHex);
+            this.sessionAuth = derived.sessionAuthHex;
             this.relay.subscribe(activeSession.sessionTopic, this.sessionAuth);
             finishResolve(activeSession);
           }
@@ -1691,6 +1718,7 @@ export class HoneypotWcDappClient {
           id: proposalId,
           proposerPublicKey: proposerKp.publicKeyHex,
           proposerMlKemEk: proposerKem.publicKeyHex,
+          e2eKeySep: "hkdf-v4",
           proposer: this.dappMeta,
           requiredChains,
           methods: [...DEFAULT_WC_METHODS],
@@ -1726,7 +1754,9 @@ export class HoneypotWcDappClient {
     if (!this.session) throw new Error("Not connected to Honeypot Wallet");
     const session = this.session;
     const sessionAuth =
-      this.sessionAuth ?? (this.sessionAuth = await deriveRelayAuthHex(session.sessionKeyHex));
+      this.sessionAuth ??
+      session.sessionAuthHex ??
+      (this.sessionAuth = await deriveRelayAuthHex(session.sessionKeyHex));
     const reqId = generateCsprngId("req", 12);
 
     let settled = false;
@@ -1811,7 +1841,8 @@ export class HoneypotWcDappClient {
           ts: Date.now(),
         },
         this.relay,
-        this.bc
+        this.bc,
+        sessionAuth
       );
 
       // Bring Wallet tab to front for user confirmation

@@ -665,3 +665,38 @@ test("WALLET-007 & FOUNDRY-004: ML-KEM-1024 badge, unused deriveSessionKeyHex re
   assert.ok(ciYml.includes("sha256sum web/dist/fort_zk.wasm"), "CI must verify web/dist/fort_zk.wasm SHA-256");
   assert.ok(ciYml.includes(actualSha), `CI must pin current fort_zk.wasm SHA-256 (${actualSha})`);
 });
+
+test("WALLET-005: Hybrid X25519+ML-KEM-1024 hkdf-v4 derives strictly separated enc, topic, and auth keys matching across wallet & dApp", async () => {
+  const walletKp = wcCrypto.generateX25519Keypair();
+  const dappKp = wcCrypto.generateX25519Keypair();
+  const dappKem = wcCrypto.generateMlKem1024Keypair();
+  const meta = { pairingTopic: "aa".repeat(32), proposalId: "prop_wallet005", keySep: "hkdf-v4" };
+
+  const asWallet = await wcCrypto.deriveHybridSessionKeyAsWallet(
+    walletKp.privateKeyHex,
+    dappKp.publicKeyHex,
+    dappKem.publicKeyHex,
+    meta
+  );
+  const asDapp = await wcCrypto.deriveHybridSessionKeyAsDapp(
+    dappKp.privateKeyHex,
+    walletKp.publicKeyHex,
+    dappKem.secretKeyHex,
+    asWallet.mlKemCiphertextHex,
+    dappKem.publicKeyHex,
+    meta
+  );
+
+  assert.equal(asWallet.e2eKeySep, "hkdf-v4");
+  assert.equal(asDapp.e2eKeySep, "hkdf-v4");
+  assert.equal(asWallet.sessionKeyHex, asDapp.sessionKeyHex);
+  assert.equal(asWallet.sessionTopic, asDapp.sessionTopic);
+  assert.equal(asWallet.sessionAuthHex, asDapp.sessionAuthHex);
+  assert.equal(asWallet.safetyCode, asDapp.safetyCode);
+  assert.notEqual(asWallet.sessionKeyHex, asWallet.sessionTopic);
+  assert.notEqual(asWallet.sessionKeyHex, asWallet.sessionAuthHex);
+  assert.notEqual(asWallet.sessionTopic, asWallet.sessionAuthHex);
+  // Topic must NOT be raw SHA-256(encKey) and auth must NOT derive from encKey
+  assert.notEqual(asWallet.sessionTopic, wcCrypto.deriveTopicFromKeyHex(asWallet.sessionKeyHex));
+  assert.notEqual(asWallet.sessionAuthHex, await wcCrypto.deriveRelayAuthHex(asWallet.sessionKeyHex));
+});

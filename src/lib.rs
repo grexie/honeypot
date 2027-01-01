@@ -6601,7 +6601,9 @@ mod tests {
         assert!(mcp::SKILL_MD.contains("honeypot:wc:relay-auth:v1"));
         assert!(mcp::SKILL_MD.contains("HKDF-SHA256"));
         assert!(mcp::SKILL_MD.contains("base64url([0x01] || iv[12]"));
+        assert!(mcp::SKILL_MD.contains("honeypot:wc:e2e:pq-v4:{enc,topic,auth}"));
         assert!(mcp::SKILL_MD.contains("honeypot:wc:e2e:pq-v3"));
+        assert!(!mcp::SKILL_MD.contains("legacy X25519"));
         assert!(mcp::SKILL_MD.contains("ML-KEM-1024"));
         assert!(mcp::SKILL_MD.contains("1,813"));
         assert!(mcp::SKILL_MD.contains("forts3:"));

@@ -5,8 +5,8 @@
  * - Pairing URI: `wc:<topic>@2?relay-protocol=irn&symKey=<64-hex>&relay-data=honeypot`
  * - Topic is SHA-256(symKey) (32-byte hex), so the relay only sees opaque topics + ciphertexts.
  * - During session handshake, dApp and Wallet exchange ephemeral X25519 + ML-KEM-1024 keys inside
- *   the symKey-encrypted proposal/settlement, deriving a transcript-bound post-quantum hybrid
- *   session key (`honeypot:wc:e2e:pq-v3`) and a human-verifiable E2E safety fingerprint badge.
+ *   the symKey-encrypted proposal/settlement, deriving transcript-bound, domain-separated post-quantum
+ *   hybrid session keys (`honeypot:wc:e2e:pq-v4:{enc,topic,auth}`) and a human-verifiable E2E safety badge.
  */
 
 import { x25519 } from "@noble/curves/ed25519";
@@ -19,6 +19,7 @@ const te = new TextEncoder();
 const td = new TextDecoder();
 
 export type WcE2eSuite = "x25519-mlkem1024";
+export type WcE2eKeySep = "hkdf-v4" | "legacy-pq-v3";
 
 export interface WcHandshakeTranscript {
   pairingTopic?: string;
@@ -109,9 +110,9 @@ export function generateX25519Keypair(): X25519Keypair {
   }
 }
 
-function buildTranscriptSalt(t: WcHandshakeTranscript): Uint8Array {
+function buildTranscriptSalt(t: WcHandshakeTranscript, keySep: WcE2eKeySep = "hkdf-v4"): Uint8Array {
   const canonical = [
-    "honeypot:wc:e2e:pq-v3-salt:v1",
+    keySep === "hkdf-v4" ? "honeypot:wc:e2e:pq-v4-salt:v1" : "honeypot:wc:e2e:pq-v3-salt:v1",
     (t.pairingTopic ?? "").trim().toLowerCase(),
     (t.proposalId ?? "").trim(),
     t.proposerX25519PubHex.trim().replace(/^0x/i, "").toLowerCase(),
@@ -122,23 +123,110 @@ function buildTranscriptSalt(t: WcHandshakeTranscript): Uint8Array {
   return sha256(te.encode(canonical));
 }
 
+async function deriveSeparatedSessionMaterial(
+  combinedIkm: Uint8Array,
+  salt: Uint8Array,
+  keySep: WcE2eKeySep
+): Promise<{ sessionKeyHex: string; sessionTopic: string; sessionAuthHex: string }> {
+  const hkdfKey = await crypto.subtle.importKey(
+    "raw",
+    combinedIkm as BufferSource,
+    "HKDF",
+    false,
+    ["deriveBits"]
+  );
+  if (keySep === "hkdf-v4") {
+    let encBytes: Uint8Array | null = null;
+    let topicBytes: Uint8Array | null = null;
+    let authBytes: Uint8Array | null = null;
+    try {
+      const [encBits, topicBits, authBits] = await Promise.all([
+        crypto.subtle.deriveBits(
+          {
+            name: "HKDF",
+            hash: "SHA-256",
+            salt: salt as BufferSource,
+            info: te.encode("honeypot:wc:e2e:pq-v4:enc"),
+          },
+          hkdfKey,
+          256
+        ),
+        crypto.subtle.deriveBits(
+          {
+            name: "HKDF",
+            hash: "SHA-256",
+            salt: salt as BufferSource,
+            info: te.encode("honeypot:wc:e2e:pq-v4:topic"),
+          },
+          hkdfKey,
+          256
+        ),
+        crypto.subtle.deriveBits(
+          {
+            name: "HKDF",
+            hash: "SHA-256",
+            salt: salt as BufferSource,
+            info: te.encode("honeypot:wc:e2e:pq-v4:auth"),
+          },
+          hkdfKey,
+          256
+        ),
+      ]);
+      encBytes = new Uint8Array(encBits);
+      topicBytes = new Uint8Array(topicBits);
+      authBytes = new Uint8Array(authBits);
+      return {
+        sessionKeyHex: bytesToHex(encBytes),
+        sessionTopic: bytesToHex(topicBytes),
+        sessionAuthHex: bytesToHex(authBytes),
+      };
+    } finally {
+      if (encBytes) encBytes.fill(0);
+      if (topicBytes) topicBytes.fill(0);
+      if (authBytes) authBytes.fill(0);
+    }
+  }
+  let sessionKey: Uint8Array | null = null;
+  try {
+    const bits = await crypto.subtle.deriveBits(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: salt as BufferSource,
+        info: te.encode("honeypot:wc:e2e:pq-v3"),
+      },
+      hkdfKey,
+      256
+    );
+    sessionKey = new Uint8Array(bits);
+    const sessionKeyHex = bytesToHex(sessionKey);
+    const sessionTopic = bytesToHex(sha256(sessionKey));
+    const sessionAuthHex = await deriveRelayAuthHex(sessionKeyHex);
+    return { sessionKeyHex, sessionTopic, sessionAuthHex };
+  } finally {
+    if (sessionKey) sessionKey.fill(0);
+  }
+}
+
 /**
- * Post-quantum Hybrid X25519 + ML-KEM-1024 WalletConnect session key derivation (Wallet responder side — `PQ-008`, `WALLET-016`).
+ * Post-quantum Hybrid X25519 + ML-KEM-1024 WalletConnect session key derivation (Wallet responder side — `PQ-008`, `WALLET-005`, `WALLET-016`).
  * Combines X25519 ECDH shared secret with ML-KEM-1024 encapsulation against the dApp's `proposerMlKemEk`,
- * binding full handshake transcript keys into the HKDF salt:
- *   `sessionKey = HKDF-SHA256(ikm = x25519Shared || mlKemShared, salt = SHA256(transcript), info = "honeypot:wc:e2e:pq-v3", 32)`
+ * binding full handshake transcript keys into the HKDF salt and deriving strictly separated keys for
+ * AES-GCM encryption, public relay topic, and relay authentication (`hkdf-v4`).
  */
 export async function deriveHybridSessionKeyAsWallet(
   myX25519PrivateKeyHex: string,
   peerX25519PublicKeyHex: string,
   peerMlKemEkHex: string,
-  transcriptMeta?: { pairingTopic?: string; proposalId?: string }
+  transcriptMeta?: { pairingTopic?: string; proposalId?: string; keySep?: WcE2eKeySep }
 ): Promise<{
   sessionKeyHex: string;
   sessionTopic: string;
+  sessionAuthHex: string;
   safetyCode: string;
   mlKemCiphertextHex: string;
   e2eSuite: WcE2eSuite;
+  e2eKeySep: WcE2eKeySep;
 }> {
   if (!/^[0-9a-fA-F]{64}$/.test(peerX25519PublicKeyHex)) {
     throw new Error("Invalid peer X25519 public key (expected 64 hex characters)");
@@ -147,13 +235,13 @@ export async function deriveHybridSessionKeyAsWallet(
   if (cleanEk.length !== 1568 * 2 || !/^[0-9a-fA-F]+$/.test(cleanEk)) {
     throw new Error("Invalid peer ML-KEM-1024 encapsulation key (expected 1568 bytes hex)");
   }
+  const keySep: WcE2eKeySep = transcriptMeta?.keySep ?? "hkdf-v4";
   const privBytes = hexToBytes(myX25519PrivateKeyHex);
   const peerPubBytes = hexToBytes(peerX25519PublicKeyHex);
   const ekBytes = hexToBytes(cleanEk);
   let xShared: Uint8Array | null = null;
   let kemShared: Uint8Array | null = null;
   let combinedIkm: Uint8Array | null = null;
-  let sessionKey: Uint8Array | null = null;
   try {
     const myPubHex = bytesToHex(x25519.getPublicKey(privBytes));
     xShared = x25519.getSharedSecret(privBytes, peerPubBytes);
@@ -169,55 +257,44 @@ export async function deriveHybridSessionKeyAsWallet(
     combinedIkm.set(xShared, 0);
     combinedIkm.set(kemShared, xShared.length);
 
-    const salt = buildTranscriptSalt({
-      pairingTopic: transcriptMeta?.pairingTopic,
-      proposalId: transcriptMeta?.proposalId,
-      proposerX25519PubHex: peerX25519PublicKeyHex,
-      proposerMlKemEkHex: cleanEk,
-      responderX25519PubHex: myPubHex,
-      mlKemCiphertextHex,
-    });
-
-    const hkdfKey = await crypto.subtle.importKey(
-      "raw",
-      combinedIkm as BufferSource,
-      "HKDF",
-      false,
-      ["deriveBits"]
-    );
-    const bits = await crypto.subtle.deriveBits(
+    const salt = buildTranscriptSalt(
       {
-        name: "HKDF",
-        hash: "SHA-256",
-        salt: salt as BufferSource,
-        info: te.encode("honeypot:wc:e2e:pq-v3"),
+        pairingTopic: transcriptMeta?.pairingTopic,
+        proposalId: transcriptMeta?.proposalId,
+        proposerX25519PubHex: peerX25519PublicKeyHex,
+        proposerMlKemEkHex: cleanEk,
+        responderX25519PubHex: myPubHex,
+        mlKemCiphertextHex,
       },
-      hkdfKey,
-      256
+      keySep
     );
-    sessionKey = new Uint8Array(bits);
-    const sessionKeyHex = bytesToHex(sessionKey);
-    const sessionTopic = bytesToHex(sha256(sessionKey));
+
+    const { sessionKeyHex, sessionTopic, sessionAuthHex } = await deriveSeparatedSessionMaterial(
+      combinedIkm,
+      salt,
+      keySep
+    );
     const safetyDigest = bytesToHex(sha256(te.encode(`safety:${sessionTopic}`)));
     const safetyCode = `${safetyDigest.slice(0, 4)}-${safetyDigest.slice(4, 8)}`.toUpperCase();
     return {
       sessionKeyHex,
       sessionTopic,
+      sessionAuthHex,
       safetyCode,
       mlKemCiphertextHex,
       e2eSuite: "x25519-mlkem1024",
+      e2eKeySep: keySep,
     };
   } finally {
     privBytes.fill(0);
     if (xShared) xShared.fill(0);
     if (kemShared) kemShared.fill(0);
     if (combinedIkm) combinedIkm.fill(0);
-    if (sessionKey) sessionKey.fill(0);
   }
 }
 
 /**
- * Post-quantum Hybrid X25519 + ML-KEM-1024 WalletConnect session key derivation (dApp proposer side — `PQ-008`, `WALLET-016`).
+ * Post-quantum Hybrid X25519 + ML-KEM-1024 WalletConnect session key derivation (dApp proposer side — `PQ-008`, `WALLET-005`, `WALLET-016`).
  */
 export async function deriveHybridSessionKeyAsDapp(
   myX25519PrivateKeyHex: string,
@@ -225,12 +302,14 @@ export async function deriveHybridSessionKeyAsDapp(
   myMlKemSecretKeyHex: string,
   mlKemCiphertextHex: string,
   myMlKemEkHex = "",
-  transcriptMeta?: { pairingTopic?: string; proposalId?: string }
+  transcriptMeta?: { pairingTopic?: string; proposalId?: string; keySep?: WcE2eKeySep }
 ): Promise<{
   sessionKeyHex: string;
   sessionTopic: string;
+  sessionAuthHex: string;
   safetyCode: string;
   e2eSuite: WcE2eSuite;
+  e2eKeySep: WcE2eKeySep;
 }> {
   if (!/^[0-9a-fA-F]{64}$/.test(peerX25519PublicKeyHex)) {
     throw new Error("Invalid peer X25519 public key (expected 64 hex characters)");
@@ -239,6 +318,7 @@ export async function deriveHybridSessionKeyAsDapp(
   if (cleanCt.length !== 1568 * 2 || !/^[0-9a-fA-F]+$/.test(cleanCt)) {
     throw new Error("Invalid ML-KEM-1024 ciphertext (expected 1568 bytes hex)");
   }
+  const keySep: WcE2eKeySep = transcriptMeta?.keySep ?? "hkdf-v4";
   const privBytes = hexToBytes(myX25519PrivateKeyHex);
   const peerPubBytes = hexToBytes(peerX25519PublicKeyHex);
   const dkBytes = hexToBytes(myMlKemSecretKeyHex);
@@ -246,7 +326,6 @@ export async function deriveHybridSessionKeyAsDapp(
   let xShared: Uint8Array | null = null;
   let kemShared: Uint8Array | null = null;
   let combinedIkm: Uint8Array | null = null;
-  let sessionKey: Uint8Array | null = null;
   try {
     const myPubHex = bytesToHex(x25519.getPublicKey(privBytes));
     xShared = x25519.getSharedSecret(privBytes, peerPubBytes);
@@ -260,42 +339,32 @@ export async function deriveHybridSessionKeyAsDapp(
     combinedIkm.set(xShared, 0);
     combinedIkm.set(kemShared, xShared.length);
 
-    const salt = buildTranscriptSalt({
-      pairingTopic: transcriptMeta?.pairingTopic,
-      proposalId: transcriptMeta?.proposalId,
-      proposerX25519PubHex: myPubHex,
-      proposerMlKemEkHex: myMlKemEkHex,
-      responderX25519PubHex: peerX25519PublicKeyHex,
-      mlKemCiphertextHex: cleanCt,
-    });
-
-    const hkdfKey = await crypto.subtle.importKey(
-      "raw",
-      combinedIkm as BufferSource,
-      "HKDF",
-      false,
-      ["deriveBits"]
-    );
-    const bits = await crypto.subtle.deriveBits(
+    const salt = buildTranscriptSalt(
       {
-        name: "HKDF",
-        hash: "SHA-256",
-        salt: salt as BufferSource,
-        info: te.encode("honeypot:wc:e2e:pq-v3"),
+        pairingTopic: transcriptMeta?.pairingTopic,
+        proposalId: transcriptMeta?.proposalId,
+        proposerX25519PubHex: myPubHex,
+        proposerMlKemEkHex: myMlKemEkHex,
+        responderX25519PubHex: peerX25519PublicKeyHex,
+        mlKemCiphertextHex: cleanCt,
       },
-      hkdfKey,
-      256
+      keySep
     );
-    sessionKey = new Uint8Array(bits);
-    const sessionKeyHex = bytesToHex(sessionKey);
-    const sessionTopic = bytesToHex(sha256(sessionKey));
+
+    const { sessionKeyHex, sessionTopic, sessionAuthHex } = await deriveSeparatedSessionMaterial(
+      combinedIkm,
+      salt,
+      keySep
+    );
     const safetyDigest = bytesToHex(sha256(te.encode(`safety:${sessionTopic}`)));
     const safetyCode = `${safetyDigest.slice(0, 4)}-${safetyDigest.slice(4, 8)}`.toUpperCase();
     return {
       sessionKeyHex,
       sessionTopic,
+      sessionAuthHex,
       safetyCode,
       e2eSuite: "x25519-mlkem1024",
+      e2eKeySep: keySep,
     };
   } finally {
     privBytes.fill(0);
@@ -303,7 +372,6 @@ export async function deriveHybridSessionKeyAsDapp(
     if (xShared) xShared.fill(0);
     if (kemShared) kemShared.fill(0);
     if (combinedIkm) combinedIkm.fill(0);
-    if (sessionKey) sessionKey.fill(0);
   }
 }
 
