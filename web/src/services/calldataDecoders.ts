@@ -213,7 +213,9 @@ export interface DecodedFrc20Call {
 
 export function decodeFrc20Calldata(raw: unknown): DecodedFrc20Call | null {
   let bytes: Uint8Array | null = null;
-  if (Array.isArray(raw)) {
+  if (raw instanceof Uint8Array) {
+    bytes = raw;
+  } else if (Array.isArray(raw)) {
     if (!raw.every((b) => typeof b === "number" && Number.isInteger(b) && b >= 0 && b <= 255)) {
       return null;
     }

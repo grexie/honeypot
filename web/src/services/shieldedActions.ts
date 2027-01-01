@@ -40,6 +40,49 @@ import type { FortDerivedSlotSpec, FortPayoutSlotSpec } from "./wcGuard";
 export type SavedClaimEntry = NonNullable<VaultPayload["savedClaims"]>[number];
 export type PendingVaultExitEntry = NonNullable<VaultPayload["pendingVaultExits"]>[number];
 
+export interface SavedClaimBindingKey {
+  contractAddress: string;
+  chainId: number;
+  genesisHash?: string | null;
+  sessionTopic?: string | null;
+  claimCommitmentHex: string;
+}
+
+/**
+ * WALLET-002: Canonical 5-tuple claim binding key strictly scoping all saved-claim lookups
+ * and updates to `(contract, chainId, genesisHash, sessionTopic, claimCommitment)`.
+ */
+export function savedClaimBindingKey(key: SavedClaimBindingKey): string {
+  const contract = key.contractAddress.trim().toLowerCase();
+  const chainId = Number(key.chainId) || 0;
+  const genesis = (key.genesisHash ?? "").trim().replace(/^0x/i, "").toLowerCase();
+  const topic = (key.sessionTopic ?? "").trim();
+  const commitment = key.claimCommitmentHex.trim().replace(/^0x/i, "").toLowerCase();
+  return `${contract}|${chainId}|${genesis}|${topic}|${commitment}`;
+}
+
+/**
+ * WALLET-002: Strict lookup for persisted claims bound to
+ * `(contract, chainId, genesisHash, sessionTopic, claimCommitment)`.
+ */
+export function findSavedClaimStrict(
+  claims: readonly SavedClaimEntry[] | undefined,
+  key: SavedClaimBindingKey
+): SavedClaimEntry | undefined {
+  if (!claims?.length) return undefined;
+  const expected = savedClaimBindingKey(key);
+  return claims.find(
+    (c) =>
+      savedClaimBindingKey({
+        contractAddress: c.contractAddress,
+        chainId: c.chainId,
+        genesisHash: c.genesisHash,
+        sessionTopic: c.sessionTopic,
+        claimCommitmentHex: c.claimCommitmentHex,
+      }) === expected
+  );
+}
+
 export interface ScopedTagSlotSpec {
   byte_offset: number;
   contract_address: string;
@@ -66,6 +109,10 @@ export async function patchCalldataWithSlots(args: {
   accountId: string;
   rawPayload: Uint8Array;
   origin?: string | null;
+  /** Originating WalletConnect sessionTopic (`WALLET-002`) so two sessions spoofing `peer.url` never collide on claim slots. */
+  sessionTopic?: string | null;
+  /** Verified 32-byte genesisHash hex for strict claim persistence binding (`WALLET-002`). */
+  genesisHash?: string | null;
   /** Default source contract/pool (`fromContract`) persisted on `derived_slots` claims when not supplied per-slot (`R5-7`: call target / permit spender). */
   defaultFromContract?: string | null;
   scopedTagSlots?: ScopedTagSlotSpec[];
@@ -84,6 +131,10 @@ export async function patchCalldataWithSlots(args: {
   const savedClaimsToPersist: SavedClaimEntry[] = [];
   const payouts: PatchedPayoutSummary[] = [];
   const minOffset = args.minOffset ?? 4;
+  const resolvedSessionTopic = args.sessionTopic?.trim() || undefined;
+  const resolvedGenesisHash =
+    (args.genesisHash || args.network.genesisHash || "").trim().replace(/^0x/i, "").toLowerCase() ||
+    undefined;
 
   await ensureFortZkReady();
 
@@ -111,6 +162,7 @@ export async function patchCalldataWithSlots(args: {
           contractAddress: slot.claim.contract_address,
           claimLabel: slot.claim.claim_label,
           origin: args.origin,
+          sessionTopic: resolvedSessionTopic,
           claimNonceHex: slot.claim.claim_nonce_hex,
         });
         const slotFrom = slot.claim.from_contract?.trim() || "";
@@ -131,11 +183,13 @@ export async function patchCalldataWithSlots(args: {
         savedClaimsToPersist.push({
           id: `claim_${args.network.chainId}_${computed.claimCommitmentHex.slice(0, 16)}`,
           chainId: args.network.chainId,
+          ...(resolvedGenesisHash ? { genesisHash: resolvedGenesisHash } : {}),
           accountId: args.accountId,
           contractAddress: slot.claim.contract_address,
           ...(resolvedFromContract ? { fromContract: resolvedFromContract } : {}),
           kind: "vault",
           ...(args.origin ? { origin: args.origin } : {}),
+          ...(resolvedSessionTopic ? { sessionTopic: resolvedSessionTopic } : {}),
           claimLabel: computed.claimLabel,
           scopedLabel: computed.scopedLabel,
           domainSepHex: computed.domainSepHex,
@@ -345,6 +399,8 @@ export async function executeResumableVaultRedeemClaim(args: {
   fromPool?: string;
   claimLabel: string;
   origin?: string | null;
+  /** Originating WalletConnect sessionTopic bound to this claim (`WALLET-002`). */
+  sessionTopic?: string | null;
   /** Internal-only opt-in for redeeming pre-scoped saved claims from the encrypted vault (`WALLET-005` B2). */
   allowInternalPreScoped?: boolean;
   claimNonceHex?: string;
@@ -353,7 +409,11 @@ export async function executeResumableVaultRedeemClaim(args: {
   existingExit?: PendingVaultExitEntry;
   onStatus?: (msg: string) => void;
   onPersistExit: (entry: PendingVaultExitEntry) => Promise<void>;
-  onMarkClaimRedeemed?: (claimCommitmentHex: string, txHash: string) => Promise<void>;
+  onMarkClaimRedeemed?: (
+    claimCommitmentHex: string,
+    txHash: string,
+    binding?: SavedClaimBindingKey
+  ) => Promise<void>;
 }): Promise<{
   tx_hashes: string[];
   asset: string;
@@ -362,6 +422,9 @@ export async function executeResumableVaultRedeemClaim(args: {
 }> {
   await ensureFortZkReady();
   const gasLimit = Math.min(10_000_000, Math.max(100_000, args.gasLimit ?? 6_000_000));
+  const normalizedGenesis = args.genesisHash.trim().replace(/^0x/i, "").toLowerCase();
+  const effectiveSessionTopic =
+    args.existingExit?.sessionTopic?.trim() || args.sessionTopic?.trim() || undefined;
   const scopedLabel =
     args.existingExit?.scopedLabel ||
     namespaceClaimLabel(args.claimLabel, args.origin, {
@@ -387,13 +450,22 @@ export async function executeResumableVaultRedeemClaim(args: {
     ? {
         ...args.existingExit,
         ...(args.fromPool && !args.existingExit.fromPool ? { fromPool: args.fromPool } : {}),
+        ...(normalizedGenesis && !args.existingExit.genesisHash
+          ? { genesisHash: normalizedGenesis }
+          : {}),
+        ...(effectiveSessionTopic && !args.existingExit.sessionTopic
+          ? { sessionTopic: effectiveSessionTopic }
+          : {}),
       }
     : {
         id: `exit_${args.chainId}_${Date.now().toString(36)}`,
         chainId: args.chainId,
+        ...(normalizedGenesis ? { genesisHash: normalizedGenesis } : {}),
         accountId: args.accountId,
         vaultAddress: args.vaultAddress,
         ...(args.fromPool ? { fromPool: args.fromPool } : {}),
+        ...(args.origin ? { origin: args.origin } : {}),
+        ...(effectiveSessionTopic ? { sessionTopic: effectiveSessionTopic } : {}),
         claimLabel: args.claimLabel.trim(),
         scopedLabel,
         claimCommitmentHex: "",
@@ -417,6 +489,7 @@ export async function executeResumableVaultRedeemClaim(args: {
       vaultAddress: args.vaultAddress,
       fromPool: state.fromPool || args.fromPool || "",
       claimLabel: args.claimSecretHex ? undefined : state.scopedLabel,
+      sessionTopic: effectiveSessionTopic,
       allowInternalPreScoped: true,
       claimSecretHex: args.claimSecretHex,
       claimNonceHex: state.claimNonceHex || undefined,
@@ -440,7 +513,13 @@ export async function executeResumableVaultRedeemClaim(args: {
       updatedAt: Date.now(),
     };
     await args.onPersistExit(state);
-    await args.onMarkClaimRedeemed?.(built.claimCommitmentHex, sub.tx_hash);
+    await args.onMarkClaimRedeemed?.(built.claimCommitmentHex, sub.tx_hash, {
+      contractAddress: args.vaultAddress,
+      chainId: args.chainId,
+      genesisHash: normalizedGenesis,
+      sessionTopic: effectiveSessionTopic,
+      claimCommitmentHex: built.claimCommitmentHex,
+    });
 
     args.onStatus?.("Step 1/3: Waiting for finality confirmation...");
     await waitForFortitudeTxReceipt(args.network, sub.tx_hash, 60_000, 2_000);

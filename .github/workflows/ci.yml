@@ -57,6 +57,54 @@ jobs:
           npm test
           npm run build
 
+      - name: Verify fort_zk.wasm SHA-256 integrity (FOUNDRY-004)
+        working-directory: honeypot
+        run: |
+          EXPECTED_SHA="c3e8e5c0ae340cf99ea366555541f94696f9d63b49a30450edbe1288ef3e394b"
+          PUBLIC_SHA="$(sha256sum web/public/fort_zk.wasm | awk '{print $1}')"
+          DIST_SHA="$(sha256sum web/dist/fort_zk.wasm | awk '{print $1}')"
+          if [ "$PUBLIC_SHA" != "$EXPECTED_SHA" ]; then
+            echo "ERROR: web/public/fort_zk.wasm SHA-256 mismatch: expected $EXPECTED_SHA, got $PUBLIC_SHA" >&2
+            exit 1
+          fi
+          if [ "$DIST_SHA" != "$EXPECTED_SHA" ]; then
+            echo "ERROR: web/dist/fort_zk.wasm SHA-256 mismatch: expected $EXPECTED_SHA, got $DIST_SHA" >&2
+            exit 1
+          fi
+          BUILD_SH_SHA="$(sed -n 's/^EXPECTED_ZK_SHA="\([0-9a-f]\{64\}\)".*/\1/p' build.sh)"
+          if [ "$BUILD_SH_SHA" != "$EXPECTED_SHA" ]; then
+            echo "ERROR: build.sh EXPECTED_ZK_SHA ($BUILD_SH_SHA) != pinned CI hash ($EXPECTED_SHA)" >&2
+            exit 1
+          fi
+          if [ -f ../fort/release.json ]; then
+            RELEASE_SHA="$(node -e 'const r = JSON.parse(require("fs").readFileSync("../fort/release.json","utf8")); console.log(r.fort_zk_wasm_sha256 || "");')"
+            if [ "$RELEASE_SHA" != "$EXPECTED_SHA" ]; then
+              echo "ERROR: ../fort/release.json fort_zk_wasm_sha256 ($RELEASE_SHA) != pinned CI hash ($EXPECTED_SHA)" >&2
+              exit 1
+            fi
+          fi
+          echo "Verified fort_zk.wasm SHA-256 ($EXPECTED_SHA)"
+
+      - name: Verify zero third-origin scripts in built index.html (WALLET-001)
+        working-directory: honeypot
+        run: |
+          node -e '
+            const fs = require("fs");
+            const html = fs.readFileSync("web/dist/index.html", "utf8");
+            if (/<script\b[^>]*\bsrc\s*=\s*["\x27](?:https?:)?\/\//i.test(html)) {
+              console.error("ERROR: web/dist/index.html contains forbidden external <script src=\"http...\"> tag!");
+              process.exit(1);
+            }
+            const libRs = fs.readFileSync("src/lib.rs", "utf8");
+            const m = libRs.match(/pub\(crate\)\s+const\s+DEFAULT_CSP:\s*&str\s*=\s*"([^"]+)"/);
+            const sm = m && m[1].match(/script-src\s+([^;]+);/);
+            if (!sm || sm[1].trim() !== "\x27self\x27 \x27wasm-unsafe-eval\x27") {
+              console.error("ERROR: DEFAULT_CSP script-src must be strictly \x27self\x27 \x27wasm-unsafe-eval\x27!");
+              process.exit(1);
+            }
+            console.log("Verified zero third-origin scripts in web/dist/index.html and strict DEFAULT_CSP script-src");
+          '
+
       - name: Run Rust host tests and check wasm32-wasip2 release target
         working-directory: honeypot
         run: |

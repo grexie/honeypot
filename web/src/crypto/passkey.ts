@@ -154,6 +154,7 @@ export interface VaultPayload {
   savedClaims?: {
     id: string;
     chainId: number;
+    genesisHash?: string;
     accountId: string;
     contractAddress: string;
     /** FortSwap v0.8.7 sender contract/pool that opened the claim (`fromPool` for Vault, `fromContract` for FRC-34 escrow). */
@@ -173,10 +174,13 @@ export interface VaultPayload {
   pendingVaultExits?: {
     id: string;
     chainId: number;
+    genesisHash?: string;
     accountId: string;
     vaultAddress: string;
     /** FortSwap v0.8.7 pool/router address that opened the Vault claim (`fromPool`). */
     fromPool?: string;
+    origin?: string;
+    sessionTopic?: string;
     claimLabel: string;
     scopedLabel: string;
     claimCommitmentHex: string;
@@ -1346,14 +1350,18 @@ export async function confirmPasskeyAction(
  * - Locked session -> throws.
  * - Passkey vault (`credentialId` present) -> enforces `confirmPasskeyAction`.
  * - Non-passkey vault (`credentialId` absent) -> NEVER returns early; enforces passphrase re-verification
- *   via `requestPassphraseReauth` and throws if no passphrase verifier is present.
+ *   via `requestPassphraseReauth` for active OR resumed passphrase sessions (`WALLET-006`), and fails
+ *   closed if neither a bound passkey nor any passphrase vault verifier/binding is present.
  */
 export async function authorizeDestructiveActionWithSession(params: {
   actionLabel: string;
   session: {
+    vaultId?: string;
     credentialId?: string;
     prfSecret?: Uint8Array;
     passphrase?: string;
+    passphraseScheme?: EncryptedVaultEnvelope["scheme"];
+    authHash?: string;
     payload?: { revealPassphrase?: VaultPayload["revealPassphrase"] };
   } | null;
   confirmPasskey?: (credentialId: string, expectedPrfSecret?: Uint8Array) => Promise<void>;
@@ -1370,7 +1378,13 @@ export async function authorizeDestructiveActionWithSession(params: {
     );
     return;
   }
-  if (!cur.passphrase && !cur.payload?.revealPassphrase) {
+  const hasPassphraseBinding = Boolean(
+    cur.passphrase ||
+      cur.payload?.revealPassphrase ||
+      (cur.passphraseScheme && cur.passphraseScheme.startsWith("passphrase-")) ||
+      (cur.vaultId && cur.authHash)
+  );
+  if (!hasPassphraseBinding) {
     throw new Error(
       "Security block: cannot authorize destructive action without a bound passkey or vault passphrase."
     );

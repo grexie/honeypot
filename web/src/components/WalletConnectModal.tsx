@@ -199,7 +199,7 @@ export const WcProposalModal: React.FC<WcProposalModalProps> = ({
             Approve WalletConnect Session
           </div>
           <span className="hp-badge green">
-            <Lock size={11} /> {proposal.proposerMlKemEk ? "PQ X25519+ML-KEM-768" : "X25519 E2E"}
+            <Lock size={11} /> {proposal.proposerMlKemEk ? "PQ X25519+ML-KEM-1024" : "X25519 E2E"}
           </span>
         </div>
 

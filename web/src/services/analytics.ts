@@ -12,7 +12,7 @@ const REDACTED = "[redacted]";
 
 export const REPLAY_BLOCK_SELECTOR =
   '.ph-no-capture, [data-ph-no-capture], [data-pii], input[type="file"], canvas[data-qr], [data-qr]';
-export const REPLAY_MASK_TEXT_SELECTOR = ".ph-mask, [data-pii-text]";
+export const REPLAY_MASK_TEXT_SELECTOR = "*";
 
 const ALLOWED_QUERY_PARAMS = new Set([
   "utm_source",
@@ -418,7 +418,12 @@ export function buildPosthogInitOptions(cfg: PosthogRuntimeConfig): Partial<Post
     api_host: cfg.host,
     ...(cfg.uiHost ? { ui_host: cfg.uiHost } : {}),
     defaults: "2026-08-30",
+    // WALLET-001 / PRIVACY-001: Permanently disable session replay, external script loading,
+    // console log recording, and DOM autocapture on the self-custodial wallet origin.
     disable_session_recording: true,
+    disable_external_dependency_loading: true,
+    autocapture: false,
+    enable_recording_console_log: false,
     disable_surveys: true,
     capture_performance: { web_vitals: true },
     person_profiles: "identified_only",
@@ -428,14 +433,15 @@ export function buildPosthogInitOptions(cfg: PosthogRuntimeConfig): Partial<Post
     session_recording: {
       maskAllInputs: true,
       blockSelector: REPLAY_BLOCK_SELECTOR,
-      maskTextSelector: REPLAY_MASK_TEXT_SELECTOR,
+      maskTextSelector: "*",
+      recordConsoleLogs: false,
       recordHeaders: false,
       recordBody: false,
       recordCrossOriginIframes: false,
       maskCapturedNetworkRequestFn: sanitizeCapturedNetworkRequest,
       maskTextFn: (text: string) => redactSensitiveText(text),
       maskAttributeFn: (name: string, value: string) => sanitizeReplayAttribute(name, value),
-    },
+    } as PostHogConfig["session_recording"],
     before_send: sanitizeAnalyticsEvent,
   };
 }
@@ -456,95 +462,46 @@ export interface ReplayBridgeClient {
   get_session_replay_url?: (options?: { withTimestamp?: boolean }) => string;
 }
 
+/**
+ * WALLET-001 / PRIVACY-001: Session replay is permanently disabled on the self-custodial
+ * Honeypot wallet origin. `optInSessionReplay` is a strict no-op that NEVER invokes
+ * `startSessionRecording` or `enable_recording_console_log` and always returns `active: false`.
+ */
 export function createSupportReplayBridge(
-  isSupported: () => boolean,
+  _isSupported?: () => boolean,
   client: ReplayBridgeClient = posthog as unknown as ReplayBridgeClient
 ): GrexieSupportReplayBridge {
   return Object.freeze({
     optInSessionReplay(): GrexieSupportReplayResult {
-      if (!isSupported()) {
-        return {
-          supported: false,
-          active: false,
-          sessionId: null,
-          replayUrl: null,
-        };
-      }
-      try {
-        client.set_config?.({ enable_recording_console_log: true });
-        client.startSessionRecording?.({
-          sampling: true,
-          linked_flag: true,
-          url_trigger: true,
-          event_trigger: true,
-        });
-        const active = Boolean(client.sessionRecordingStarted?.());
-        const sessionId = client.get_session_id?.() ?? null;
-        const rawReplayUrl = client.get_session_replay_url?.() ?? null;
-        let replayUrl: string | null = rawReplayUrl;
-        if (rawReplayUrl) {
-          try {
-            const u = new URL(rawReplayUrl);
-            u.hash = "";
-            replayUrl = u.toString();
-          } catch {
-            replayUrl = null;
-          }
-        }
-        return { supported: true, active, sessionId, replayUrl };
-      } catch (err) {
-        console.error("[honeypot:analytics] optInSessionReplay failed", {
-          reason: err instanceof Error ? err.message : "unknown_error",
-        });
-        return {
-          supported: true,
-          active: false,
-          sessionId: null,
-          replayUrl: null,
-        };
-      }
-    },
-    optOutSessionReplay(): void {
-      if (!isSupported()) return;
       try {
         client.set_config?.({ enable_recording_console_log: false });
         client.stopSessionRecording?.();
-      } catch (err) {
-        console.error("[honeypot:analytics] optOutSessionReplay failed", {
-          reason: err instanceof Error ? err.message : "unknown_error",
-        });
+      } catch {
+        // ignore
+      }
+      return {
+        supported: false,
+        active: false,
+        sessionId: null,
+        replayUrl: null,
+      };
+    },
+    optOutSessionReplay(): void {
+      try {
+        client.set_config?.({ enable_recording_console_log: false });
+        client.stopSessionRecording?.();
+      } catch {
+        // ignore
       }
     },
     isSessionReplayActive(): boolean {
-      if (!isSupported()) return false;
-      try {
-        return Boolean(client.sessionRecordingStarted?.());
-      } catch {
-        return false;
-      }
+      return false;
     },
     getSessionId(): string | null {
-      if (!isSupported()) return null;
-      try {
-        return client.get_session_id?.() ?? null;
-      } catch {
-        return null;
-      }
+      return null;
     },
     getReplayUrl(): string | null {
-      if (!isSupported()) return null;
-      try {
-        const raw = client.get_session_replay_url?.({ withTimestamp: true }) ?? null;
-        if (raw && /^https:\/\//i.test(raw)) {
-          const u = new URL(raw);
-          u.hash = "";
-          return u.toString();
-        }
-        const sid = client.get_session_id?.() ?? null;
-        return sid ? `posthog-session:${sid}` : null;
-      } catch {
-        return null;
-      }
+      return null;
     },
   });
 }
@@ -553,34 +510,26 @@ export function installSupportReplayBridge(
   targetWindow: Pick<Window, "__grexieSupportReplay"> = typeof window !== "undefined"
     ? window
     : ({} as Window),
-  isSupported: () => boolean = () => analyticsInitialized,
+  _isSupported: () => boolean = () => false,
   client: ReplayBridgeClient = posthog as unknown as ReplayBridgeClient
 ): GrexieSupportReplayBridge {
-  const bridge = createSupportReplayBridge(isSupported, client);
+  const bridge = createSupportReplayBridge(() => false, client);
   try {
-    Object.defineProperty(targetWindow, "__grexieSupportReplay", {
-      value: bridge,
-      writable: false,
-      configurable: true,
-      enumerable: false,
-    });
+    delete (targetWindow as { __grexieSupportReplay?: GrexieSupportReplayBridge }).__grexieSupportReplay;
   } catch {
-    (targetWindow as any).__grexieSupportReplay = bridge;
+    // ignore
   }
   return bridge;
 }
 
 export function initPosthogAnalytics(): boolean {
-  if (typeof window !== "undefined" && window.location?.pathname?.startsWith("/oracle-bridge")) {
-    const win = window as unknown as {
-      grexieSupportConfig?: { visible?: boolean };
-      GrexieSupport?: { hide?: () => void };
-    };
-    win.grexieSupportConfig = Object.assign({}, win.grexieSupportConfig, { visible: false });
-    win.GrexieSupport?.hide?.();
-  }
-  if (typeof window !== "undefined" && !window.__grexieSupportReplay) {
-    installSupportReplayBridge(window, () => analyticsInitialized, posthog as unknown as ReplayBridgeClient);
+  if (typeof window !== "undefined") {
+    // WALLET-001 / PRIVACY-001: Ensure session replay bridge is never exposed on the wallet origin.
+    try {
+      delete (window as { __grexieSupportReplay?: GrexieSupportReplayBridge }).__grexieSupportReplay;
+    } catch {
+      // ignore
+    }
   }
   if (analyticsInitialized) return true;
   if (typeof window === "undefined" || typeof document === "undefined") return false;

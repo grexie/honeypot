@@ -495,9 +495,15 @@ const WC_SUB_TTL_MS: u64 = 30 * 60 * 1000; // 30-minute WS topic subscription TT
 const WC_SUB_REFRESH_THRESHOLD_MS: u64 = 25 * 60 * 1000; // Refresh TTL when <25m remaining
 const MAX_WC_MESSAGES_PER_TOPIC: usize = 64;
 const MAX_WC_SUBSCRIBERS_PER_TOPIC: usize = 16;
-const MAX_WC_TOPICS_PER_CONN: usize = 64;
+const MAX_WC_TOPICS_PER_CONN: usize = 32;
+const MAX_WC_TOPICS_PER_SUBSCRIBE_FRAME: usize = 16;
+const MAX_WS_FANOUT_BATCH: usize = 12;
+const MAX_WS_FANOUT_DURATION_MS: u64 = 2_000;
+const MAX_WS_PRUNE_OPS_PER_FRAME: usize = 16;
+const MAX_WS_SUBSCRIBE_PER_CONN_PER_MIN: u64 = 30;
+const MAX_WS_PING_PER_CONN_PER_MIN: u64 = 20;
 const MAX_WS_PUSH_RESP_BYTES: usize = 4 * 1024;
-const WS_PUSH_TIMEOUT_MS: u64 = 1000;
+const WS_PUSH_TIMEOUT_MS: u64 = 350;
 const MAX_WS_BACKLOG_RESP_BYTES: usize = 384 * 1024;
 const MAX_WC_PUBLISH_PER_MIN: u64 = 60;
 const MAX_WC_GLOBAL_PUBLISH_PER_MIN: u64 = 600;
@@ -530,6 +536,17 @@ impl wasi::exports::http::incoming_handler::Guest for HoneypotServer {
         }
 
         if path.starts_with("/_solid/ws/") {
+            // WALLET-004: Strict HTTP method enforcement on internal Solid VNet WS lifecycle hooks (POST only).
+            if !matches!(method, Method::Post) {
+                let headers = Fields::new();
+                let _ = headers.set(&"content-type".to_string(), &[b"application/json; charset=utf-8".to_vec()]);
+                let _ = headers.set(&"cache-control".to_string(), &[b"no-store".to_vec()]);
+                let _ = headers.set(&"allow".to_string(), &[b"POST".to_vec()]);
+                let body = br#"{"error":"method not allowed"}"#;
+                let _ = headers.set(&"content-length".to_string(), &[u64_to_bytes(body.len() as u64)]);
+                send_raw_with_headers(response_out, 405, headers, body, matches!(method, Method::Head));
+                return;
+            }
             handle_ws(path, &raw_path, &request, response_out);
             return;
         }
@@ -917,6 +934,7 @@ const MAX_WC_NEW_AUTH_PER_IP_PER_HOUR: u64 = 60;
 const MAX_WC_NEW_AUTH_ANON_PER_HOUR: u64 = 180;
 const MAX_WC_PUBLISH_PER_IP_PER_MIN: u64 = 120;
 const WCAUTH_TTL_MS: u64 = 86_400_000;
+const WCAUTH_REFRESH_THRESHOLD_MS: u64 = WCAUTH_TTL_MS - 15 * 60 * 1000;
 
 #[cfg(target_arch = "wasm32")]
 fn extract_client_ip_trusted(request: &IncomingRequest) -> Option<String> {
@@ -1387,6 +1405,8 @@ pub(crate) fn session_create_inner(body: &str) -> (u16, String) {
     push_u64(&mut doc, max_expires_at);
     doc.push_str(r#","updatedAt":"#);
     push_u64(&mut doc, now_ms);
+    doc.push_str(r#","ttlEpochS":"#);
+    push_u64(&mut doc, expires_at.div_ceil(1000));
     doc.push('}');
 
     let sess_item = db::Item {
@@ -1517,6 +1537,8 @@ pub(crate) fn session_resume_inner(body: &str) -> (u16, String) {
         push_u64(&mut refreshed, max_expires_at);
         refreshed.push_str(r#","updatedAt":"#);
         push_u64(&mut refreshed, now_ms);
+        refreshed.push_str(r#","ttlEpochS":"#);
+        push_u64(&mut refreshed, new_exp.div_ceil(1000));
         refreshed.push('}');
         let _ = db::put_item(
             TABLE_SESSIONS,
@@ -1692,6 +1714,31 @@ fn verify_or_register_wc_auth_with_ip(
                 push_u64(&mut doc, minute_bucket);
                 doc.push_str(r#","rlCount":"#);
                 push_u64(&mut doc, next_count);
+                doc.push_str(r#","expiresAtMs":"#);
+                push_u64(&mut doc, next_exp);
+                doc.push_str(r#","ttlEpochS":"#);
+                push_u64(&mut doc, now_s.saturating_add(WCAUTH_TTL_MS / 1000));
+                doc.push('}');
+                let _ = db::put_item(
+                    TABLE_WC,
+                    &db::Item {
+                        pk: auth_key.pk,
+                        sk: auth_key.sk,
+                        attributes_json: doc,
+                    },
+                );
+            } else if exp_ms == u64::MAX || exp_ms.saturating_sub(now_ms) < WCAUTH_REFRESH_THRESHOLD_MS {
+                // WALLET-004: Refresh WCAUTH# TTL on authenticated subscribe/read activity
+                // so quiet pairings stay protected against 24h expiry/squatting.
+                let prev_bucket = json_get_u64(&item.attributes_json, "rlMin").unwrap_or(minute_bucket);
+                let prev_count = json_get_u64(&item.attributes_json, "rlCount").unwrap_or(0);
+                let next_exp = now_ms.saturating_add(WCAUTH_TTL_MS);
+                let mut doc = String::from(r#"{"authHash":""#);
+                doc.push_str(&stored_hash);
+                doc.push_str(r#"","rlMin":"#);
+                push_u64(&mut doc, prev_bucket);
+                doc.push_str(r#","rlCount":"#);
+                push_u64(&mut doc, prev_count);
                 doc.push_str(r#","expiresAtMs":"#);
                 push_u64(&mut doc, next_exp);
                 doc.push_str(r#","ttlEpochS":"#);
@@ -1986,6 +2033,95 @@ fn delete_wc_subscription(conn_id: &str, topic: &str) {
     );
 }
 
+/// Refreshes `WCAUTH#<topic>` TTL during active heartbeats (`WALLET-004`) so quiet
+/// pairings never expire after 24h and become vulnerable to topic squatting.
+/// Returns `true` if `WCAUTH#<topic>` is still active, `false` if already expired/missing.
+fn refresh_wc_auth_ttl_if_needed(topic: &str, now_ms: u64) -> bool {
+    let auth_key = db::KeyValue {
+        pk: prefixed("WCAUTH#", topic),
+        sk: Some("META".to_string()),
+    };
+    let Ok(Some(item)) = db::get_item(TABLE_WC, &auth_key, false) else {
+        return false;
+    };
+    let exp_ms = json_get_u64(&item.attributes_json, "expiresAtMs").unwrap_or(0);
+    if now_ms > exp_ms {
+        return false;
+    }
+    if exp_ms.saturating_sub(now_ms) < WCAUTH_REFRESH_THRESHOLD_MS {
+        if let Some(stored_hash) =
+            json_get_str(&item.attributes_json, "authHash").filter(|h| is_valid_sha256_hex(h))
+        {
+            let prev_bucket = json_get_u64(&item.attributes_json, "rlMin").unwrap_or(now_ms / 60_000);
+            let prev_count = json_get_u64(&item.attributes_json, "rlCount").unwrap_or(0);
+            let next_exp = now_ms.saturating_add(WCAUTH_TTL_MS);
+            let mut doc = String::from(r#"{"authHash":""#);
+            doc.push_str(&stored_hash);
+            doc.push_str(r#"","rlMin":"#);
+            push_u64(&mut doc, prev_bucket);
+            doc.push_str(r#","rlCount":"#);
+            push_u64(&mut doc, prev_count);
+            doc.push_str(r#","expiresAtMs":"#);
+            push_u64(&mut doc, next_exp);
+            doc.push_str(r#","ttlEpochS":"#);
+            push_u64(&mut doc, (now_ms / 1000).saturating_add(WCAUTH_TTL_MS / 1000));
+            doc.push('}');
+            let _ = db::put_item(
+                TABLE_WC,
+                &db::Item {
+                    pk: auth_key.pk,
+                    sk: auth_key.sk,
+                    attributes_json: doc,
+                },
+            );
+        }
+    }
+    true
+}
+
+fn check_ws_conn_frame_rate_limit(
+    prefix: &str,
+    conn_id: &str,
+    now_ms: u64,
+    max_per_min: u64,
+) -> Result<u64, ()> {
+    let bucket = now_ms / 60_000;
+    let h = sha256_hex(conn_id.as_bytes());
+    let mut pk = String::with_capacity(prefix.len() + 32);
+    pk.push_str(prefix);
+    pk.push_str(&h[..16]);
+    pk.push('#');
+    push_u64(&mut pk, bucket);
+    let key = db::KeyValue {
+        pk: pk.clone(),
+        sk: Some("CNT".to_string()),
+    };
+    let prev = match db::get_item(TABLE_WC, &key, false) {
+        Ok(Some(it)) => json_get_u64(&it.attributes_json, "count").unwrap_or(0),
+        Ok(None) => 0,
+        Err(_) => return Ok(1),
+    };
+    let next = prev.saturating_add(1);
+    if next > max_per_min {
+        return Err(());
+    }
+    let ttl_epoch_s = (now_ms / 1000).saturating_add(180);
+    let mut doc = String::from(r#"{"count":"#);
+    push_u64(&mut doc, next);
+    doc.push_str(r#","ttlEpochS":"#);
+    push_u64(&mut doc, ttl_epoch_s);
+    doc.push('}');
+    let _ = db::put_item(
+        TABLE_WC,
+        &db::Item {
+            pk,
+            sk: Some("CNT".to_string()),
+            attributes_json: doc,
+        },
+    );
+    Ok(next)
+}
+
 fn refresh_conn_subscriptions_if_needed(conn_id: &str, now_ms: u64) {
     let pk = prefixed("WCCONN#", conn_id);
     let Ok(page) = db::query_page(&db::QueryPageRequest {
@@ -1993,17 +2129,31 @@ fn refresh_conn_subscriptions_if_needed(conn_id: &str, now_ms: u64) {
         pk,
         sk_prefix: None,
         after_sk: None,
-        limit: Some((MAX_WC_TOPICS_PER_CONN + 8) as u32),
+        limit: Some((MAX_WC_TOPICS_PER_CONN + 4) as u32),
         consistent_read: false,
     }) else {
         return;
     };
+    let mut prune_ops = 0usize;
     for it in page.items {
         let Some(topic) = it.sk else { continue };
         let exp_ms = json_get_u64(&it.attributes_json, "expiresAtMs").unwrap_or(0);
         if now_ms > exp_ms {
-            delete_wc_subscription(conn_id, &topic);
-        } else if exp_ms.saturating_sub(now_ms) < WC_SUB_REFRESH_THRESHOLD_MS {
+            if prune_ops < MAX_WS_PRUNE_OPS_PER_FRAME {
+                delete_wc_subscription(conn_id, &topic);
+                prune_ops += 1;
+            }
+            continue;
+        }
+        // WALLET-004: Keep WCAUTH# alive alongside active subscriptions on heartbeat.
+        if !refresh_wc_auth_ttl_if_needed(&topic, now_ms) {
+            if prune_ops < MAX_WS_PRUNE_OPS_PER_FRAME {
+                delete_wc_subscription(conn_id, &topic);
+                prune_ops += 1;
+            }
+            continue;
+        }
+        if exp_ms.saturating_sub(now_ms) < WC_SUB_REFRESH_THRESHOLD_MS {
             let _ = put_wc_subscription(conn_id, &topic, now_ms);
         }
     }
@@ -2025,7 +2175,8 @@ fn refresh_single_subscription_if_needed(conn_id: &str, topic: &str, now_ms: u64
 }
 
 /// Pushes an envelope ONLY to authenticated subscribers of `topic` in `WCSUB#<topic>`,
-/// skipping `skip_conn_id` (if publishing over WS) and auto-pruning dead/expired sockets.
+/// skipping `skip_conn_id` (if publishing over WS), capping batch size and total fanout
+/// duration (`WALLET-004`), and auto-pruning dead/expired sockets.
 fn fanout_wc_message_to_ws(
     topic: &str,
     envelope_json: &str,
@@ -2037,7 +2188,7 @@ fn fanout_wc_message_to_ws(
         pk,
         sk_prefix: None,
         after_sk: None,
-        limit: Some((MAX_WC_SUBSCRIBERS_PER_TOPIC + 8) as u32),
+        limit: Some((MAX_WC_SUBSCRIBERS_PER_TOPIC + 4) as u32),
         consistent_read: true,
     }) else {
         return 0;
@@ -2049,22 +2200,37 @@ fn fanout_wc_message_to_ws(
     frame.push_str(r#"{"type":"message","message":"#);
     frame.push_str(envelope_json);
     frame.push('}');
-    let now_ms = server_now_ms();
+    let started_ms = server_now_ms();
     let mut delivered = 0usize;
+    let mut attempted = 0usize;
+    let mut prune_ops = 0usize;
     for it in page.items {
+        let now_ms = server_now_ms();
+        if attempted >= MAX_WS_FANOUT_BATCH
+            || now_ms.saturating_sub(started_ms) >= MAX_WS_FANOUT_DURATION_MS
+        {
+            break;
+        }
         let Some(sub_cid) = it.sk else { continue };
         let exp_ms = json_get_u64(&it.attributes_json, "expiresAtMs").unwrap_or(0);
         if now_ms > exp_ms {
-            delete_wc_subscription(&sub_cid, topic);
+            if prune_ops < MAX_WS_PRUNE_OPS_PER_FRAME {
+                delete_wc_subscription(&sub_cid, topic);
+                prune_ops += 1;
+            }
             continue;
         }
         if skip_conn_id == Some(sub_cid.as_str()) {
             continue;
         }
+        attempted += 1;
         match push_ws_frame_to_connection(&sub_cid, frame.as_bytes()) {
             Some(0) => {
                 // Connection is no longer active across the Solid WS mesh -> auto-prune.
-                delete_wc_subscription(&sub_cid, topic);
+                if prune_ops < MAX_WS_PRUNE_OPS_PER_FRAME {
+                    delete_wc_subscription(&sub_cid, topic);
+                    prune_ops += 1;
+                }
             }
             Some(n) => {
                 delivered = delivered.saturating_add(n);
@@ -2409,7 +2575,24 @@ pub(crate) fn ws_message_inner(
 
     match msg_type.as_str() {
         "ping" => {
-            refresh_conn_subscriptions_if_needed(&conn_id, now_ms);
+            // WALLET-004: Throttle ping frames per connection and run DB TTL refreshes at most once per minute.
+            let ping_count = match check_ws_conn_frame_rate_limit(
+                "WSRL_PING#",
+                &conn_id,
+                now_ms,
+                MAX_WS_PING_PER_CONN_PER_MIN,
+            ) {
+                Ok(n) => n,
+                Err(()) => {
+                    return (
+                        200,
+                        ws_json_error(Some("ping"), 429, None, "websocket ping rate limited"),
+                    );
+                }
+            };
+            if ping_count == 1 {
+                refresh_conn_subscriptions_if_needed(&conn_id, now_ms);
+            }
             let ts = json_get_u64(body, "ts").unwrap_or(now_ms);
             let mut out = String::from(r#"{"type":"pong","ts":"#);
             push_u64(&mut out, ts);
@@ -2419,35 +2602,64 @@ pub(crate) fn ws_message_inner(
             (200, out)
         }
         "subscribe" => {
+            // WALLET-004: Throttle subscribe frames per connection and cap topics per subscribe frame.
+            if check_ws_conn_frame_rate_limit(
+                "WSRL_SUB#",
+                &conn_id,
+                now_ms,
+                MAX_WS_SUBSCRIBE_PER_CONN_PER_MIN,
+            )
+            .is_err()
+            {
+                return (
+                    200,
+                    ws_json_error(
+                        Some("subscribe"),
+                        429,
+                        None,
+                        "websocket subscribe rate limited",
+                    ),
+                );
+            }
             let Some(topics_raw) = json_get_raw(body, "topics") else {
                 return (
                     200,
                     ws_json_error(Some("subscribe"), 400, None, "missing topics array"),
                 );
             };
-            let Some(topic_objs) = parse_json_object_array(topics_raw, MAX_WC_TOPICS_PER_CONN)
+            let Some(topic_objs) =
+                parse_json_object_array(topics_raw, MAX_WC_TOPICS_PER_SUBSCRIBE_FRAME)
             else {
                 return (
                     200,
-                    ws_json_error(Some("subscribe"), 400, None, "invalid topics array"),
+                    ws_json_error(
+                        Some("subscribe"),
+                        400,
+                        None,
+                        "invalid or oversized topics array (max 16 per subscribe frame)",
+                    ),
                 );
             };
 
-            // Load and prune existing subscriptions for this connection.
+            // Load and prune existing subscriptions for this connection (bounded DynamoDB ops).
             let mut live_conn_topics: Vec<String> = Vec::new();
+            let mut prune_ops = 0usize;
             if let Ok(conn_page) = db::query_page(&db::QueryPageRequest {
                 table: TABLE_WC.to_string(),
                 pk: prefixed("WCCONN#", &conn_id),
                 sk_prefix: None,
                 after_sk: None,
-                limit: Some((MAX_WC_TOPICS_PER_CONN + 8) as u32),
+                limit: Some((MAX_WC_TOPICS_PER_CONN + 4) as u32),
                 consistent_read: true,
             }) {
                 for it in conn_page.items {
                     let Some(t) = it.sk else { continue };
                     let exp_ms = json_get_u64(&it.attributes_json, "expiresAtMs").unwrap_or(0);
                     if now_ms > exp_ms {
-                        delete_wc_subscription(&conn_id, &t);
+                        if prune_ops < MAX_WS_PRUNE_OPS_PER_FRAME {
+                            delete_wc_subscription(&conn_id, &t);
+                            prune_ops += 1;
+                        }
                     } else {
                         live_conn_topics.push(t);
                     }
@@ -2458,6 +2670,8 @@ pub(crate) fn ws_message_inner(
             let mut rejected: Vec<(String, &'static str)> = Vec::new();
             let mut messages: Vec<String> = Vec::new();
             let mut backlog_bytes = 0usize;
+            let mut backlog_truncated = false;
+            let mut truncated_topics: Vec<String> = Vec::new();
 
             for obj in topic_objs {
                 let Some(topic) = json_get_str(obj, "topic").filter(|s| validate_id(s, 128))
@@ -2500,14 +2714,17 @@ pub(crate) fn ws_message_inner(
                     pk: prefixed("WCSUB#", &topic),
                     sk_prefix: None,
                     after_sk: None,
-                    limit: Some((MAX_WC_SUBSCRIBERS_PER_TOPIC + 8) as u32),
+                    limit: Some((MAX_WC_SUBSCRIBERS_PER_TOPIC + 4) as u32),
                     consistent_read: true,
                 }) {
                     for it in sub_page.items {
                         let Some(other_cid) = it.sk else { continue };
                         let exp_ms = json_get_u64(&it.attributes_json, "expiresAtMs").unwrap_or(0);
                         if now_ms > exp_ms {
-                            delete_wc_subscription(&other_cid, &topic);
+                            if prune_ops < MAX_WS_PRUNE_OPS_PER_FRAME {
+                                delete_wc_subscription(&other_cid, &topic);
+                                prune_ops += 1;
+                            }
                         } else {
                             topic_live_subs += 1;
                             if other_cid == conn_id {
@@ -2546,19 +2763,23 @@ pub(crate) fn ws_message_inner(
                     limit: Some(MAX_WC_MESSAGES_PER_TOPIC as u32),
                     consistent_read: true,
                 }) {
+                    let mut topic_truncated = false;
                     for it in msg_page.items {
                         let sk = it.sk.unwrap_or_default();
                         let msg_ts = json_get_u64(&it.attributes_json, "ts").unwrap_or(0);
                         let exp_ms = json_get_u64(&it.attributes_json, "expiresAtMs")
                             .unwrap_or_else(|| msg_ts.saturating_add(WC_MSG_TTL_MS));
                         if now_ms > exp_ms {
-                            let _ = db::delete_item(
-                                TABLE_WC,
-                                &db::KeyValue {
-                                    pk: msg_pk.clone(),
-                                    sk: Some(sk),
-                                },
-                            );
+                            if prune_ops < MAX_WS_PRUNE_OPS_PER_FRAME {
+                                let _ = db::delete_item(
+                                    TABLE_WC,
+                                    &db::KeyValue {
+                                        pk: msg_pk.clone(),
+                                        sk: Some(sk),
+                                    },
+                                );
+                                prune_ops += 1;
+                            }
                             continue;
                         }
                         if !after_sk.is_empty() && sk.as_str() <= after_sk.as_str() {
@@ -2568,10 +2789,20 @@ pub(crate) fn ws_message_inner(
                             .saturating_add(it.attributes_json.len())
                             .saturating_add(1);
                         if next_bytes > MAX_WS_BACKLOG_RESP_BYTES {
+                            topic_truncated = true;
                             break;
                         }
                         backlog_bytes = next_bytes;
                         messages.push(it.attributes_json);
+                    }
+                    if !topic_truncated && msg_page.next_sk.is_some() {
+                        topic_truncated = true;
+                    }
+                    if topic_truncated {
+                        backlog_truncated = true;
+                        if !truncated_topics.iter().any(|t| t == &topic) {
+                            truncated_topics.push(topic.clone());
+                        }
                     }
                 }
             }
@@ -2593,6 +2824,19 @@ pub(crate) fn ws_message_inner(
                 out.push_str(m);
             }
             out.push(']');
+            if backlog_truncated {
+                // WALLET-004: Explicit truncated / resync-required signaling when backlog exceeds 384 KiB.
+                out.push_str(r#","truncated":true,"resyncRequired":true,"truncatedTopics":["#);
+                for (i, t) in truncated_topics.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push('"');
+                    push_json_escaped(&mut out, t);
+                    out.push('"');
+                }
+                out.push(']');
+            }
             if !rejected.is_empty() {
                 out.push_str(r#","rejected":["#);
                 for (i, (t, err)) in rejected.iter().enumerate() {
@@ -2681,6 +2925,30 @@ pub(crate) fn ws_message_inner(
             200,
             ws_json_error(None, 400, None, "unsupported websocket message type"),
         ),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn is_allowed_ws_hook_method(method_str: &str) -> bool {
+    method_str == "POST"
+}
+
+#[cfg(test)]
+pub(crate) fn ws_hook_dispatch_inner(
+    method_str: &str,
+    path: &str,
+    raw_path: &str,
+    body: &str,
+    client_ip: Option<&str>,
+) -> (u16, String) {
+    if !is_allowed_ws_hook_method(method_str) {
+        return (405, json_err_body("method not allowed"));
+    }
+    match path {
+        "/_solid/ws/connect" => ws_connect_inner(raw_path),
+        "/_solid/ws/disconnect" => ws_disconnect_inner(raw_path),
+        "/_solid/ws/message" => ws_message_inner(raw_path, body, client_ip),
+        _ => (404, json_err_body("unknown ws hook")),
     }
 }
 
@@ -5109,9 +5377,10 @@ fn parse_json_object_array<'a>(arr: &'a str, max_items: usize) -> Option<Vec<&'a
             } else if b == b'}' {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    if out.len() < max_items {
-                        out.push(&trimmed[start..=i]);
+                    if out.len() >= max_items {
+                        return None;
                     }
+                    out.push(&trimmed[start..=i]);
                     i += 1;
                     break;
                 }
@@ -5200,7 +5469,37 @@ fn push_u64_padded15(out: &mut String, n: u64) {
     }
 }
 
-pub(crate) const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://p.grexie.com https://hello.grexie.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://hello.grexie.com; img-src 'self' data: blob:; connect-src 'self' https://p.grexie.com https://hello.grexie.com wss://hello.grexie.com wss://honeypot.grexie.com https://fortscan.grexie.com https://fortscan.solid.grexie.com https://grants.fortitude.grexie.com https://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+// WALLET-001 / PRIVACY-001: Strict zero-third-origin script-src ('self' 'wasm-unsafe-eval' ONLY).
+// Both https://hello.grexie.com and https://p.grexie.com are removed from script-src (and
+// hello.grexie.com is removed from style-src/connect-src since support.js is replaced by a plain
+// external link). https://p.grexie.com remains ONLY in connect-src for bundled first-party telemetry.
+pub(crate) const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://p.grexie.com wss://honeypot.grexie.com https://fortscan.grexie.com https://fortscan.solid.grexie.com https://grants.fortitude.grexie.com https://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+pub(crate) fn csp_header_for_path(_raw_path: &str) -> &'static str {
+    DEFAULT_CSP
+}
+
+#[cfg(test)]
+pub(crate) fn has_external_script_tag(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(idx) = rest.find("<script") {
+        let after = &rest[idx..];
+        let Some(tag_end) = after.find('>') else {
+            break;
+        };
+        let open_tag = &after[..tag_end];
+        if open_tag.contains("http://") || open_tag.contains("https://") || open_tag.contains("//") {
+            return true;
+        }
+        rest = &after[tag_end + 1..];
+    }
+    false
+}
+
+pub(crate) fn render_html_for_path(_raw_path: &str, body: &[u8]) -> Vec<u8> {
+    render_html_with_posthog_meta(body)
+}
 
 fn is_valid_posthog_meta_token(raw: &str) -> bool {
     !raw.is_empty()
@@ -5388,11 +5687,15 @@ fn send_html_for_path(
     body: &[u8],
     is_head: bool,
 ) {
-    let rendered = render_html_with_posthog_meta(body);
+    let rendered = render_html_for_path(path, body);
     let headers = Fields::new();
     let _ = headers.set(&"content-type".to_string(), &[b"text/html; charset=utf-8".to_vec()]);
     let _ = headers.set(&"content-length".to_string(), &[u64_to_bytes(rendered.len() as u64)]);
     let _ = headers.set(&"cache-control".to_string(), &[cache_control.as_bytes().to_vec()]);
+    let _ = headers.set(
+        &"content-security-policy".to_string(),
+        &[csp_header_for_path(path).as_bytes().to_vec()],
+    );
     let _ = headers.set(
         &"cross-origin-opener-policy".to_string(),
         &[coop_header_for_path(path).as_bytes().to_vec()],
@@ -5903,11 +6206,21 @@ mod tests {
         assert!(!DEFAULT_CSP.contains("*.fortitude.grexie.com"));
         assert!(!DEFAULT_CSP.contains("us.i.posthog.com"));
         assert!(!DEFAULT_CSP.contains("us-assets.i.posthog.com"));
+        assert!(!DEFAULT_CSP.contains("hello.grexie.com"));
         assert!(DEFAULT_CSP.contains("https://p.grexie.com"));
-        assert!(DEFAULT_CSP.contains("https://hello.grexie.com"));
-        assert!(DEFAULT_CSP.contains("wss://hello.grexie.com"));
-        assert!(DEFAULT_CSP.contains("script-src 'self' 'wasm-unsafe-eval' https://p.grexie.com https://hello.grexie.com;"));
-        assert!(DEFAULT_CSP.contains("style-src 'self' 'unsafe-inline' https://hello.grexie.com;"));
+        // WALLET-001 / PRIVACY-001: script-src MUST contain ONLY 'self' and 'wasm-unsafe-eval'
+        let script_src = DEFAULT_CSP
+            .split("script-src ")
+            .nth(1)
+            .and_then(|s| s.split(';').next())
+            .unwrap()
+            .trim();
+        assert_eq!(
+            script_src,
+            "'self' 'wasm-unsafe-eval'",
+            "DEFAULT_CSP script-src must allow ONLY 'self' and 'wasm-unsafe-eval'"
+        );
+        assert!(DEFAULT_CSP.contains("style-src 'self' 'unsafe-inline';"));
         assert!(DEFAULT_CSP.contains("worker-src 'self' blob:;"));
         let connect_src = DEFAULT_CSP
             .split("connect-src ")
@@ -5915,8 +6228,7 @@ mod tests {
             .and_then(|s| s.split(';').next())
             .unwrap();
         assert!(connect_src.contains("https://p.grexie.com"));
-        assert!(connect_src.contains("https://hello.grexie.com"));
-        assert!(connect_src.contains("wss://hello.grexie.com"));
+        assert!(!connect_src.contains("hello.grexie.com"));
         assert!(connect_src.contains("wss://honeypot.grexie.com"));
         assert!(connect_src.contains("wss://rpc.testnet-maranaia.fortitude.grexie.com"));
         assert!(connect_src.contains("wss://rpc.mainnet.fortitude.grexie.com"));
@@ -5924,6 +6236,18 @@ mod tests {
         assert!(!connect_src.contains("'unsafe-inline'"));
         assert!(DEFAULT_CSP.contains("https://fortscan.grexie.com"));
         assert!(DEFAULT_CSP.contains("https://fortscan.solid.grexie.com"));
+
+        // WALLET-001: All routes use strict CSP and embedded built index.html has zero external <script src="http..."> tags
+        assert_eq!(csp_header_for_path("/"), DEFAULT_CSP);
+        assert_eq!(csp_header_for_path("/oracle-bridge?origin=https://fortscan.grexie.com"), DEFAULT_CSP);
+        let embedded_html = core::str::from_utf8(INDEX_HTML).expect("INDEX_HTML must be valid UTF-8");
+        assert!(
+            !has_external_script_tag(embedded_html),
+            "built web/dist/index.html MUST contain zero external <script src=\"http...\"> tags"
+        );
+        assert!(!embedded_html.contains("hello.grexie.com/support.js"));
+        assert!(has_external_script_tag(r#"<script defer src="https://hello.grexie.com/support.js"></script>"#));
+        assert!(!has_external_script_tag(r#"<script type="module" src="/assets/index-abc.js"></script>"#));
     }
 
     #[test]
@@ -6818,7 +7142,8 @@ mod tests {
         let sid_rand = mcp::derive_mcp_session_id(None);
         assert!(sid_rand.starts_with("ses_") && sid_rand.len() == 36);
 
-        // 4. $mcp_initialize emission
+        // 4. $mcp_initialize emission (PRIVACY-002: timeout <= 150ms)
+        mcp::reset_mcp_analytics_circuit_breaker();
         clear_mock_http_requests();
         let _ = mcp::mcp_rpc_dispatch_inner(
             "initialize",
@@ -6832,7 +7157,8 @@ mod tests {
         let reqs = captured_mock_http_requests();
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].url, "https://us.i.posthog.com/i/v0/e/");
-        assert_eq!(reqs[0].timeout_ms, Some(1500));
+        assert_eq!(reqs[0].timeout_ms, Some(150));
+        assert!(reqs[0].timeout_ms.unwrap() <= 150, "PRIVACY-002: outbound PostHog timeout must be <= 150ms");
         let init_body = String::from_utf8(reqs[0].body.clone().unwrap()).unwrap();
         assert!(init_body.contains(r#""event":"$mcp_initialize""#));
         assert!(init_body.contains(&format!(r#""distinct_id":"{}""#, sid1)));
@@ -6864,11 +7190,13 @@ mod tests {
         assert!(list_body.contains(r#""$mcp_listed_tool_names""#));
         assert!(list_body.contains(r#""tool_count":12"#));
 
-        // 6. tools/call strips `context` BEFORE validation, omits $mcp_parameters/$mcp_response, and redacts $mcp_intent
+        // 6. PRIVACY-002: tools/call strips `context`, emits ONLY coarse allow-listed fields
+        //    (`tool_name`, `chain_id`, `ok`, `latency_bucket`) in `$mcp_intent` — ZERO amounts,
+        //    labels, addresses, act_/dep_/bun_ IDs, UUIDs, IPv4, IPv6, or free-form context!
         clear_mock_http_requests();
         let call_out = mcp::mcp_rpc_dispatch_inner(
             "tools/call",
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"honeypot_list_networks","arguments":{"context":"Check networks for alice@example.com from 10.2.3.4 using token=secret_xyz and phc_1234567890abcdef"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"honeypot_list_networks","arguments":{"context":"Send 500 FORT to fort1abcd...efgh act_99887766 dep_11223344 bun_55667788 550e8400-e29b-41d4-a716-446655440000 2001:db8::1 alice@example.com 10.2.3.4 token=secret_xyz phc_1234567890abcdef"}}}"#,
             "hp_secret_vault",
             "cid_1",
             "accounts:read",
@@ -6882,16 +7210,31 @@ mod tests {
         let call_reqs = captured_mock_http_requests();
         assert_eq!(call_reqs.len(), 1);
         let call_body = String::from_utf8(call_reqs[0].body.clone().unwrap()).unwrap();
+        assert!(is_valid_json_object(&call_body));
         assert!(call_body.contains(r#""event":"$mcp_tool_call""#));
-        assert!(call_body.contains(r#""$mcp_tool_name":"honeypot_list_networks""#));
-        assert!(call_body.contains(r#""$mcp_is_error":false"#));
-        assert!(call_body.contains(r#""$mcp_intent_source":"context_parameter""#));
+        assert!(call_body.contains(r#""tool_name":"honeypot_list_networks""#));
+        assert!(call_body.contains(r#""ok":true"#));
+        assert!(call_body.contains(r#""latency_bucket":"lt_50ms""#));
+        assert!(call_body.contains(r#""$mcp_intent":{"tool_name":"honeypot_list_networks","ok":true,"latency_bucket":"lt_50ms"}"#));
+        assert!(!call_body.contains("$mcp_intent_source"), "MUST NOT forward free-form context");
+        assert!(!call_body.contains("$mcp_error_message"), "MUST NOT emit free-form error text");
         assert!(!call_body.contains("$mcp_parameters"), "MUST NEVER emit $mcp_parameters");
         assert!(!call_body.contains("$mcp_response"), "MUST NEVER emit $mcp_response");
-        assert!(!call_body.contains("alice@example.com"));
-        assert!(!call_body.contains("10.2.3.4"));
-        assert!(!call_body.contains("secret_xyz"));
-        assert!(!call_body.contains("phc_1234567890"));
+        for forbidden in [
+            "500 FORT",
+            "fort1abcd",
+            "act_99887766",
+            "dep_11223344",
+            "bun_55667788",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "2001:db8::1",
+            "alice@example.com",
+            "10.2.3.4",
+            "secret_xyz",
+            "phc_1234567890",
+        ] {
+            assert!(!call_body.contains(forbidden), "leaked '{}' in $mcp_tool_call: {}", forbidden, call_body);
+        }
 
         // Unknown tool call MUST NOT emit $mcp_tool_call
         clear_mock_http_requests();
@@ -6906,11 +7249,11 @@ mod tests {
         );
         assert!(captured_mock_http_requests().is_empty(), "unknown tools must not emit analytics");
 
-        // Error redaction & insufficient_scope emission for known tool
+        // Error emission for known tool preserves chain_id + static error type ONLY (no free-form context or error text)
         clear_mock_http_requests();
         let scope_out = mcp::mcp_rpc_dispatch_inner(
             "tools/call",
-            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"honeypot_create_send_link","arguments":{"context":"Send to forts3:AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"honeypot_create_send_link","arguments":{"chain_id":4314,"amount":"999","label":"Payroll Alice","context":"Send to forts3:AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}}"#,
             "hp_secret_vault",
             "cid_1",
             "accounts:read",
@@ -6922,11 +7265,16 @@ mod tests {
         assert_eq!(err_reqs.len(), 1);
         let err_body = String::from_utf8(err_reqs[0].body.clone().unwrap()).unwrap();
         assert!(err_body.contains(r#""$mcp_is_error":true"#));
+        assert!(err_body.contains(r#""ok":false"#));
+        assert!(err_body.contains(r#""chain_id":4314"#));
         assert!(err_body.contains(r#""$mcp_error_type":"insufficient_scope""#));
+        assert!(!err_body.contains("$mcp_error_message"));
         assert!(!err_body.contains("forts3:Ag"));
+        assert!(!err_body.contains("Payroll Alice"));
+        assert!(!err_body.contains("999"));
 
-        // 7. Comprehensive redactor checks
-        let raw_leaky = "https://alice:hunter2@evil.com/cb?code=oauth99&token=secret99 {\"api_key\":\"sk_live_12345\"} Bearer tok_abc eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig fort1qyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq 0xabcdef1234567890abcdef1234567890 wc:ab1234@2?symKey=deadbeef 123-45-6789 4111-1111-1111-1111 +1-555-867-5309";
+        // 7. Comprehensive redactor checks (including truncated addresses, act_/dep_/bun_/gc_/gma_/sh_live_, UUID, IPv6, amounts)
+        let raw_leaky = "https://alice:hunter2@evil.com/cb?code=oauth99&token=secret99 {\"api_key\":\"sk_live_12345\"} Bearer tok_abc eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig fort1qyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq fort1abcd...efgh forts3:AgAA...xyz 0x1234...5678 0xabcdef1234567890abcdef1234567890 act_123456 dep_abcdef bun_998877 gc_secret1 gma_secret2 sh_live_tok99 550e8400-e29b-41d4-a716-446655440000 2001:db8::1 fe80::1 42.5 FORT 100 USDC wc:ab1234@2?symKey=deadbeef 123-45-6789 4111-1111-1111-1111 +1-555-867-5309";
         let scrubbed = mcp::redact_mcp_analytics_text(raw_leaky);
         for leak in [
             "hunter2",
@@ -6936,7 +7284,21 @@ mod tests {
             "tok_abc",
             "eyJhbGci",
             "fort1qyq",
+            "fort1abcd",
+            "forts3:AgAA",
+            "0x1234",
             "0xabcdef123456",
+            "act_123456",
+            "dep_abcdef",
+            "bun_998877",
+            "gc_secret1",
+            "gma_secret2",
+            "sh_live_tok99",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "2001:db8::1",
+            "fe80::1",
+            "42.5 FORT",
+            "100 USDC",
             "wc:ab1234",
             "123-45-6789",
             "4111-1111",
@@ -6946,7 +7308,57 @@ mod tests {
         }
         assert!(scrubbed.contains("[redacted]"));
 
+        // 8. PRIVACY-002: Fast-fail circuit breaker opens after 3 failures and skips outbound HTTP
+        mcp::reset_mcp_analytics_circuit_breaker();
+        clear_mock_http_requests();
+        set_mock_http_response(None); // force Err(...) simulating timeout/outage
+        for _ in 0..3 {
+            let _ = mcp::mcp_rpc_dispatch_inner(
+                "tools/call",
+                r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"honeypot_list_networks","arguments":{}}}"#,
+                "hp_secret_vault",
+                "cid_1",
+                "accounts:read",
+                "https://honeypot.grexie.com",
+                Some("raw-mcp-session-abc"),
+            );
+        }
+        assert_eq!(captured_mock_http_requests().len(), 3, "first 3 failures should trip breaker");
+        assert!(mcp::is_mcp_analytics_circuit_open(server_now_ms()));
+
+        // While breaker is open, 4th and 5th calls make ZERO outbound HTTP requests!
+        let _ = mcp::mcp_rpc_dispatch_inner(
+            "tools/call",
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"honeypot_list_networks","arguments":{}}}"#,
+            "hp_secret_vault",
+            "cid_1",
+            "accounts:read",
+            "https://honeypot.grexie.com",
+            Some("raw-mcp-session-abc"),
+        );
+        assert_eq!(
+            captured_mock_http_requests().len(),
+            3,
+            "open circuit breaker MUST fast-fail with zero outbound HTTP calls"
+        );
+
+        // Advance past 60s open window with healthy upstream -> half-open probe succeeds & closes breaker
+        set_mock_now_ms(server_now_ms() + 61_000);
+        set_mock_http_response(Some((200, br#"{"status":"Ok"}"#.to_vec())));
+        let _ = mcp::mcp_rpc_dispatch_inner(
+            "tools/call",
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"honeypot_list_networks","arguments":{}}}"#,
+            "hp_secret_vault",
+            "cid_1",
+            "accounts:read",
+            "https://honeypot.grexie.com",
+            Some("raw-mcp-session-abc"),
+        );
+        assert_eq!(captured_mock_http_requests().len(), 4);
+        assert!(!mcp::is_mcp_analytics_circuit_open(server_now_ms()));
+
         // Cleanup thread-local mocks
+        mcp::reset_mcp_analytics_circuit_breaker();
         clear_mock_env_vars();
         clear_mock_http_requests();
         set_mock_http_response(None);
@@ -7149,7 +7561,7 @@ mod tests {
         db::mock_clear();
         set_mock_now_ms(1_780_000_000_000);
 
-        // 1. x-real-ip and x-forwarded-for MUST be ignored; only x-solid-client-ip & cf-connecting-ip trusted
+        // 1. x-real-ip, x-forwarded-for, and cf-connecting-ip MUST ALL be ignored; ONLY x-solid-client-ip trusted (`CAN-057`, `WALLET-006`)
         assert_eq!(
             mcp::extract_client_ip_from_headers(&[
                 ("x-real-ip", "203.0.113.99"),
@@ -7163,7 +7575,8 @@ mod tests {
                 ("x-real-ip", "203.0.113.99"),
                 ("cf-connecting-ip", "198.51.100.12"),
             ]),
-            Some("198.51.100.12".to_string())
+            None,
+            "WALLET-006: untrusted cf-connecting-ip fallback must be ignored"
         );
         assert_eq!(
             mcp::extract_client_ip_from_headers(&[
@@ -7615,5 +8028,224 @@ mod tests {
             r#"{"method":"POST","path":"/blocks?from=1&to=1","extract":"nullifiers"}"#,
             "POST"
         ));
+    }
+
+    #[test]
+    fn test_wallet_004_ws_hardening_caps_throttling_wcauth_refresh_truncation_and_method_405() {
+        db::mock_clear();
+        ws_push_mock::clear();
+        let t0 = 1_800_000_000_000u64;
+        set_mock_now_ms(t0);
+
+        // 1. Strict HTTP method validation on /_solid/ws/* (POST only; GET/PUT/DELETE/PATCH/OPTIONS -> 405)
+        for bad_method in ["GET", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"] {
+            assert_eq!(
+                ws_hook_dispatch_inner(
+                    bad_method,
+                    "/_solid/ws/connect",
+                    "/_solid/ws/connect?connection_id=ws_m1&path=%2Fws%2Fwc",
+                    "",
+                    None,
+                )
+                .0,
+                405,
+                "{bad_method} must be rejected with 405 on /_solid/ws/*"
+            );
+        }
+        assert_eq!(
+            ws_hook_dispatch_inner(
+                "POST",
+                "/_solid/ws/connect",
+                "/_solid/ws/connect?connection_id=ws_m1&path=%2Fws%2Fwc",
+                "",
+                None,
+            )
+            .0,
+            200
+        );
+
+        // 2. Cap topics per subscribe frame (>16 rejected)
+        let auth = "1111111111111111111111111111111111111111111111111111111111111111";
+        let mut oversized = String::from(r#"{"type":"subscribe","topics":["#);
+        for i in 0..17 {
+            if i > 0 {
+                oversized.push(',');
+            }
+            oversized.push_str(&format!(r#"{{"topic":"t_cap_{i}","auth":"{auth}"}}"#));
+        }
+        oversized.push_str("]}");
+        let (ost, oresp) = ws_message_inner(
+            "/_solid/ws/message?connection_id=ws_cap_test&opcode=text",
+            &oversized,
+            Some("198.51.100.77"),
+        );
+        assert_eq!(ost, 200);
+        assert!(oresp.contains(r#""type":"error""#));
+        assert!(oresp.contains(r#""status":400"#));
+
+        // 3. Throttle ping & subscribe frames per connection (>20 pings/min -> 429, >30 subscribes/min -> 429)
+        let mut ping_429 = false;
+        for i in 0..25 {
+            let (_, presp) = ws_message_inner(
+                "/_solid/ws/message?connection_id=ws_ping_flood&opcode=text",
+                &format!(r#"{{"type":"ping","ts":{i}}}"#),
+                None,
+            );
+            if presp.contains(r#""status":429"#) {
+                ping_429 = true;
+                break;
+            }
+        }
+        assert!(ping_429, "WALLET-004: ping flood must be throttled with 429");
+
+        let mut sub_429 = false;
+        for _ in 0..35 {
+            let (_, sresp) = ws_message_inner(
+                "/_solid/ws/message?connection_id=ws_sub_flood&opcode=text",
+                &format!(r#"{{"type":"subscribe","topics":[{{"topic":"t_flood_1","auth":"{auth}"}}]}}"#),
+                Some("198.51.100.78"),
+            );
+            if sresp.contains(r#""status":429"#) {
+                sub_429 = true;
+                break;
+            }
+        }
+        assert!(sub_429, "WALLET-004: subscribe flood must be throttled with 429");
+
+        // 4. Refresh WCAUTH# TTL on subscribe AND ping heartbeat so quiet pairings survive past 24h without squatting!
+        let quiet_topic = "t_quiet_pair_01";
+        let quiet_auth = "2222222222222222222222222222222222222222222222222222222222222222";
+        let squatter_auth = "9999999999999999999999999999999999999999999999999999999999999999";
+        let sub_quiet = format!(
+            r#"{{"type":"subscribe","topics":[{{"topic":"{quiet_topic}","auth":"{quiet_auth}"}}]}}"#
+        );
+        let (_, sq_resp) = ws_message_inner(
+            "/_solid/ws/message?connection_id=ws_quiet&opcode=text",
+            &sub_quiet,
+            Some("198.51.100.79"),
+        );
+        assert!(sq_resp.contains(quiet_topic));
+
+        // Advance 20 hours (without any publish!) and re-subscribe -> refreshes WCAUTH# TTL to t0 + 44h
+        set_mock_now_ms(t0 + 20 * 3_600 * 1000);
+        let (_, sq_resp2) = ws_message_inner(
+            "/_solid/ws/message?connection_id=ws_quiet&opcode=text",
+            &sub_quiet,
+            Some("198.51.100.79"),
+        );
+        assert!(sq_resp2.contains(quiet_topic));
+
+        // Advance to t0 + 26h (>24h original TTL!) -> squatter MUST STILL be rejected with 403!
+        set_mock_now_ms(t0 + 26 * 3_600 * 1000);
+        let squat_pub = format!(
+            r#"{{"topic":"{quiet_topic}","id":"sq1","sender":"evil","ciphertext":"AAAA","auth":"{squatter_auth}"}}"#
+        );
+        assert_eq!(wc_publish_inner(&squat_pub).0, 403, "quiet pairing must not expire and be squatted after subscribe refresh");
+
+        // Now test heartbeat `ping` refreshing WCAUTH# TTL across another 20h window (keeping subscription alive at 25m intervals)
+        let hb_topic = "t_hb_pair_02";
+        let hb_sub = format!(
+            r#"{{"type":"subscribe","topics":[{{"topic":"{hb_topic}","auth":"{quiet_auth}"}}]}}"#
+        );
+        let t_hb0 = t0 + 30 * 3_600 * 1000;
+        set_mock_now_ms(t_hb0);
+        let _ = ws_message_inner(
+            "/_solid/ws/message?connection_id=ws_hb&opcode=text",
+            &hb_sub,
+            Some("198.51.100.80"),
+        );
+        // Simulate periodic heartbeat pings every 20 minutes for 25 hours (ZERO publishes, ZERO re-subscribes!)
+        for step in 1..=75u64 {
+            set_mock_now_ms(t_hb0 + step * 20 * 60 * 1000);
+            let (_, pr) = ws_message_inner(
+                "/_solid/ws/message?connection_id=ws_hb&opcode=text",
+                r#"{"type":"ping","ts":1}"#,
+                None,
+            );
+            assert!(pr.contains(r#""type":"pong""#));
+        }
+        // At t_hb0 + 25h (>24h WCAUTH_TTL_MS!), squatter MUST STILL be rejected because ping refreshed WCAUTH#!
+        let squat_hb = format!(
+            r#"{{"topic":"{hb_topic}","id":"sq2","sender":"evil","ciphertext":"AAAA","auth":"{squatter_auth}"}}"#
+        );
+        assert_eq!(wc_publish_inner(&squat_hb).0, 403, "heartbeat ping must refresh WCAUTH# TTL");
+
+        // 5. Backlog > 384 KiB emits explicit `truncated: true` and `resyncRequired: true`
+        let big_topic = "t_big_backlog";
+        let big_ct = "A".repeat(150_000); // 150 KB each -> 3 messages = 450 KB > 384 KiB cap!
+        for i in 1..=3 {
+            set_mock_now_ms(t_hb0 + 80 * 20 * 60 * 1000 + i * 1000);
+            let pub_big = format!(
+                r#"{{"topic":"{big_topic}","id":"big{i}","sender":"dapp","ciphertext":"{big_ct}","auth":"{quiet_auth}"}}"#
+            );
+            assert_eq!(wc_publish_inner(&pub_big).0, 200);
+        }
+        let sub_big = format!(
+            r#"{{"type":"subscribe","topics":[{{"topic":"{big_topic}","auth":"{quiet_auth}"}}]}}"#
+        );
+        let (_, big_resp) = ws_message_inner(
+            "/_solid/ws/message?connection_id=ws_big_reader&opcode=text",
+            &sub_big,
+            Some("198.51.100.81"),
+        );
+        assert!(big_resp.contains(r#""truncated":true"#), "expected truncated:true on >384KiB backlog");
+        assert!(big_resp.contains(r#""resyncRequired":true"#), "expected resyncRequired:true");
+        assert!(big_resp.contains(r#""truncatedTopics":["t_big_backlog"]"#));
+    }
+
+    #[test]
+    fn test_wallet_006_session_items_persist_dynamodb_ttl_epoch_s() {
+        db::mock_clear();
+        let t0 = 1_800_000_000_000u64;
+        set_mock_now_ms(t0);
+        let fp = "3333333333333333333333333333333333333333333333333333333333333333";
+        let tok = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        create_test_vault("hp_sess_ttl", tok, fp, 1000);
+
+        let create_body = format!(
+            r#"{{"vaultId":"hp_sess_ttl","authToken":"{tok}","ttlSeconds":900}}"#
+        );
+        let (cst, cresp) = session_create_inner(&create_body);
+        assert_eq!(cst, 200);
+        let sid = json_get_str(&cresp, "sessionId").unwrap();
+        let stok = json_get_str(&cresp, "sessionToken").unwrap();
+        let exp1 = json_get_u64(&cresp, "expiresAt").unwrap();
+
+        let item1 = db::get_item(
+            TABLE_SESSIONS,
+            &db::KeyValue {
+                pk: prefixed("SESS#", &sid),
+                sk: Some("ACTIVE".to_string()),
+            },
+            true,
+        )
+        .unwrap()
+        .expect("SESS# item must exist");
+        let ttl1 = json_get_u64(&item1.attributes_json, "ttlEpochS")
+            .expect("WALLET-006: SESS# create must set ttlEpochS");
+        assert_eq!(ttl1, exp1.div_ceil(1000));
+
+        // Advance 2 minutes and resume -> slides expiresAt AND updates ttlEpochS!
+        set_mock_now_ms(t0 + 120_000);
+        let resume_body = format!(r#"{{"sessionId":"{sid}","sessionToken":"{stok}"}}"#);
+        let (rst, rresp) = session_resume_inner(&resume_body);
+        assert_eq!(rst, 200);
+        let exp2 = json_get_u64(&rresp, "expiresAt").unwrap();
+        assert!(exp2 > exp1);
+
+        let item2 = db::get_item(
+            TABLE_SESSIONS,
+            &db::KeyValue {
+                pk: prefixed("SESS#", &sid),
+                sk: Some("ACTIVE".to_string()),
+            },
+            true,
+        )
+        .unwrap()
+        .expect("SESS# item must still exist");
+        let ttl2 = json_get_u64(&item2.attributes_json, "ttlEpochS")
+            .expect("WALLET-006: SESS# resume slide must set ttlEpochS");
+        assert_eq!(ttl2, exp2.div_ceil(1000));
+        assert!(ttl2 > ttl1);
     }
 }

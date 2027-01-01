@@ -120,7 +120,17 @@ export interface ActionIntentPanelProps {
   onLock: () => void;
   onSaveClaims?: (claims: SavedClaimEntry[]) => Promise<void>;
   onPersistPendingExit?: (entry: PendingVaultExitEntry) => Promise<void>;
-  onMarkClaimRedeemed?: (claimCommitmentHex: string, txHash: string) => Promise<void>;
+  onMarkClaimRedeemed?: (
+    claimCommitmentHex: string,
+    txHash: string,
+    binding?: {
+      contractAddress: string;
+      chainId: number;
+      genesisHash?: string | null;
+      sessionTopic?: string | null;
+      claimCommitmentHex: string;
+    }
+  ) => Promise<void>;
   onAutoAddToken?: (network: NetworkConfig, tokenAddress: string) => Promise<void>;
   onRecordActivity?: (entry: {
     chainKey: string;
@@ -381,10 +391,14 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
           origin: mcpOrigin,
           claimNonceHex: p.claim_nonce_hex ? String(p.claim_nonce_hex) : undefined,
         });
+        const resolvedClaimGenesis = targetNetwork.genesisHash
+          ? targetNetwork.genesisHash.trim().replace(/^0x/i, "").toLowerCase()
+          : undefined;
         await onSaveClaims?.([
           {
             id: `claim_${targetNetwork.chainId}_${computed.claimCommitmentHex.slice(0, 16)}`,
             chainId: targetNetwork.chainId,
+            ...(resolvedClaimGenesis ? { genesisHash: resolvedClaimGenesis } : {}),
             accountId: activeAccount.id,
             contractAddress,
             ...(fromContract ? { fromContract } : {}),
@@ -574,6 +588,7 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
               accountId: activeAccount.id,
               rawPayload: rawCbBytes,
               origin: mcpOrigin,
+              genesisHash: identity.genesisHash,
               defaultFromContract: spenderAddress,
               scopedTagSlots: checkedSlots.scopedTagSlots,
               derivedSlots: checkedSlots.derivedSlots,
@@ -662,8 +677,8 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
               onPersistExit: async (entry) => {
                 await onPersistPendingExit?.(entry);
               },
-              onMarkClaimRedeemed: async (cc, txh) => {
-                await onMarkClaimRedeemed?.(cc, txh);
+              onMarkClaimRedeemed: async (cc, txh, binding) => {
+                await onMarkClaimRedeemed?.(cc, txh, binding);
               },
             });
             hash = res.tx_hashes[res.tx_hashes.length - 1] || "";
@@ -910,7 +925,14 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                   origin: mcpOrigin,
                   claimNonceHex: act.claimNonceHex ?? undefined,
                 }).catch(() => null);
-                if (c) await onMarkClaimRedeemed?.(c.claimCommitmentHex, hash);
+                if (c) {
+                  await onMarkClaimRedeemed?.(c.claimCommitmentHex, hash, {
+                    contractAddress: act.contractAddress,
+                    chainId: identity.chainId,
+                    genesisHash: identity.genesisHash,
+                    claimCommitmentHex: c.claimCommitmentHex,
+                  });
+                }
               }
             }
           }
@@ -950,6 +972,7 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
             accountId: activeAccount.id,
             rawPayload: rawCallBytes,
             origin: mcpOrigin,
+            genesisHash: identity.genesisHash,
             defaultFromContract: action.target,
             scopedTagSlots: checkedCallSlots.scopedTagSlots,
             derivedSlots: checkedCallSlots.derivedSlots,

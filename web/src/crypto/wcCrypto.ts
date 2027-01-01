@@ -1,13 +1,12 @@
 /**
  * Honeypot — End-to-End Encrypted WalletConnect v2 Cryptography
  *
- * Implements X25519 ECDH key agreement + HKDF-SHA256 + AES-256-GCM authenticated encryption:
+ * Implements Hybrid X25519 + ML-KEM-1024 (FIPS 203) key agreement + HKDF-SHA256 + AES-256-GCM:
  * - Pairing URI: `wc:<topic>@2?relay-protocol=irn&symKey=<64-hex>&relay-data=honeypot`
  * - Topic is SHA-256(symKey) (32-byte hex), so the relay only sees opaque topics + ciphertexts.
- * - During session handshake, dApp and Wallet exchange ephemeral X25519 public keys inside the
- *   symKey-encrypted proposal/settlement, deriving an independent per-session symmetric key
- *   (`sessionKey = HKDF-SHA256(X25519(myPriv, peerPub))`) and a human-verifiable 6-char E2E
- *   safety fingerprint badge!
+ * - During session handshake, dApp and Wallet exchange ephemeral X25519 + ML-KEM-1024 keys inside
+ *   the symKey-encrypted proposal/settlement, deriving a transcript-bound post-quantum hybrid
+ *   session key (`honeypot:wc:e2e:pq-v3`) and a human-verifiable E2E safety fingerprint badge.
  */
 
 import { x25519 } from "@noble/curves/ed25519";
@@ -107,54 +106,6 @@ export function generateX25519Keypair(): X25519Keypair {
     };
   } finally {
     priv.fill(0);
-  }
-}
-
-export async function deriveSessionKeyHex(
-  myPrivateKeyHex: string,
-  peerPublicKeyHex: string
-): Promise<{ sessionKeyHex: string; sessionTopic: string; safetyCode: string }> {
-  if (!/^[0-9a-fA-F]{64}$/.test(peerPublicKeyHex)) {
-    throw new Error("Invalid peer X25519 public key (expected 64 hex characters)");
-  }
-  const privBytes = hexToBytes(myPrivateKeyHex);
-  const peerPubBytes = hexToBytes(peerPublicKeyHex);
-  let shared: Uint8Array | null = null;
-  let sessionKey: Uint8Array | null = null;
-  try {
-    shared = x25519.getSharedSecret(privBytes, peerPubBytes);
-    let nonzero = 0;
-    for (let i = 0; i < shared.length; i++) nonzero |= shared[i];
-    if (nonzero === 0) {
-      throw new Error("Rejected low-order X25519 peer public key");
-    }
-    const hkdfKey = await crypto.subtle.importKey(
-      "raw",
-      shared as BufferSource,
-      "HKDF",
-      false,
-      ["deriveBits"]
-    );
-    const bits = await crypto.subtle.deriveBits(
-      {
-        name: "HKDF",
-        hash: "SHA-256",
-        salt: new Uint8Array(32),
-        info: te.encode("honeypot:wc:e2e:v2"),
-      },
-      hkdfKey,
-      256
-    );
-    sessionKey = new Uint8Array(bits);
-    const sessionKeyHex = bytesToHex(sessionKey);
-    const sessionTopic = bytesToHex(sha256(sessionKey));
-    const safetyDigest = bytesToHex(sha256(te.encode(`safety:${sessionTopic}`)));
-    const safetyCode = `${safetyDigest.slice(0, 4)}-${safetyDigest.slice(4, 8)}`.toUpperCase();
-    return { sessionKeyHex, sessionTopic, safetyCode };
-  } finally {
-    privBytes.fill(0);
-    if (shared) shared.fill(0);
-    if (sessionKey) sessionKey.fill(0);
   }
 }
 

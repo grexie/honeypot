@@ -26,7 +26,9 @@ import {
   type FortitudeAccount,
 } from "../crypto/fortitude";
 import type { NetworkConfig } from "./networks";
+import { decodeFrc20Calldata, type DecodedFrc20Call } from "./calldataDecoders";
 import { syncFrc34AccountState, tryOpenFrc34NoteEnvelopes } from "./frc34";
+import { normalizeGenesisHash } from "./wcGuard";
 
 export const FORTSCAN_BRIDGE_PROTOCOL = "fortitude-wallet-bridge-v1" as const;
 export const DEFAULT_VIEW_TTL_SECONDS = 1800; // 30 minutes
@@ -557,16 +559,132 @@ export interface ValidatedWriteCall {
   fullCalldataHex: string;
   fullCalldataBytes: Uint8Array;
   attachedValue: bigint;
+  decodedFrc20: DecodedFrc20Call | null;
+  riskWarnings: string[];
+  isHighRisk: boolean;
+}
+
+const RISKY_WRITE_METHOD_NAMES = new Set([
+  "approve",
+  "increaseallowance",
+  "setapprovalforall",
+  "transferownership",
+  "acceptownership",
+  "setadmin",
+  "setowner",
+  "setoperator",
+  "setminter",
+  "setverifier",
+  "upgrade",
+  "upgradeto",
+  "upgradetoandcall",
+  "delegatecall",
+  "emergencywithdraw",
+  "sweep",
+  "drain",
+  "withdrawall",
+  "selfdestruct",
+  "destroy",
+]);
+
+/**
+ * INTERCHAIN-001: Verifies non-empty 32-byte `genesisHash` AND cross-checks live RPC
+ * `status.chain_id === finality.chain_id === requestedChainId` before signing any `write_call`.
+ */
+export function verifyOracleBridgeChainIdentity(args: {
+  requestedChainId: number;
+  pinnedGenesisHash?: string | null;
+  liveStatus: any;
+  liveFinality: any;
+}): { ok: true; chainId: number; genesisHash: string } | { ok: false; error: string } {
+  const { requestedChainId, pinnedGenesisHash, liveStatus, liveFinality } = args;
+  if (!Number.isSafeInteger(requestedChainId) || requestedChainId <= 0) {
+    return { ok: false, error: "Invalid requested Fortitude chainId." };
+  }
+  if (!liveStatus || typeof liveStatus !== "object") {
+    return { ok: false, error: "Fortitude RPC /status did not return a valid response." };
+  }
+  if (!liveFinality || typeof liveFinality !== "object") {
+    return { ok: false, error: "Fortitude RPC /finality/latest did not return a valid response." };
+  }
+  const statusChainId = liveStatus.chain_id;
+  const finalityChainId = liveFinality.chain_id;
+  if (typeof statusChainId !== "number" || !Number.isSafeInteger(statusChainId) || statusChainId <= 0) {
+    return { ok: false, error: "Fortitude RPC /status returned an invalid chain_id." };
+  }
+  if (
+    typeof finalityChainId !== "number" ||
+    !Number.isSafeInteger(finalityChainId) ||
+    finalityChainId <= 0
+  ) {
+    return { ok: false, error: "Fortitude RPC /finality/latest returned an invalid chain_id." };
+  }
+  if (statusChainId !== requestedChainId || finalityChainId !== requestedChainId) {
+    return {
+      ok: false,
+      error: `Fortitude RPC chain_id mismatch: status=${statusChainId}, finality=${finalityChainId}, expected=${requestedChainId}.`,
+    };
+  }
+  const statusGen = normalizeGenesisHash(liveStatus.genesis_hash);
+  const finalityGen = normalizeGenesisHash(liveFinality.genesis_hash);
+  const pinnedGen = normalizeGenesisHash(pinnedGenesisHash);
+  if (statusGen && finalityGen && statusGen !== finalityGen) {
+    return {
+      ok: false,
+      error: "Fortitude RPC genesis_hash disagrees between /status and /finality/latest.",
+    };
+  }
+  const liveGen = statusGen ?? finalityGen;
+  if (!liveGen) {
+    return {
+      ok: false,
+      error: "Fortitude RPC did not return a non-empty 32-byte genesis_hash (fail-closed).",
+    };
+  }
+  if (pinnedGen && pinnedGen !== liveGen) {
+    return {
+      ok: false,
+      error: "RPC genesis_hash disagrees with Honeypot's pinned network genesisHash.",
+    };
+  }
+  const effectiveGenesis = pinnedGen ?? liveGen;
+  if (!effectiveGenesis) {
+    return {
+      ok: false,
+      error: "Cannot sign Fortitude write_call without a verified non-empty genesisHash.",
+    };
+  }
+  return { ok: true, chainId: requestedChainId, genesisHash: effectiveGenesis };
 }
 
 /**
- * Validates and assembles a Fortscan `fort_requestWriteCall` payload (`WALLET-003`):
+ * INTERCHAIN-001: Strictly enforces that an Oracle Bridge view/write session belongs to
+ * the currently active Honeypot account (preventing cross-account session bleed on account switch).
+ */
+export function isBridgeSessionValidForAccount(
+  session: { accountId: string; sessionId: string; expiresAtMs?: number } | null | undefined,
+  requestedSessionId: unknown,
+  activeAccountId: string | null | undefined,
+  nowMs = Date.now()
+): boolean {
+  if (!session || !activeAccountId) return false;
+  if (typeof requestedSessionId !== "string" || !requestedSessionId) return false;
+  if (session.sessionId !== requestedSessionId) return false;
+  if (session.accountId !== activeAccountId) return false;
+  if (session.expiresAtMs !== undefined && nowMs >= session.expiresAtMs) return false;
+  return true;
+}
+
+/**
+ * Validates and assembles a Fortscan `fort_requestWriteCall` payload (`WALLET-003`, `INTERCHAIN-001`):
  * - Verifies `contractAddress` is valid Bech32m `fort1...`.
  * - Rejects non-empty `l2CircuitId` (fail closed until L2 bridge proving is explicitly implemented).
  * - Verifies `selectorHex` (4 bytes) matches `fip4Selector(methodSignature)` so Fortscan cannot
  *   display a benign signature while executing a different selector!
  * - Concatenates `selectorHex + calldataHex` (Fortscan sends selector and args separately!) so
  *   both dry-run simulation and on-chain signing receive complete FIP-4 calldata.
+ * - Routes complete calldata through `decodeFrc20Calldata` to detect unlimited `MAX_UINT256`
+ *   approvals, unexpected trailing bytes, and risky/privileged selectors for clear-signing warnings.
  * - Strictly parses `attachedFortBaseUnits` as a decimal u128 integer string.
  */
 export function assembleAndValidateWriteCall(req: WriteCallRequest): ValidatedWriteCall {
@@ -612,6 +730,38 @@ export function assembleAndValidateWriteCall(req: WriteCallRequest): ValidatedWr
 
   const fullCalldataHex = selHex + argsHex;
   const fullCalldataBytes = hexToBytes(fullCalldataHex);
+  const decodedFrc20 = decodeFrc20Calldata(fullCalldataBytes);
+  const riskWarnings: string[] = [];
+  let isHighRisk = false;
+
+  if (decodedFrc20?.isUnlimited) {
+    isHighRisk = true;
+    riskWarnings.push(
+      `HIGH RISK: Unlimited FRC-20 approval (MAX_UINT256 / >= 2^255) grants spender tag 0x${(decodedFrc20.tagHex ?? "").slice(0, 16)}… permission to spend your entire token balance.`
+    );
+  } else if (decodedFrc20?.action === "FRC-20 approve()") {
+    riskWarnings.push(
+      `Token spending approval: grants spender tag 0x${(decodedFrc20.tagHex ?? "").slice(0, 16)}… allowance of ${decodedFrc20.rawAmount?.toString() ?? "0"} raw units.`
+    );
+  }
+
+  if (decodedFrc20 && decodedFrc20.trailingBytes > 0) {
+    isHighRisk = true;
+    riskWarnings.push(
+      `HIGH RISK: Calldata includes ${decodedFrc20.trailingBytes} unexpected trailing byte${decodedFrc20.trailingBytes === 1 ? "" : "s"} beyond standard FRC-20 arguments.`
+    );
+  }
+
+  const methodBaseName = methodSignature.split("(")[0].trim().toLowerCase();
+  if (RISKY_WRITE_METHOD_NAMES.has(methodBaseName)) {
+    isHighRisk = true;
+    if (!decodedFrc20 || decodedFrc20.action !== "FRC-20 approve()") {
+      riskWarnings.push(
+        `HIGH RISK: Privileged or risky selector "${methodSignature}" (0x${selHex}) — carefully verify the target contract and encoded arguments before signing.`
+      );
+    }
+  }
+
   return {
     contractAddress,
     methodSignature,
@@ -620,6 +770,9 @@ export function assembleAndValidateWriteCall(req: WriteCallRequest): ValidatedWr
     fullCalldataHex,
     fullCalldataBytes,
     attachedValue,
+    decodedFrc20,
+    riskWarnings,
+    isHighRisk,
   };
 }
 

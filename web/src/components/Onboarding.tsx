@@ -790,6 +790,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onUnlocked, pendingWcUri
             <a href="https://fortscan.grexie.com/">Explorer</a>
             <a href="https://grants.fortitude.grexie.com/">Grants</a>
             <a href="https://vesting.fortitude.grexie.com/">Vesting</a>
+            <a href="https://hello.grexie.com" target="_blank" rel="noopener noreferrer">Support</a>
             <a href="/dapp" target="_blank" rel="noopener noreferrer">WalletConnect Tester</a>
           </div>
         </div>

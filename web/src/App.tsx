@@ -61,6 +61,7 @@ import {
   DEFAULT_ARGON2_PARAMS,
   decryptVaultWithPrf,
   deriveCloudAuth,
+  derivePassphraseCloudAuth,
   encryptVaultWithPassphrase,
   encryptVaultWithPrf,
   fromBase64Url,
@@ -133,8 +134,10 @@ import {
   executeResumableVaultRedeemClaim,
   normalizeShieldedBalanceRequests,
   patchCalldataWithSlots,
+  savedClaimBindingKey,
   shieldedBalanceConsentKey,
   type PendingVaultExitEntry,
+  type SavedClaimBindingKey,
   type SavedClaimEntry,
 } from "./services/shieldedActions";
 import { clearVolatileNoteSyncCache } from "./services/noteSyncCache";
@@ -299,6 +302,7 @@ export const App: React.FC = () => {
   } | null>(null);
   const passConfirmReqRef = useRef(passConfirmReq);
   passConfirmReqRef.current = passConfirmReq;
+  const reauthVaultKeyRef = useRef<Promise<UnlockedSession> | null>(null);
   const [passConfirmInput, setPassConfirmInput] = useState("");
   const [passConfirmErr, setPassConfirmErr] = useState<string | null>(null);
   const [passConfirmBusy, setPassConfirmBusy] = useState(false);
@@ -702,24 +706,106 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  const authorizeDestructiveAction = useCallback(async (actionLabel: string): Promise<void> => {
-    await authorizeDestructiveActionWithSession({
-      actionLabel,
-      session: latestSessionRef.current,
-      confirmPasskey: confirmPasskeyAction,
-      requestPassphraseReauth: async (label) => {
-        if (passConfirmReqRef.current) {
-          throw new Error("Another authorization prompt is already open.");
-        }
-        await new Promise<void>((resolve, reject) => {
-          setPassConfirmInput("");
-          setPassConfirmErr(null);
-          setPassConfirmBusy(false);
-          setPassConfirmReq({ actionLabel: label, resolve, reject });
-        });
-      },
+  const promptPassphraseReauth = useCallback((actionLabel: string): Promise<void> => {
+    if (passConfirmReqRef.current) {
+      return Promise.reject(new Error("Another authorization prompt is already open."));
+    }
+    return new Promise<void>((resolve, reject) => {
+      setPassConfirmInput("");
+      setPassConfirmErr(null);
+      setPassConfirmBusy(false);
+      setPassConfirmReq({ actionLabel, resolve, reject });
     });
   }, []);
+
+  const hydratePasskeyPrfForSession = useCallback(async (cur: UnlockedSession): Promise<UnlockedSession> => {
+    const boundId = cur.credentialId?.trim();
+    if (!boundId) {
+      throw new Error("Security block: passkey re-authentication requires a bound credentialId.");
+    }
+    const auth = await authenticateWithPasskey(boundId);
+    if (auth.credentialId !== boundId) {
+      auth.prfSecret?.fill(0);
+      throw new Error("Passkey credential did not match the unlocked Honeypot vault.");
+    }
+    if (!auth.prfSecret) {
+      throw new Error(
+        "Passkey verification failed: authenticator did not return required WebAuthn PRF output."
+      );
+    }
+    const derived = await deriveCloudAuth(auth.prfSecret);
+    if (!constantTimeStringEqual(derived.authHash, cur.authHash)) {
+      auth.prfSecret.fill(0);
+      throw new Error("Passkey verification failed: authenticator PRF secret does not match unlocked vault.");
+    }
+    const latest = latestSessionRef.current;
+    if (!latest || latest.vaultId !== cur.vaultId) {
+      auth.prfSecret.fill(0);
+      throw new Error("Honeypot session changed during Passkey re-authentication.");
+    }
+    const hydrated: UnlockedSession = {
+      ...latest,
+      prfSecret: auth.prfSecret,
+      authToken: derived.authToken,
+      authHash: derived.authHash,
+    };
+    latestSessionRef.current = hydrated;
+    setSession(hydrated);
+    return hydrated;
+  }, []);
+
+  const ensureVaultEncryptionKey = useCallback(
+    async (actionLabel: string): Promise<UnlockedSession> => {
+      const cur = latestSessionRef.current;
+      if (!cur) {
+        throw new Error("Honeypot is locked. Unlock your vault first.");
+      }
+      if (cur.prfSecret || cur.passphrase) {
+        return cur;
+      }
+      if (reauthVaultKeyRef.current) {
+        return reauthVaultKeyRef.current;
+      }
+      const p = (async () => {
+        if (cur.credentialId && cur.credentialId.trim()) {
+          return await hydratePasskeyPrfForSession(cur);
+        }
+        await promptPassphraseReauth(actionLabel);
+        const after = latestSessionRef.current;
+        if (!after || after.vaultId !== cur.vaultId || (!after.prfSecret && !after.passphrase)) {
+          throw new Error("Vault encryption key was not restored after re-authentication.");
+        }
+        return after;
+      })().finally(() => {
+        reauthVaultKeyRef.current = null;
+      });
+      reauthVaultKeyRef.current = p;
+      return p;
+    },
+    [hydratePasskeyPrfForSession, promptPassphraseReauth]
+  );
+
+  const authorizeDestructiveAction = useCallback(async (actionLabel: string): Promise<void> => {
+    const cur = latestSessionRef.current;
+    await authorizeDestructiveActionWithSession({
+      actionLabel,
+      session: cur,
+      confirmPasskey: async (credentialId, expectedPrfSecret) => {
+        if (expectedPrfSecret) {
+          await confirmPasskeyAction(credentialId, expectedPrfSecret);
+          return;
+        }
+        const live = latestSessionRef.current;
+        if (!live || live.credentialId?.trim() !== credentialId) {
+          throw new Error("Honeypot is locked. Unlock with your Passkey first.");
+        }
+        // WALLET-006: On a resumed Passkey session (`!prfSecret`), live Passkey verification
+        // verifies derived `authHash` AND hydrates `prfSecret` in RAM for subsequent vault persistence.
+        await hydratePasskeyPrfForSession(live);
+      },
+      requestPassphraseReauth: promptPassphraseReauth,
+    });
+  }, [hydratePasskeyPrfForSession, promptPassphraseReauth]);
 
   const lockWallet = useCallback(
     (reason?: string) => {
@@ -861,19 +947,37 @@ export const App: React.FC = () => {
       setSession(nextSession);
 
       const job = persistQueueRef.current.then(async () => {
-        const active = latestSessionRef.current;
+        let active = latestSessionRef.current;
         if (!active || active.vaultId !== cur.vaultId) return;
+        let reauthenticatedNow = false;
         if (!active.prfSecret && !active.passphrase) {
-          // Resumed ephemeral session copy without master PRF/passphrase in memory:
-          // never overwrite encrypted vault with an empty secret (`WALLET-005`).
-          void establishBrowserSession(active);
-          return;
+          // WALLET-006: Never silently drop savedClaims, pendingVaultExits, or account edits
+          // during a resumed ephemeral session — prompt for Passkey PRF / passphrase re-authentication!
+          try {
+            active = await ensureVaultEncryptionKey("Save encrypted vault changes");
+            reauthenticatedNow = true;
+          } catch (reauthErr: any) {
+            const latestNow = latestSessionRef.current;
+            if (latestNow && latestNow.vaultId === cur.vaultId) {
+              const unsynced: UnlockedSession = { ...latestNow, cloudSynced: false };
+              latestSessionRef.current = unsynced;
+              setSession(unsynced);
+              void establishBrowserSession(unsynced);
+            }
+            flash(
+              reauthErr?.message
+                ? `Re-authentication required to persist vault changes: ${reauthErr.message}`
+                : "Re-authenticate with your Passkey or passphrase to persist vault changes."
+            );
+            return;
+          }
         }
+        const latestPayload = active.payload;
         // NEVER encrypt or sync passphrase vaults under legacy PBKDF2 (`Grok WALLET-005`)!
         const envelope = active.prfSecret
-          ? await encryptVaultWithPrf(stamped, active.prfSecret, { vaultId: active.vaultId })
+          ? await encryptVaultWithPrf(latestPayload, active.prfSecret, { vaultId: active.vaultId })
           : await encryptVaultWithPassphrase(
-              stamped,
+              latestPayload,
               active.passphrase ?? "",
               active.passphraseSaltB64,
               {
@@ -884,7 +988,7 @@ export const App: React.FC = () => {
               }
             );
 
-        const seedFingerprint = computeSeedFingerprint(stamped.mnemonic);
+        const seedFingerprint = computeSeedFingerprint(latestPayload.mnemonic);
         const sync = await pushEncryptedVaultToCloud({
           vaultId: active.vaultId,
           credentialId: active.credentialId,
@@ -895,7 +999,7 @@ export const App: React.FC = () => {
             ? { previousAuthToken: active.pendingLegacyAuthToken }
             : {}),
           envelope,
-          updatedAt: stamped.updatedAt,
+          updatedAt: latestPayload.updatedAt,
         });
         const migratedLegacyNow = Boolean(active.pendingLegacyAuthToken && sync.synced);
         setSession((prev) => {
@@ -917,10 +1021,10 @@ export const App: React.FC = () => {
             flash(`Saved locally — cloud sync failed (${sync.error || "retry needed"}).`);
           }
         }
-        if (stamped.autoLockMinutes !== prevAutoLock || migratedLegacyNow) {
+        if (latestPayload.autoLockMinutes !== prevAutoLock || migratedLegacyNow || reauthenticatedNow) {
           void establishBrowserSession({
             ...active,
-            payload: stamped,
+            payload: latestPayload,
             cloudSynced: sync.synced,
             ...(migratedLegacyNow ? { pendingLegacyAuthToken: undefined } : {}),
           });
@@ -929,7 +1033,7 @@ export const App: React.FC = () => {
       persistQueueRef.current = job.catch(() => {});
       await job;
     },
-    [establishBrowserSession, flash]
+    [ensureVaultEncryptionKey, establishBrowserSession, flash]
   );
 
   const currentBalanceScope = activeAccount ? `${activeAccount.id}:${activeNetwork.key}` : "";
@@ -1247,13 +1351,31 @@ export const App: React.FC = () => {
       if (!incoming.length) return;
       await persistPayload((prev) => {
         const existing = prev.savedClaims ?? [];
-        const byComm = new Map<string, SavedClaimEntry>();
-        for (const c of existing) byComm.set(c.claimCommitmentHex.toLowerCase(), c);
+        // WALLET-002: Strictly key persisted claims by `(contract, chainId, genesisHash, sessionTopic, claimCommitment)`
+        const byBinding = new Map<string, SavedClaimEntry>();
+        for (const c of existing) {
+          byBinding.set(
+            savedClaimBindingKey({
+              contractAddress: c.contractAddress,
+              chainId: c.chainId,
+              genesisHash: c.genesisHash,
+              sessionTopic: c.sessionTopic,
+              claimCommitmentHex: c.claimCommitmentHex,
+            }),
+            c
+          );
+        }
         for (const c of incoming) {
-          const k = c.claimCommitmentHex.toLowerCase();
-          const prevEntry = byComm.get(k);
+          const k = savedClaimBindingKey({
+            contractAddress: c.contractAddress,
+            chainId: c.chainId,
+            genesisHash: c.genesisHash,
+            sessionTopic: c.sessionTopic,
+            claimCommitmentHex: c.claimCommitmentHex,
+          });
+          const prevEntry = byBinding.get(k);
           const mergedFrom = c.fromContract || prevEntry?.fromContract;
-          byComm.set(
+          byBinding.set(
             k,
             prevEntry
               ? { ...prevEntry, ...c, ...(mergedFrom ? { fromContract: mergedFrom } : {}) }
@@ -1262,7 +1384,7 @@ export const App: React.FC = () => {
         }
         return {
           ...prev,
-          savedClaims: Array.from(byComm.values())
+          savedClaims: Array.from(byBinding.values())
             .sort((a, b) => b.createdAt - a.createdAt)
             .slice(0, 200),
         };
@@ -1272,13 +1394,25 @@ export const App: React.FC = () => {
   );
 
   const markClaimRedeemed = useCallback(
-    async (claimCommitmentHex: string, txHash: string) => {
+    async (claimCommitmentHex: string, txHash: string, binding?: SavedClaimBindingKey) => {
       const target = claimCommitmentHex.replace(/^0x/i, "").toLowerCase();
+      const targetKey = binding
+        ? savedClaimBindingKey({ ...binding, claimCommitmentHex: target })
+        : null;
       await persistPayload((prev) => ({
         ...prev,
-        savedClaims: (prev.savedClaims ?? []).map((c) =>
-          c.claimCommitmentHex.toLowerCase() === target ? { ...c, redeemedTxHash: txHash } : c
-        ),
+        savedClaims: (prev.savedClaims ?? []).map((c) => {
+          const matched = targetKey
+            ? savedClaimBindingKey({
+                contractAddress: c.contractAddress,
+                chainId: c.chainId,
+                genesisHash: c.genesisHash,
+                sessionTopic: c.sessionTopic,
+                claimCommitmentHex: c.claimCommitmentHex,
+              }) === targetKey
+            : c.claimCommitmentHex.toLowerCase() === target;
+          return matched ? { ...c, redeemedTxHash: txHash } : c;
+        }),
       }));
     },
     [persistPayload]
@@ -1369,8 +1503,19 @@ export const App: React.FC = () => {
       ]);
       const identity = resolveLiveFortitudeIdentity(status, finality);
       if (!identity.ok) throw new Error(identity.error);
+      if (claim.chainId !== identity.chainId) {
+        throw new Error(
+          `Saved claim chainId (${claim.chainId}) does not match live Fortitude RPC chainId (${identity.chainId}).`
+        );
+      }
+      const claimGenesis = claim.genesisHash ? normalizeGenesisHash(claim.genesisHash) : null;
+      if (claimGenesis && claimGenesis !== identity.genesisHash) {
+        throw new Error(
+          "Saved claim genesisHash does not match live Fortitude RPC genesisHash."
+        );
+      }
       try {
-        // Try full Vault resumable exit first (internal pre-scoped label from encrypted vault — `WALLET-005` B2)
+        // Try full Vault resumable exit first (internal pre-scoped label + persisted sessionTopic — `WALLET-002`, `WALLET-005` B2)
         const res = await executeResumableVaultRedeemClaim({
           network: activeNetwork,
           account: activeAccount.fortitude,
@@ -1380,6 +1525,7 @@ export const App: React.FC = () => {
           vaultAddress: claim.contractAddress,
           fromPool: effectiveFromContract,
           claimLabel: claim.scopedLabel,
+          sessionTopic: claim.sessionTopic,
           allowInternalPreScoped: true,
           claimNonceHex: claim.claimNonceHex,
           onStatus: (m) => flash(m),
@@ -1409,6 +1555,7 @@ export const App: React.FC = () => {
             tokenAddress: claim.contractAddress,
             fromContract: effectiveFromContract,
             claimLabel: claim.scopedLabel,
+            sessionTopic: claim.sessionTopic,
             allowInternalPreScoped: true,
             claimNonceHex: claim.claimNonceHex,
             l1Spends: spends,
@@ -1417,7 +1564,13 @@ export const App: React.FC = () => {
             genesisHash: identity.genesisHash,
           });
           const sub = await submitFortitudeTx(activeNetwork, built.envelope);
-          await markClaimRedeemed(claim.claimCommitmentHex, sub.tx_hash);
+          await markClaimRedeemed(claim.claimCommitmentHex, sub.tx_hash, {
+            contractAddress: claim.contractAddress,
+            chainId: claim.chainId,
+            genesisHash: claim.genesisHash,
+            sessionTopic: claim.sessionTopic,
+            claimCommitmentHex: claim.claimCommitmentHex,
+          });
           void autoAddFrc34Token(activeNetwork, claim.contractAddress);
           flash(`FRC-34 escrow claim "${claim.claimLabel}" redeemed! Tx ${sub.tx_hash.slice(0, 10)}…`);
         } catch {
@@ -1454,6 +1607,15 @@ export const App: React.FC = () => {
       ]);
       const identity = resolveLiveFortitudeIdentity(status, finality);
       if (!identity.ok) throw new Error(identity.error);
+      if (exitEntry.chainId !== identity.chainId) {
+        throw new Error(
+          `Pending Vault exit chainId (${exitEntry.chainId}) does not match live Fortitude RPC chainId (${identity.chainId}).`
+        );
+      }
+      const exitGenesis = exitEntry.genesisHash ? normalizeGenesisHash(exitEntry.genesisHash) : null;
+      if (exitGenesis && exitGenesis !== identity.genesisHash) {
+        throw new Error("Pending Vault exit genesisHash does not match live Fortitude RPC genesisHash.");
+      }
       const res = await executeResumableVaultRedeemClaim({
         network: activeNetwork,
         account: activeAccount.fortitude,
@@ -1463,6 +1625,7 @@ export const App: React.FC = () => {
         vaultAddress: exitEntry.vaultAddress,
         fromPool: effectiveFromPool || undefined,
         claimLabel: exitEntry.claimLabel,
+        sessionTopic: exitEntry.sessionTopic,
         allowInternalPreScoped: true,
         claimNonceHex: exitEntry.claimNonceHex,
         existingExit: exitEntry,
@@ -1595,6 +1758,8 @@ export const App: React.FC = () => {
           accountId: activeAccount.id,
           rawPayload: validation.dataBytes,
           origin: req.peer.url || req.peer.name,
+          sessionTopic: req.sessionTopic,
+          genesisHash: validation.genesisHash,
           defaultFromContract: validation.to,
           derivedSlots: validation.derivedSlots,
           payoutSlots: validation.payoutSlots,
@@ -1939,6 +2104,8 @@ export const App: React.FC = () => {
           accountId: activeAccount.id,
           rawPayload: rawCbBytes,
           origin: req.peer.url || req.peer.name,
+          sessionTopic: req.sessionTopic,
+          genesisHash: identity.genesisHash,
           defaultFromContract: spenderAddress,
           derivedSlots: slotCheck.derivedSlots,
           payoutSlots: slotCheck.payoutSlots,
@@ -2036,6 +2203,10 @@ export const App: React.FC = () => {
       if (rawFromContract && !isValidFortAddress(rawFromContract)) {
         throw new Error("fort_getClaimCommitment from_contract must be a valid fort1... address.");
       }
+      const resolvedClaimGenesis =
+        normalizeGenesisHash(targetNet.genesisHash) ??
+        normalizeGenesisHash((await getFortitudeStatus(targetNet).catch(() => null))?.genesis_hash) ??
+        undefined;
       const computed = await computeWalletClaimCommitment({
         network: targetNet,
         account: activeAccount.fortitude,
@@ -2049,6 +2220,7 @@ export const App: React.FC = () => {
         {
           id: `claim_${targetNet.chainId}_${computed.claimCommitmentHex.slice(0, 16)}`,
           chainId: targetNet.chainId,
+          ...(resolvedClaimGenesis ? { genesisHash: resolvedClaimGenesis } : {}),
           accountId: activeAccount.id,
           contractAddress,
           ...(rawFromContract ? { fromContract: rawFromContract } : {}),
@@ -2139,6 +2311,7 @@ export const App: React.FC = () => {
           fromPool: act.fromPool,
           claimLabel: act.claimLabel ?? "",
           origin: peerOrigin,
+          sessionTopic: req.sessionTopic,
           claimNonceHex: act.claimNonceHex ?? undefined,
           claimSecretHex: act.claimSecretHex ?? undefined,
           gasLimit,
@@ -2283,6 +2456,7 @@ export const App: React.FC = () => {
               {
                 id: `claim_${targetNet.chainId}_${built.tokenClaim.claimCommitmentHex.slice(0, 16)}`,
                 chainId: targetNet.chainId,
+                genesisHash: identity.genesisHash,
                 accountId: activeAccount.id,
                 contractAddress: act.asset,
                 fromContract: act.contractAddress,
@@ -2446,8 +2620,77 @@ export const App: React.FC = () => {
       let ok = false;
       if (cur.passphrase) {
         ok = constantTimeStringEqual(passConfirmInput, cur.passphrase);
-      } else if (cur.payload.revealPassphrase) {
-        ok = await verifyRevealPassphrase(passConfirmInput, cur.payload.revealPassphrase);
+      } else {
+        // WALLET-006: Support passphrase re-verification cleanly during a resumed passphrase session
+        // (and hydrate `passphrase` into RAM so vault encryption/persistence can proceed cleanly).
+        if (cur.passphraseSaltB64) {
+          try {
+            const derived = await derivePassphraseCloudAuth(
+              passConfirmInput,
+              cur.passphraseSaltB64,
+              cur.passphraseScheme,
+              cur.passphraseKdfParams
+            );
+            if (constantTimeStringEqual(derived.authHash, cur.authHash)) {
+              ok = true;
+              const hydrated: UnlockedSession = {
+                ...cur,
+                passphrase: passConfirmInput,
+                authToken: derived.authToken,
+                authHash: derived.authHash,
+              };
+              latestSessionRef.current = hydrated;
+              setSession(hydrated);
+            }
+          } catch {
+            // Fall through to envelope / revealPassphrase verification below
+          }
+        }
+        if (!ok) {
+          try {
+            const localRec = loadLocalVaultRecord();
+            const vaultRec =
+              localRec && localRec.vaultId === cur.vaultId
+                ? localRec
+                : await fetchEncryptedVaultFromCloud({
+                    vaultId: cur.vaultId,
+                    authToken: cur.authToken,
+                  });
+            if (vaultRec && vaultRec.envelope.scheme.startsWith("passphrase-")) {
+              const upgraded = await unlockAndUpgradePassphraseVault(
+                vaultRec.envelope,
+                passConfirmInput
+              );
+              if (
+                constantTimeStringEqual(upgraded.authHash, cur.authHash) ||
+                (upgraded.previousAuthToken &&
+                  constantTimeStringEqual(upgraded.previousAuthToken, cur.authToken))
+              ) {
+                ok = true;
+                const hydrated: UnlockedSession = {
+                  ...cur,
+                  passphrase: passConfirmInput,
+                  passphraseSaltB64: upgraded.saltB64,
+                  passphraseScheme: upgraded.scheme,
+                  passphraseKdfParams: upgraded.kdfParams,
+                  requiresPassphraseStrengthUpgrade: upgraded.requiresPassphraseStrengthUpgrade,
+                  authToken: upgraded.authToken,
+                  authHash: upgraded.authHash,
+                  ...(upgraded.previousAuthToken
+                    ? { pendingLegacyAuthToken: upgraded.previousAuthToken }
+                    : {}),
+                };
+                latestSessionRef.current = hydrated;
+                setSession(hydrated);
+              }
+            }
+          } catch {
+            // Fall through to revealPassphrase check below
+          }
+        }
+        if (!ok && cur.payload.revealPassphrase) {
+          ok = await verifyRevealPassphrase(passConfirmInput, cur.payload.revealPassphrase);
+        }
       }
       if (!ok) {
         setPassConfirmErr("Incorrect vault passphrase.");
@@ -2534,7 +2777,12 @@ export const App: React.FC = () => {
   // Non-dismissible security modal whenever a legacy <12-char passphrase unlocked a vault (`Grok WALLET-005`)
   const weakPassphraseModal = needsWeakPassphraseUpgrade ? (
     <div className="hp-modal-backdrop" style={{ zIndex: 1300 }}>
-      <div className="hp-modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 430 }}>
+      <div
+        className="hp-modal ph-no-capture"
+        data-pii="true"
+        onClick={(e) => e.stopPropagation()}
+        style={{ maxWidth: 430 }}
+      >
         <div className="hp-modal-header">
           <div className="hp-modal-title">
             <Lock size={17} color="#f5a623" />
@@ -2607,7 +2855,12 @@ export const App: React.FC = () => {
         req.reject(new Error("Action cancelled by user."));
       }}
     >
-      <div className="hp-modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 400 }}>
+      <div
+        className="hp-modal ph-no-capture"
+        data-pii="true"
+        onClick={(e) => e.stopPropagation()}
+        style={{ maxWidth: 400 }}
+      >
         <div className="hp-modal-header">
           <div className="hp-modal-title">
             <Lock size={17} color="#f5a623" />
@@ -3068,7 +3321,8 @@ export const App: React.FC = () => {
       <main className="hp-main">
       {toast && (
         <div
-          className="hp-alert success"
+          className="hp-alert success ph-no-capture"
+          data-pii="true"
           style={{ width: "100%", maxWidth: 500, marginBottom: 12 }}
         >
           {toast}
@@ -3473,17 +3727,22 @@ export const App: React.FC = () => {
 
               {activeNetwork.kind === "fortitude" &&
                 (() => {
+                  const activeNetGen = activeNetwork.genesisHash
+                    ? normalizeGenesisHash(activeNetwork.genesisHash)
+                    : null;
                   const openClaims = (session.payload.savedClaims ?? []).filter(
                     (c) =>
                       c.chainId === activeNetwork.chainId &&
                       c.accountId === activeAccount.id &&
-                      !c.redeemedTxHash
+                      !c.redeemedTxHash &&
+                      (!activeNetGen || !c.genesisHash || normalizeGenesisHash(c.genesisHash) === activeNetGen)
                   );
                   const pendingExits = (session.payload.pendingVaultExits ?? []).filter(
                     (e) =>
                       e.chainId === activeNetwork.chainId &&
                       e.accountId === activeAccount.id &&
-                      e.step !== "done"
+                      e.step !== "done" &&
+                      (!activeNetGen || !e.genesisHash || normalizeGenesisHash(e.genesisHash) === activeNetGen)
                   );
                   if (openClaims.length === 0 && pendingExits.length === 0) return null;
                   return (
@@ -3746,6 +4005,7 @@ export const App: React.FC = () => {
             <a href="https://fortscan.grexie.com/">Explorer</a>
             <a href="https://grants.fortitude.grexie.com/">Grants</a>
             <a href="https://vesting.fortitude.grexie.com/">Vesting</a>
+            <a href="https://hello.grexie.com" target="_blank" rel="noopener noreferrer">Support</a>
             <a href="/dapp" target="_blank" rel="noopener noreferrer">WalletConnect Tester</a>
           </div>
         </div>
@@ -3754,7 +4014,7 @@ export const App: React.FC = () => {
       {/* Network Switcher Modal */}
       {showNetworks && (
         <div className="hp-modal-backdrop" onClick={() => setShowNetworks(false)}>
-          <div className="hp-modal" onClick={(e) => e.stopPropagation()}>
+          <div className="hp-modal ph-no-capture" data-pii="true" onClick={(e) => e.stopPropagation()}>
             <div className="hp-modal-header">
               <div className="hp-modal-title">Select Network</div>
               <button className="hp-icon-btn" onClick={() => setShowNetworks(false)}>

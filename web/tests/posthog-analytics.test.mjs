@@ -41,6 +41,9 @@ test("PostHog Web Analytics config resolves meta tags + Vite env with zero hardc
   assert.ok(mainSrc.includes("initPosthogAnalytics()"));
   assert.ok(src.includes('defaults: "2026-08-30"'));
   assert.ok(src.includes("disable_session_recording: true"));
+  assert.ok(src.includes("disable_external_dependency_loading: true"));
+  assert.ok(src.includes("autocapture: false"));
+  assert.ok(src.includes("enable_recording_console_log: false"));
   assert.ok(src.includes("disable_surveys: true"));
   assert.ok(src.includes('person_profiles: "identified_only"'));
   assert.ok(src.includes("mask_all_text: true"));
@@ -118,13 +121,16 @@ test("PostHog before_send strips #hash fragments, filters query allowlist, redac
   assert.deepEqual(props.$elements, [{ tag_name: "button", nth_child: 1, classes: ["hp-btn"] }]);
 });
 
-test("PostHog opt-in session_recording privacy options & frozen __grexieSupportReplay bridge", () => {
+test("WALLET-001 / PRIVACY-001: PostHog permanently disables session replay, external loading, autocapture, and __grexieSupportReplay", () => {
   const opts = analytics.buildPosthogInitOptions({
     token: "phc_test_1234567890abcdef",
     host: "https://p.grexie.com",
     uiHost: "https://us.posthog.com",
   });
   assert.equal(opts.disable_session_recording, true);
+  assert.equal(opts.disable_external_dependency_loading, true);
+  assert.equal(opts.autocapture, false);
+  assert.equal(opts.enable_recording_console_log, false);
   assert.equal(opts.disable_surveys, true);
   assert.equal(opts.person_profiles, "identified_only");
   assert.equal(opts.mask_all_text, true);
@@ -135,6 +141,8 @@ test("PostHog opt-in session_recording privacy options & frozen __grexieSupportR
   const sr = opts.session_recording;
   assert.ok(sr);
   assert.equal(sr.maskAllInputs, true);
+  assert.equal(sr.maskTextSelector, "*");
+  assert.equal(sr.recordConsoleLogs, false);
   assert.equal(sr.recordHeaders, false);
   assert.equal(sr.recordBody, false);
   assert.equal(sr.recordCrossOriginIframes, false);
@@ -142,8 +150,6 @@ test("PostHog opt-in session_recording privacy options & frozen __grexieSupportR
   assert.ok(sr.blockSelector.includes("[data-pii]"));
   assert.ok(sr.blockSelector.includes('input[type="file"]'));
   assert.ok(sr.blockSelector.includes("[data-qr]"));
-  assert.ok(sr.maskTextSelector.includes(".ph-mask"));
-  assert.ok(sr.maskTextSelector.includes("[data-pii-text]"));
 
   const netSanitized = sr.maskCapturedNetworkRequestFn({
     name: "https://honeypot.grexie.com/action/act_abc123456789?token=secret#wc=wc:123@2",
@@ -169,9 +175,10 @@ test("PostHog opt-in session_recording privacy options & frozen __grexieSupportR
     "https://honeypot.grexie.com/send/[redacted]"
   );
 
-  // Unconfigured bridge fails safe without throwing
-  const fakeWin = {};
-  const disabledBridge = analytics.installSupportReplayBridge(fakeWin, () => false, {});
+  // WALLET-001: installSupportReplayBridge MUST NOT expose window.__grexieSupportReplay
+  const fakeWin = { __grexieSupportReplay: { stale: true } };
+  const disabledBridge = analytics.installSupportReplayBridge(fakeWin, () => true, {});
+  assert.equal("__grexieSupportReplay" in fakeWin, false, "__grexieSupportReplay must be removed from window");
   assert.ok(Object.isFrozen(disabledBridge));
   assert.deepEqual(disabledBridge.optInSessionReplay(), {
     supported: false,
@@ -181,47 +188,43 @@ test("PostHog opt-in session_recording privacy options & frozen __grexieSupportR
   });
   assert.equal(disabledBridge.isSessionReplayActive(), false);
   assert.equal(disabledBridge.getSessionId(), null);
+  assert.equal(disabledBridge.getReplayUrl(), null);
 
-  // Opt-in bridge starts recording cleanly when PostHog is initialized
-  let recordingActive = false;
-  let capturedOverride = null;
+  // Even with a mock PostHog client, optInSessionReplay MUST NEVER call startSessionRecording or enable console recording!
+  let startCalled = false;
+  let consoleRecordingEnabled = false;
   const mockClient = {
-    startSessionRecording(override) {
-      capturedOverride = override;
-      recordingActive = true;
+    set_config(cfg) {
+      if (cfg?.enable_recording_console_log) consoleRecordingEnabled = true;
     },
-    stopSessionRecording() {
-      recordingActive = false;
+    startSessionRecording() {
+      startCalled = true;
     },
+    stopSessionRecording() {},
     sessionRecordingStarted() {
-      return recordingActive;
+      return startCalled;
     },
     get_session_id() {
       return "ses_replay_123";
     },
     get_session_replay_url() {
-      return "https://us.posthog.com/project/1/replay/ses_replay_123#secret=leak";
+      return "https://us.posthog.com/project/1/replay/ses_replay_123";
     },
   };
-  const enabledBridge = analytics.createSupportReplayBridge(() => true, mockClient);
-  assert.ok(Object.isFrozen(enabledBridge));
-  const res = enabledBridge.optInSessionReplay();
-  assert.deepEqual(capturedOverride, {
-    sampling: true,
-    linked_flag: true,
-    url_trigger: true,
-    event_trigger: true,
-  });
+  const strictBridge = analytics.createSupportReplayBridge(() => true, mockClient);
+  assert.ok(Object.isFrozen(strictBridge));
+  const res = strictBridge.optInSessionReplay();
+  assert.equal(startCalled, false, "startSessionRecording must NEVER be invoked on wallet origin");
+  assert.equal(consoleRecordingEnabled, false, "enable_recording_console_log must NEVER be enabled");
   assert.deepEqual(res, {
-    supported: true,
-    active: true,
-    sessionId: "ses_replay_123",
-    replayUrl: "https://us.posthog.com/project/1/replay/ses_replay_123",
+    supported: false,
+    active: false,
+    sessionId: null,
+    replayUrl: null,
   });
-  assert.equal(enabledBridge.isSessionReplayActive(), true);
-  assert.equal(enabledBridge.getSessionId(), "ses_replay_123");
-  enabledBridge.optOutSessionReplay();
-  assert.equal(enabledBridge.isSessionReplayActive(), false);
+  assert.equal(strictBridge.isSessionReplayActive(), false);
+  assert.equal(strictBridge.getSessionId(), null);
+  assert.equal(strictBridge.getReplayUrl(), null);
 });
 
 test("Early-boot console sanitizer scrubs secrets/PII in logs & Errors while preserving diagnostics", () => {

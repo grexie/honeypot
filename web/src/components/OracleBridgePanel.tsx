@@ -36,6 +36,7 @@ import {
   DEFAULT_VIEW_TTL_SECONDS,
   formatFortUnits,
   FORTSCAN_BRIDGE_PROTOCOL,
+  isBridgeSessionValidForAccount,
   MAX_NOTES_PER_DECRYPT_REQUEST,
   MAX_VIEW_TTL_SECONDS,
   randomSessionId,
@@ -43,6 +44,7 @@ import {
   simulateFortitudeWriteCall,
   validateContractActivityScope,
   verifyAndBuildAuditReceipt,
+  verifyOracleBridgeChainIdentity,
   type DecryptedContractActivityView,
   type DecryptedNoteView,
   type EncryptedNoteWire,
@@ -56,12 +58,14 @@ import {
 } from "../services/oracleBridge";
 
 interface ActiveViewSession {
+  accountId: string;
   grant: ViewSessionGrant;
   scope?: { minBlockHeight?: number; maxBlockHeight?: number; contractAddresses?: string[] };
   decryptedCount: number;
 }
 
 interface ActiveWriteSession {
+  accountId: string;
   grant: WriteSessionGrant;
   contractAllowlist?: string[];
   submittedCount: number;
@@ -146,6 +150,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
   const [writeSession, setWriteSession] = useState<ActiveWriteSession | null>(null);
   const [consentQueue, setConsentQueue] = useState<PendingConsent[]>([]);
   const [simFailAck, setSimFailAck] = useState(false);
+  const [highRiskAck, setHighRiskAck] = useState(false);
   const [busy, setBusy] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [lastLog, setLastLog] = useState<string | null>(null);
@@ -158,15 +163,35 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
   const [localActivityView, setLocalActivityView] =
     useState<DecryptedContractActivityView | null>(null);
 
+  const prevAccountIdRef = useRef<string | null>(activeAccount?.id ?? null);
+
   useEffect(() => {
-    // Zeroize wallet-origin decrypted views immediately on lock, account switch, or view-session expiry/revoke.
+    // Zeroize wallet-origin decrypted views immediately on lock or view-session expiry/revoke.
     if (!unlocked || !viewSession) {
       setLocalNotesView(null);
       setLocalActivityView(null);
     }
-  }, [unlocked, activeAccount?.id, viewSession]);
+    if (!unlocked) {
+      setViewSession(null);
+      setWriteSession(null);
+    }
+  }, [unlocked, viewSession]);
 
   useEffect(() => {
+    // INTERCHAIN-001: Strictly bind viewSession and writeSession to activeAccountId —
+    // automatically clear/revoke active sessions whenever the user switches accounts!
+    const nextId = activeAccount?.id ?? null;
+    if (prevAccountIdRef.current !== null && prevAccountIdRef.current !== nextId) {
+      const hadActive = Boolean(viewSessionRef.current || writeSessionRef.current);
+      setViewSession(null);
+      setWriteSession(null);
+      viewSessionRef.current = null;
+      writeSessionRef.current = null;
+      if (hadActive) {
+        setLastLog("Active bridge sessions revoked automatically on account switch.");
+      }
+    }
+    prevAccountIdRef.current = nextId;
     setLocalNotesView(null);
     setLocalActivityView(null);
   }, [activeAccount?.id]);
@@ -273,8 +298,18 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
 
         case "fort_decryptNotes": {
           const vs = viewSessionRef.current;
-          if (!vs || vs.grant.sessionId !== params.sessionId) {
-            replyErr(req.id, "UNAUTHORIZED", "Invalid or revoked read-only view session.");
+          if (
+            !vs ||
+            !isBridgeSessionValidForAccount(
+              {
+                accountId: vs.accountId,
+                sessionId: vs.grant.sessionId,
+              },
+              params.sessionId,
+              acct.id
+            )
+          ) {
+            replyErr(req.id, "UNAUTHORIZED", "Invalid, revoked, or wrong-account read-only view session.");
             return;
           }
           if (Date.now() >= vs.grant.expiresAtMs) {
@@ -330,8 +365,18 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
 
         case "fort_decryptContractActivity": {
           const vs = viewSessionRef.current;
-          if (!vs || vs.grant.sessionId !== params.sessionId) {
-            replyErr(req.id, "UNAUTHORIZED", "Invalid or revoked read-only view session.");
+          if (
+            !vs ||
+            !isBridgeSessionValidForAccount(
+              {
+                accountId: vs.accountId,
+                sessionId: vs.grant.sessionId,
+              },
+              params.sessionId,
+              acct.id
+            )
+          ) {
+            replyErr(req.id, "UNAUTHORIZED", "Invalid, revoked, or wrong-account read-only view session.");
             return;
           }
           if (Date.now() >= vs.grant.expiresAtMs) {
@@ -393,8 +438,18 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
 
         case "fort_exportAuditReceipt": {
           const vs = viewSessionRef.current;
-          if (!vs || vs.grant.sessionId !== params.sessionId) {
-            replyErr(req.id, "UNAUTHORIZED", "Invalid or revoked read-only view session.");
+          if (
+            !vs ||
+            !isBridgeSessionValidForAccount(
+              {
+                accountId: vs.accountId,
+                sessionId: vs.grant.sessionId,
+              },
+              params.sessionId,
+              acct.id
+            )
+          ) {
+            replyErr(req.id, "UNAUTHORIZED", "Invalid, revoked, or wrong-account read-only view session.");
             return;
           }
           if (Date.now() >= vs.grant.expiresAtMs) {
@@ -465,8 +520,18 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
 
         case "fort_requestWriteCall": {
           const ws = writeSessionRef.current;
-          if (!ws || ws.grant.writeSessionId !== params.writeSessionId) {
-            replyErr(req.id, "UNAUTHORIZED", "Invalid or revoked write session.");
+          if (
+            !ws ||
+            !isBridgeSessionValidForAccount(
+              {
+                accountId: ws.accountId,
+                sessionId: ws.grant.writeSessionId,
+              },
+              params.writeSessionId,
+              acct.id
+            )
+          ) {
+            replyErr(req.id, "UNAUTHORIZED", "Invalid, revoked, or wrong-account write session.");
             return;
           }
           const contractAddress = String(params.contractAddress || "").trim().toLowerCase();
@@ -515,6 +580,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
           const attachedBaseUnits = assembled.attachedValue;
 
           setSimFailAck(false);
+          setHighRiskAck(false);
           setConsentQueue((q) => [
             ...q,
             {
@@ -680,7 +746,12 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
           maxNotesPerRequest: MAX_NOTES_PER_DECRYPT_REQUEST,
           capabilities: ["decrypt_notes", "decrypt_contract_activity", "export_audit_receipt"],
         };
-        setViewSession({ grant, scope: currentConsent.scope, decryptedCount: 0 });
+        setViewSession({
+          accountId: activeAccount.id,
+          grant,
+          scope: currentConsent.scope,
+          decryptedCount: 0,
+        });
         setLastLog(
           `Approved ${Math.round(currentConsent.ttlSeconds / 60)}m read-only view session (zero spend access).`
         );
@@ -699,6 +770,7 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
           walletLabel: `Honeypot, ${activeAccount.label}`,
         };
         setWriteSession({
+          accountId: activeAccount.id,
           grant,
           contractAllowlist: currentConsent.contractAllowlist,
           submittedCount: 0,
@@ -810,6 +882,11 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
         if (currentConsent.simResult && !currentConsent.simResult.ok && !simFailAck) {
           throw new Error("Check the acknowledgement box to proceed despite dry-run simulation failure.");
         }
+        if (currentConsent.assembled.isHighRisk && !highRiskAck) {
+          throw new Error(
+            "Check the high-risk approval/selector acknowledgement box before signing this write call."
+          );
+        }
         await onAuthorizeAction("Sign Fortitude contract call");
         const net = findFortNetwork(currentConsent.chainId);
         if (!net || net.isComingSoon) {
@@ -820,13 +897,18 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
           getFortitudeStatus(net),
           getFortitudeFinalityLatest(net),
         ]);
-        // Prefer pinned network genesisHash and verify live status agrees (`WALLET-003`)!
-        const statusGen = (status.genesis_hash || "").replace(/^0x/i, "").toLowerCase();
-        const pinnedGen = (net.genesisHash || "").replace(/^0x/i, "").toLowerCase();
-        if (pinnedGen && statusGen && pinnedGen !== statusGen) {
-          throw new Error("RPC genesis_hash disagrees with Honeypot's pinned network genesisHash.");
+        // INTERCHAIN-001: Verify non-empty genesisHash AND cross-check live RPC
+        // status.chain_id === finality.chain_id === requestedChainId before signing!
+        const chainCheck = verifyOracleBridgeChainIdentity({
+          requestedChainId: currentConsent.chainId,
+          pinnedGenesisHash: net.genesisHash,
+          liveStatus: status,
+          liveFinality: finality,
+        });
+        if (!chainCheck.ok) {
+          throw new Error(chainCheck.error);
         }
-        const effectiveGenesis = pinnedGen || statusGen;
+        const effectiveGenesis = chainCheck.genesisHash;
         const { notes, commitments, commitmentsByEpoch } = await getFortitudeUnspentNotes(
           net,
           boundAccount.fortitude
@@ -1072,7 +1154,19 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
                 id="hp-bridge-acct-select"
                 className="hp-select"
                 value={activeAccount.id}
-                onChange={(e) => onSelectAccount(e.target.value)}
+                onChange={(e) => {
+                  const nextAccountId = e.target.value;
+                  if (nextAccountId !== activeAccount.id) {
+                    setViewSession(null);
+                    setWriteSession(null);
+                    viewSessionRef.current = null;
+                    writeSessionRef.current = null;
+                    setLocalNotesView(null);
+                    setLocalActivityView(null);
+                    setLastLog("Active bridge sessions revoked on account switch.");
+                  }
+                  onSelectAccount(nextAccountId);
+                }}
                 style={{ width: "auto", maxWidth: 260, padding: "7px 32px 7px 11px", fontSize: "13px" }}
               >
                 {fortAccounts.map((a) => (
@@ -1207,6 +1301,74 @@ export const OracleBridgePanel: React.FC<OracleBridgePanelProps> = ({
                       {currentConsent.assembled.methodSignature} (0x{currentConsent.assembled.selectorHex})
                     </strong>
                   </div>
+                  {currentConsent.assembled.decodedFrc20 && (
+                    <div
+                      style={{
+                        padding: "8px 10px",
+                        borderRadius: 8,
+                        background: currentConsent.assembled.decodedFrc20.isUnlimited
+                          ? "rgba(248, 113, 113, 0.12)"
+                          : "rgba(147, 64, 255, 0.08)",
+                        border: currentConsent.assembled.decodedFrc20.isUnlimited
+                          ? "1px solid rgba(248, 113, 113, 0.45)"
+                          : "1px solid rgba(147, 64, 255, 0.25)",
+                        fontSize: "12px",
+                        display: "grid",
+                        gap: 4,
+                      }}
+                    >
+                      <div style={{ fontWeight: 700, color: "var(--text)" }}>
+                        Clear-Signed Call: {currentConsent.assembled.decodedFrc20.action}
+                      </div>
+                      {currentConsent.assembled.decodedFrc20.fromTagHex && (
+                        <div className="hp-mono" style={{ fontSize: "11px", wordBreak: "break-all" }}>
+                          From Tag: 0x{currentConsent.assembled.decodedFrc20.fromTagHex}
+                        </div>
+                      )}
+                      {currentConsent.assembled.decodedFrc20.tagHex && (
+                        <div className="hp-mono" style={{ fontSize: "11px", wordBreak: "break-all" }}>
+                          Target/Spender Tag: 0x{currentConsent.assembled.decodedFrc20.tagHex}
+                        </div>
+                      )}
+                      {currentConsent.assembled.decodedFrc20.rawAmount !== undefined && (
+                        <div className="hp-mono" style={{ fontSize: "11px" }}>
+                          Amount:{" "}
+                          {currentConsent.assembled.decodedFrc20.isUnlimited
+                            ? "UNLIMITED (MAX_UINT256 / >= 2^255)"
+                            : `${currentConsent.assembled.decodedFrc20.rawAmount.toString()} raw`}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {currentConsent.assembled.riskWarnings.length > 0 && (
+                    <div className="hp-alert error" style={{ marginBottom: 0, fontSize: "12px" }}>
+                      {currentConsent.assembled.riskWarnings.map((warn, idx) => (
+                        <div key={idx} style={{ display: "flex", alignItems: "flex-start", gap: 6, marginTop: idx > 0 ? 6 : 0 }}>
+                          <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+                          <span>{warn}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {currentConsent.assembled.isHighRisk && (
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        fontSize: "12px",
+                        color: "var(--danger)",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={highRiskAck}
+                        onChange={(e) => setHighRiskAck(e.target.checked)}
+                      />
+                      I have verified this high-risk approval/selector and want to sign it
+                    </label>
+                  )}
                   <div>
                     <span style={{ color: "var(--text-muted)", fontSize: "12px" }}>
                       Full Calldata ({currentConsent.assembled.fullCalldataBytes.length} bytes)

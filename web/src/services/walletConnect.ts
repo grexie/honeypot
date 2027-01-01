@@ -120,6 +120,8 @@ export interface SelfHealingRelaySocketOptions {
 
 const WS_CONNECTING = 0;
 const WS_OPEN = 1;
+const MAX_TOPICS_PER_SUBSCRIBE_FRAME = 16;
+const MAX_BACKLOG_RESYNC_ROUNDS = 8;
 
 class RelayPublishRejectedError extends Error {
   constructor(
@@ -207,8 +209,10 @@ export class SelfHealingRelaySocket {
   private started = false;
   private closed = false;
   private envListenersAttached = false;
+  private resyncRoundsThisConn = 0;
 
   public onMessage?: (env: RelayEnvelope) => void;
+  public onBacklogTruncated?: (info: { topics: string[]; resyncing: boolean; reason?: string }) => void;
 
   private readonly handleOnline = (): void => {
     if (this.closed || !this.started) return;
@@ -582,6 +586,7 @@ export class SelfHealingRelaySocket {
     sock.onopen = () => {
       if (this.ws !== sock || this.closed) return;
       this.reconnectAttempt = 0;
+      this.resyncRoundsThisConn = 0;
       this.clearWatchdog();
       if (this.heartbeatTimer !== null) clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = setInterval(() => {
@@ -589,12 +594,7 @@ export class SelfHealingRelaySocket {
       }, this.heartbeatMs);
 
       if (this.topics.size > 0) {
-        const topicsPayload = Array.from(this.topics.entries()).map(([topic, entry]) =>
-          entry.afterSk
-            ? { topic, auth: entry.auth, afterSk: entry.afterSk }
-            : { topic, auth: entry.auth }
-        );
-        this.sendJson({ type: "subscribe", topics: topicsPayload });
+        this.sendChunkedSubscribe(Array.from(this.topics.keys()));
       }
     };
 
@@ -610,18 +610,57 @@ export class SelfHealingRelaySocket {
       if (!msg || typeof msg !== "object") return;
 
       if (msg.type === "subscribed") {
+        const cursorsBefore = new Map<string, string | undefined>();
+        for (const [t, entry] of this.topics.entries()) {
+          cursorsBefore.set(t, entry.afterSk);
+        }
         if (Array.isArray(msg.messages)) {
           for (const env of msg.messages) {
             if (env && typeof env === "object") {
-              this.dispatchEnvelope(env as RelayEnvelope);
+              const relayEnv = env as RelayEnvelope;
+              if (typeof relayEnv.topic === "string" && typeof relayEnv.sk === "string" && relayEnv.sk) {
+                this.setCursor(relayEnv.topic, relayEnv.sk);
+              }
+              this.dispatchEnvelope(relayEnv);
             }
+          }
+        }
+        // WALLET-004: Explicit truncated / resync-required handling so >384 KiB backlogs are never silently dropped.
+        if (msg.truncated === true || msg.resyncRequired === true) {
+          const targetTopics: string[] = Array.isArray(msg.truncatedTopics) && msg.truncatedTopics.length > 0
+            ? msg.truncatedTopics.filter((t: unknown): t is string => typeof t === "string" && this.topics.has(t))
+            : Array.isArray(msg.topics)
+              ? msg.topics.filter((t: unknown): t is string => typeof t === "string" && this.topics.has(t))
+              : Array.from(this.topics.keys());
+          const progressedTopics = targetTopics.filter(
+            (t) => this.topics.get(t)?.afterSk !== cursorsBefore.get(t)
+          );
+          const canResync =
+            progressedTopics.length > 0 &&
+            this.resyncRoundsThisConn < MAX_BACKLOG_RESYNC_ROUNDS &&
+            this.ws === sock &&
+            sock.readyState === WS_OPEN;
+          try {
+            this.onBacklogTruncated?.({
+              topics: targetTopics,
+              resyncing: canResync,
+              reason: typeof msg.error === "string" ? msg.error : undefined,
+            });
+          } catch {}
+          if (canResync) {
+            this.resyncRoundsThisConn++;
+            this.sendChunkedSubscribe(progressedTopics);
           }
         }
         return;
       }
       if (msg.type === "message") {
         if (msg.message && typeof msg.message === "object") {
-          this.dispatchEnvelope(msg.message as RelayEnvelope);
+          const relayEnv = msg.message as RelayEnvelope;
+          if (typeof relayEnv.topic === "string" && typeof relayEnv.sk === "string" && relayEnv.sk) {
+            this.setCursor(relayEnv.topic, relayEnv.sk);
+          }
+          this.dispatchEnvelope(relayEnv);
         }
         return;
       }
@@ -632,6 +671,19 @@ export class SelfHealingRelaySocket {
           this.pendingPublishes.delete(msg.id);
           waiter.resolve();
         }
+        return;
+      }
+      if (msg.type === "error" && (msg.code === "BACKLOG_TRUNCATED" || msg.resyncRequired === true)) {
+        const affected: string[] = Array.isArray(msg.truncatedTopics)
+          ? msg.truncatedTopics.filter((t: unknown): t is string => typeof t === "string" && this.topics.has(t))
+          : Array.from(this.topics.keys());
+        try {
+          this.onBacklogTruncated?.({
+            topics: affected,
+            resyncing: false,
+            reason: typeof msg.error === "string" ? msg.error : "backlog truncated; resync required",
+          });
+        } catch {}
         return;
       }
       if (msg.type === "error" && msg.action === "publish" && typeof msg.id === "string") {
@@ -666,6 +718,25 @@ export class SelfHealingRelaySocket {
         this.scheduleReconnect();
       }
     };
+  }
+
+  private sendChunkedSubscribe(topicList: string[]): void {
+    const entries: Array<{ topic: string; auth: string; afterSk?: string }> = [];
+    for (const topic of topicList) {
+      const entry = this.topics.get(topic);
+      if (!entry) continue;
+      entries.push(
+        entry.afterSk
+          ? { topic, auth: entry.auth, afterSk: entry.afterSk }
+          : { topic, auth: entry.auth }
+      );
+    }
+    for (let i = 0; i < entries.length; i += MAX_TOPICS_PER_SUBSCRIBE_FRAME) {
+      this.sendJson({
+        type: "subscribe",
+        topics: entries.slice(i, i + MAX_TOPICS_PER_SUBSCRIBE_FRAME),
+      });
+    }
   }
 
   private dispatchEnvelope(env: RelayEnvelope): void {

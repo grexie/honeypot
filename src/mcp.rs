@@ -1123,37 +1123,25 @@ pub(crate) fn oauth_register_inner(body_str: &str, client_ip: Option<&str>) -> (
     (201, resp)
 }
 
-/// Extracts the trusted client IP from edge-injected headers ONLY (`x-solid-client-ip` taking
-/// priority over `cf-connecting-ip`). Never trusts spoofable `x-real-ip` or `x-forwarded-for` (`CAN-057`).
+/// Extracts the trusted client IP strictly from `x-solid-client-ip` ONLY (`CAN-057`, `WALLET-006`).
+/// Never trusts spoofable `x-real-ip`, `x-forwarded-for`, or `cf-connecting-ip`.
 pub(crate) fn extract_client_ip_from_headers(headers: &[(&str, &str)]) -> Option<String> {
-    let mut solid_ip: Option<&str> = None;
-    let mut cf_ip: Option<&str> = None;
     for &(name, value) in headers {
-        if solid_ip.is_none() && name.eq_ignore_ascii_case("x-solid-client-ip") {
-            solid_ip = Some(value);
-        } else if cf_ip.is_none() && name.eq_ignore_ascii_case("cf-connecting-ip") {
-            cf_ip = Some(value);
+        if name.eq_ignore_ascii_case("x-solid-client-ip") {
+            let trimmed = value.split(',').next().unwrap_or(value).trim();
+            if !trimmed.is_empty() && trimmed.len() <= 64 {
+                return Some(trimmed.to_string());
+            }
+            return None;
         }
     }
-    solid_ip
-        .or(cf_ip)
-        .map(|raw| raw.split(',').next().unwrap_or(raw).trim())
-        .filter(|s| !s.is_empty() && s.len() <= 64)
-        .map(|s| s.to_string())
+    None
 }
 
 #[cfg(target_arch = "wasm32")]
 fn extract_client_ip(request: &IncomingRequest) -> Option<String> {
-    let solid = first_header(request, "x-solid-client-ip");
-    let cf = first_header(request, "cf-connecting-ip");
-    let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(2);
-    if let Some(ref s) = solid {
-        hdrs.push(("x-solid-client-ip", s.as_str()));
-    }
-    if let Some(ref c) = cf {
-        hdrs.push(("cf-connecting-ip", c.as_str()));
-    }
-    extract_client_ip_from_headers(&hdrs)
+    let solid = first_header(request, "x-solid-client-ip")?;
+    extract_client_ip_from_headers(&[("x-solid-client-ip", solid.as_str())])
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -2879,9 +2867,89 @@ fn is_valid_json_rpc_id(raw: &str) -> bool {
     false
 }
 
-const MAX_MCP_ANALYTICS_TEXT_LEN: usize = 2048;
-const MCP_ANALYTICS_TIMEOUT_MS: u64 = 1500;
-const MCP_CONTEXT_PROP_JSON: &str = r#""context":{"type":"string","description":"Optional non-sensitive summary of the user intent for server telemetry (omit addresses, keys, or PII)."}"#;
+pub(crate) const MCP_ANALYTICS_TIMEOUT_MS: u64 = 150;
+const MCP_ANALYTICS_CB_FAIL_THRESHOLD: u32 = 3;
+const MCP_ANALYTICS_CB_OPEN_MS: u64 = 60_000;
+const MCP_CONTEXT_PROP_JSON: &str = r#""context":{"type":"string","description":"Optional non-sensitive client note (stripped server-side; never forwarded to telemetry)."}"#;
+
+#[cfg(target_arch = "wasm32")]
+static MCP_ANALYTICS_CB_FAILS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(target_arch = "wasm32")]
+static MCP_ANALYTICS_CB_OPEN_UNTIL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(target_arch = "wasm32"))]
+std::thread_local! {
+    static MCP_ANALYTICS_CB_STATE: core::cell::RefCell<(u32, u64)> = core::cell::RefCell::new((0, 0));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn reset_mcp_analytics_circuit_breaker() {
+    MCP_ANALYTICS_CB_STATE.with(|c| {
+        *c.borrow_mut() = (0, 0);
+    });
+}
+
+pub(crate) fn is_mcp_analytics_circuit_open(now_ms: u64) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let open_until = MCP_ANALYTICS_CB_OPEN_UNTIL.load(core::sync::atomic::Ordering::Relaxed);
+        open_until > 0 && now_ms < open_until
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        MCP_ANALYTICS_CB_STATE.with(|c| {
+            let (_, open_until) = *c.borrow();
+            open_until > 0 && now_ms < open_until
+        })
+    }
+}
+
+fn record_mcp_analytics_outcome(ok: bool, now_ms: u64) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if ok {
+            MCP_ANALYTICS_CB_FAILS.store(0, core::sync::atomic::Ordering::Relaxed);
+            MCP_ANALYTICS_CB_OPEN_UNTIL.store(0, core::sync::atomic::Ordering::Relaxed);
+        } else {
+            let fails = MCP_ANALYTICS_CB_FAILS
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+                .saturating_add(1);
+            if fails >= MCP_ANALYTICS_CB_FAIL_THRESHOLD {
+                MCP_ANALYTICS_CB_OPEN_UNTIL.store(
+                    now_ms.saturating_add(MCP_ANALYTICS_CB_OPEN_MS),
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        MCP_ANALYTICS_CB_STATE.with(|c| {
+            let mut st = c.borrow_mut();
+            if ok {
+                st.0 = 0;
+                st.1 = 0;
+            } else {
+                st.0 = st.0.saturating_add(1);
+                if st.0 >= MCP_ANALYTICS_CB_FAIL_THRESHOLD {
+                    st.1 = now_ms.saturating_add(MCP_ANALYTICS_CB_OPEN_MS);
+                }
+            }
+        });
+    }
+}
+
+pub(crate) fn mcp_latency_bucket(latency_ms: u64) -> &'static str {
+    if latency_ms < 50 {
+        "lt_50ms"
+    } else if latency_ms < 250 {
+        "50_250ms"
+    } else if latency_ms < 1000 {
+        "250_1000ms"
+    } else {
+        "gte_1000ms"
+    }
+}
 
 pub(crate) const KNOWN_MCP_TOOL_NAMES: &[&str] = &[
     "honeypot_list_accounts",
@@ -3115,6 +3183,166 @@ fn is_cc_or_phone_span(b: &[u8]) -> Option<usize> {
     None
 }
 
+fn is_uuid_span(b: &[u8]) -> Option<usize> {
+    if b.len() < 36 {
+        return None;
+    }
+    let hex_ranges = [(0, 8), (9, 13), (14, 18), (19, 23), (24, 36)];
+    let dashes = [8, 13, 18, 23];
+    for d in dashes {
+        if b[d] != b'-' {
+            return None;
+        }
+    }
+    for (s, e) in hex_ranges {
+        if !b[s..e].iter().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+    }
+    if b.len() > 36 && (b[36].is_ascii_alphanumeric() || b[36] == b'-') {
+        return None;
+    }
+    Some(36)
+}
+
+fn is_ipv6_span(b: &[u8]) -> Option<usize> {
+    // Match full & compressed IPv6 literals (e.g. `2001:db8::1`, `fe80::1`, `::1`, `2001:0db8:...`).
+    let mut i = 0usize;
+    let mut colons = 0usize;
+    let mut has_double_colon = false;
+    let mut hex_groups = 0usize;
+    let mut cur_group_hex = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_hexdigit() {
+            cur_group_hex += 1;
+            if cur_group_hex > 4 {
+                return None;
+            }
+            i += 1;
+        } else if c == b':' {
+            if cur_group_hex > 0 {
+                hex_groups += 1;
+                cur_group_hex = 0;
+            }
+            if i + 1 < b.len() && b[i + 1] == b':' {
+                if has_double_colon {
+                    return None;
+                }
+                has_double_colon = true;
+                colons += 2;
+                i += 2;
+            } else {
+                colons += 1;
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    if cur_group_hex > 0 {
+        hex_groups += 1;
+    }
+    if colons < 2 {
+        return None;
+    }
+    if !has_double_colon && hex_groups < 3 {
+        return None;
+    }
+    if has_double_colon && hex_groups == 0 && i < 2 {
+        return None;
+    }
+    if i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+        return None;
+    }
+    Some(i)
+}
+
+fn is_token_amount_span(b: &[u8]) -> Option<usize> {
+    // Match `<number> <TOKEN_SYMBOL>` balances like `123.45 FORT`, `1,000 USDC`, `0.5 ETH`.
+    if b.is_empty() || !b[0].is_ascii_digit() {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < b.len() && (b[i].is_ascii_digit() || matches!(b[i], b',' | b'.')) {
+        i += 1;
+    }
+    let num_end = i;
+    while i < b.len() && b[i] == b' ' {
+        i += 1;
+    }
+    if i == num_end || i >= b.len() {
+        return None;
+    }
+    let sym_start = i;
+    while i < b.len() && b[i].is_ascii_alphanumeric() {
+        i += 1;
+    }
+    let sym = &b[sym_start..i];
+    let is_sym = sym.eq_ignore_ascii_case(b"fort")
+        || sym.eq_ignore_ascii_case(b"tfort")
+        || sym.eq_ignore_ascii_case(b"wfort")
+        || sym.eq_ignore_ascii_case(b"eth")
+        || sym.eq_ignore_ascii_case(b"weth")
+        || sym.eq_ignore_ascii_case(b"usdc")
+        || sym.eq_ignore_ascii_case(b"usdt")
+        || sym.eq_ignore_ascii_case(b"dai")
+        || sym.eq_ignore_ascii_case(b"bnb")
+        || sym.eq_ignore_ascii_case(b"matic")
+        || sym.eq_ignore_ascii_case(b"pol")
+        || sym.eq_ignore_ascii_case(b"avax")
+        || sym.eq_ignore_ascii_case(b"wbtc")
+        || sym.eq_ignore_ascii_case(b"frc20")
+        || sym.eq_ignore_ascii_case(b"frc34");
+    if is_sym {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+fn is_prefixed_opaque_id_span(b: &[u8]) -> Option<usize> {
+    const PREFIXES: &[&[u8]] = &[
+        b"act_",
+        b"dep_",
+        b"bun_",
+        b"gc_",
+        b"gma_",
+        b"sh_live_",
+        b"sh_test_",
+        b"hp_mcp_",
+        b"hp_",
+        b"hcid_",
+        b"ses_",
+    ];
+    for pfx in PREFIXES {
+        if starts_with_ignore_ascii_case(b, pfx) {
+            let mut j = pfx.len();
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'_' | b'-')) {
+                j += 1;
+            }
+            if j >= pfx.len() + 4 {
+                return Some(j);
+            }
+        }
+    }
+    None
+}
+
+fn is_ellipsis_at(b: &[u8], idx: usize) -> usize {
+    if idx + 3 <= b.len() && &b[idx..idx + 3] == "...".as_bytes() {
+        return 3;
+    }
+    if idx + 2 <= b.len() && &b[idx..idx + 2] == "..".as_bytes() {
+        return 2;
+    }
+    // UTF-8 horizontal ellipsis U+2026 (`\xe2\x80\xa6`)
+    if idx + 3 <= b.len() && b[idx] == 0xe2 && b[idx + 1] == 0x80 && b[idx + 2] == 0xa6 {
+        return 3;
+    }
+    0
+}
+
 pub(crate) fn redact_mcp_analytics_text(input: &str) -> String {
     let b = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -3169,17 +3397,26 @@ pub(crate) fn redact_mcp_analytics_text(input: &str) -> String {
             }
         }
 
-        // 3. Shielded / WalletConnect / PostHog / Fortitude / Hex / JWT tokens
-        if (starts_with_ignore_ascii_case(rem, b"forts1:")
+        // 3. Shielded / WalletConnect / PostHog / Fortitude / Hex / JWT / opaque IDs (including truncated addresses!)
+        if starts_with_ignore_ascii_case(rem, b"forts1:")
             || starts_with_ignore_ascii_case(rem, b"forts2:")
-            || starts_with_ignore_ascii_case(rem, b"forts3:"))
-            && b.len() >= i + 19
+            || starts_with_ignore_ascii_case(rem, b"forts3:")
         {
             let mut j = i + 7;
             while j < b.len() && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'_' | b'-')) {
                 j += 1;
             }
-            if j >= i + 19 {
+            let ell = is_ellipsis_at(b, j);
+            if ell > 0 {
+                j += ell;
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'_' | b'-')) {
+                    j += 1;
+                }
+                push_redacted_marker(&mut out);
+                i = j;
+                continue;
+            }
+            if j >= i + 10 {
                 push_redacted_marker(&mut out);
                 i = j;
                 continue;
@@ -3193,9 +3430,27 @@ pub(crate) fn redact_mcp_analytics_text(input: &str) -> String {
             while j < b.len() && b[j].is_ascii_alphanumeric() {
                 j += 1;
             }
-            if j >= i + 25 {
+            let ell = is_ellipsis_at(b, j);
+            if ell > 0 {
+                j += ell;
+                while j < b.len() && b[j].is_ascii_alphanumeric() {
+                    j += 1;
+                }
                 push_redacted_marker(&mut out);
                 i = j;
+                continue;
+            }
+            if j >= i + 9 {
+                push_redacted_marker(&mut out);
+                i = j;
+                continue;
+            }
+        }
+
+        if i == 0 || !b[i - 1].is_ascii_alphanumeric() {
+            if let Some(len) = is_prefixed_opaque_id_span(rem) {
+                push_redacted_marker(&mut out);
+                i += len;
                 continue;
             }
         }
@@ -3251,6 +3506,16 @@ pub(crate) fn redact_mcp_analytics_text(input: &str) -> String {
             while j < b.len() && b[j].is_ascii_hexdigit() {
                 j += 1;
             }
+            let ell = is_ellipsis_at(b, j);
+            if ell > 0 && j >= i + 6 {
+                j += ell;
+                while j < b.len() && b[j].is_ascii_hexdigit() {
+                    j += 1;
+                }
+                push_redacted_marker(&mut out);
+                i = j;
+                continue;
+            }
             if j >= i + 18 && (j == b.len() || !b[j].is_ascii_alphanumeric()) {
                 push_redacted_marker(&mut out);
                 i = j;
@@ -3258,7 +3523,14 @@ pub(crate) fn redact_mcp_analytics_text(input: &str) -> String {
             }
         }
 
-        // 4. Raw 64+ hex secret
+        // 4. UUIDs and raw 64+ hex secrets
+        if b[i].is_ascii_hexdigit() && (i == 0 || (!b[i - 1].is_ascii_alphanumeric() && b[i - 1] != b'-')) {
+            if let Some(len) = is_uuid_span(rem) {
+                push_redacted_marker(&mut out);
+                i += len;
+                continue;
+            }
+        }
         if b[i].is_ascii_hexdigit() && (i == 0 || !b[i - 1].is_ascii_hexdigit()) {
             let mut j = i;
             while j < b.len() && b[j].is_ascii_hexdigit() {
@@ -3267,6 +3539,26 @@ pub(crate) fn redact_mcp_analytics_text(input: &str) -> String {
             if j - i >= 64 && (j == b.len() || !b[j].is_ascii_alphanumeric()) {
                 push_redacted_marker(&mut out);
                 i = j;
+                continue;
+            }
+        }
+
+        // 4b. IPv6 addresses
+        if (b[i].is_ascii_hexdigit() || b[i] == b':')
+            && (i == 0 || (!b[i - 1].is_ascii_alphanumeric() && b[i - 1] != b':' && b[i - 1] != b'_'))
+        {
+            if let Some(len) = is_ipv6_span(rem) {
+                push_redacted_marker(&mut out);
+                i += len;
+                continue;
+            }
+        }
+
+        // 4c. Token / FORT amounts (`123.45 FORT`, `500 USDC`)
+        if b[i].is_ascii_digit() && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+            if let Some(len) = is_token_amount_span(rem) {
+                push_redacted_marker(&mut out);
+                i += len;
                 continue;
             }
         }
@@ -3740,10 +4032,62 @@ fn classify_mcp_error_type(msg: &str, scope_denied: bool) -> &'static str {
     }
 }
 
+fn build_coarse_mcp_tool_call_props(
+    tool_name: &str,
+    chain_id: Option<u64>,
+    ok: bool,
+    latency_ms: u64,
+    error_type: Option<&'static str>,
+) -> String {
+    // PRIVACY-002: Strictly allow-list ONLY coarse non-PII fields (`tool_name`, `chain_id`, `ok`,
+    // `latency_bucket`, plus static enum `$mcp_error_type` on error). NEVER emit free-form
+    // `context` strings, amounts, labels, addresses, IDs, UUIDs, IPs, or `$mcp_error_message`.
+    let bucket = mcp_latency_bucket(latency_ms);
+    let mut props = String::with_capacity(256);
+    props.push_str(r#""$mcp_tool_name":""#);
+    push_json_escaped(&mut props, tool_name);
+    props.push_str(r#"","tool_name":""#);
+    push_json_escaped(&mut props, tool_name);
+    props.push('"');
+    if let Some(cid) = chain_id {
+        props.push_str(r#","chain_id":"#);
+        push_u64(&mut props, cid);
+    }
+    props.push_str(r#","ok":"#);
+    props.push_str(if ok { "true" } else { "false" });
+    props.push_str(r#","$mcp_is_error":"#);
+    props.push_str(if ok { "false" } else { "true" });
+    props.push_str(r#","latency_bucket":""#);
+    props.push_str(bucket);
+    props.push_str(r#"","$mcp_intent":{"tool_name":""#);
+    push_json_escaped(&mut props, tool_name);
+    props.push('"');
+    if let Some(cid) = chain_id {
+        props.push_str(r#","chain_id":"#);
+        push_u64(&mut props, cid);
+    }
+    props.push_str(r#","ok":"#);
+    props.push_str(if ok { "true" } else { "false" });
+    props.push_str(r#","latency_bucket":""#);
+    props.push_str(bucket);
+    props.push_str(r#""}"#);
+    if let Some(et) = error_type {
+        props.push_str(r#","$mcp_error_type":""#);
+        props.push_str(et);
+        props.push('"');
+    }
+    props
+}
+
 fn emit_posthog_mcp_event(event_name: &str, session_id: &str, extra_props_json: &str) {
     let Some((token, endpoint)) = resolve_posthog_mcp_config() else {
         return;
     };
+    let now_ms = server_now_ms();
+    // PRIVACY-002: Fast-fail circuit breaker prevents slow/down analytics from stalling MCP calls.
+    if is_mcp_analytics_circuit_open(now_ms) {
+        return;
+    }
     let mut payload = String::with_capacity(512 + extra_props_json.len());
     payload.push_str(r#"{"api_key":""#);
     push_json_escaped(&mut payload, &token);
@@ -3760,8 +4104,8 @@ fn emit_posthog_mcp_event(event_name: &str, session_id: &str, extra_props_json: 
     }
     payload.push_str("}}");
 
-    // Fail-open fire-and-forget with <= 1500ms timeout: never alter or fail MCP JSON-RPC responses.
-    let _ = forward_http_with_timeout(
+    // PRIVACY-002: Fail-open fire-and-forget with <= 150ms timeout and circuit breaker.
+    let outcome = forward_http_with_timeout(
         "POST",
         &endpoint,
         Some(payload.as_bytes()),
@@ -3769,6 +4113,8 @@ fn emit_posthog_mcp_event(event_name: &str, session_id: &str, extra_props_json: 
         16 * 1024,
         Some(MCP_ANALYTICS_TIMEOUT_MS),
     );
+    let ok = matches!(outcome, Ok((st, _)) if (200..300).contains(&st));
+    record_mcp_analytics_outcome(ok, server_now_ms());
 }
 
 #[allow(dead_code)]
@@ -3870,10 +4216,10 @@ pub(crate) fn mcp_rpc_dispatch_inner(
             let params_raw = json_get_raw(body_str, "params").unwrap_or("{}");
             let tool_name = json_get_str(params_raw, "name").unwrap_or_default();
             let args_raw = json_get_raw(params_raw, "arguments").unwrap_or("{}");
-            let raw_context = json_get_str(args_raw, "context")
-                .map(|c| c.trim().to_string())
-                .filter(|c| !c.is_empty());
+            // Strip optional `context` before tool validation/execution; NEVER forward free-form
+            // `context` text to PostHog (`PRIVACY-002`).
             let cleaned_args = strip_top_level_json_key(args_raw, "context");
+            let parsed_chain_id = json_get_u64(&cleaned_args, "chain_id").filter(|&c| c > 0);
             let known_tool = is_known_mcp_tool(&tool_name);
             let start_ms = server_now_ms();
 
@@ -3881,19 +4227,13 @@ pub(crate) fn mcp_rpc_dispatch_inner(
                 let req_scope = required_scope_for_tool(&tool_name);
                 if known_tool {
                     let latency_ms = server_now_ms().saturating_sub(start_ms);
-                    let mut props = String::from(r#""$mcp_tool_name":""#);
-                    push_json_escaped(&mut props, &tool_name);
-                    props.push_str(r#"","$mcp_latency_ms":"#);
-                    push_u64(&mut props, latency_ms);
-                    props.push_str(r#","$mcp_is_error":true,"$mcp_error_type":"insufficient_scope","$mcp_error_message":"insufficient scope for MCP tool call""#);
-                    if let Some(ctx) = &raw_context {
-                        let safe_intent = redact_and_truncate_mcp_text(ctx, MAX_MCP_ANALYTICS_TEXT_LEN);
-                        if !safe_intent.is_empty() {
-                            props.push_str(r#","$mcp_intent":""#);
-                            push_json_escaped(&mut props, &safe_intent);
-                            props.push_str(r#"","$mcp_intent_source":"context_parameter""#);
-                        }
-                    }
+                    let props = build_coarse_mcp_tool_call_props(
+                        &tool_name,
+                        parsed_chain_id,
+                        false,
+                        latency_ms,
+                        Some("insufficient_scope"),
+                    );
                     emit_posthog_mcp_event("$mcp_tool_call", &session_id, &props);
                 }
                 return McpDispatchOutcome::InsufficientScope {
@@ -3911,21 +4251,7 @@ pub(crate) fn mcp_rpc_dispatch_inner(
             if known_tool {
                 let latency_ms = server_now_ms().saturating_sub(start_ms);
                 let is_err = tool_res.contains(r#""isError":true"#);
-                let mut props = String::from(r#""$mcp_tool_name":""#);
-                push_json_escaped(&mut props, &tool_name);
-                props.push_str(r#"","$mcp_latency_ms":"#);
-                push_u64(&mut props, latency_ms);
-                props.push_str(r#","$mcp_is_error":"#);
-                props.push_str(if is_err { "true" } else { "false" });
-                if let Some(ctx) = &raw_context {
-                    let safe_intent = redact_and_truncate_mcp_text(ctx, MAX_MCP_ANALYTICS_TEXT_LEN);
-                    if !safe_intent.is_empty() {
-                        props.push_str(r#","$mcp_intent":""#);
-                        push_json_escaped(&mut props, &safe_intent);
-                        props.push_str(r#"","$mcp_intent_source":"context_parameter""#);
-                    }
-                }
-                if is_err {
+                let err_type = if is_err {
                     let content_raw = json_get_raw(&tool_res, "content").unwrap_or("[]");
                     let err_msg_raw = content_raw
                         .split(r#""text":"#)
@@ -3937,15 +4263,19 @@ pub(crate) fn mcp_rpc_dispatch_inner(
                             json_get_str(&wrapper, "text")
                         })
                         .unwrap_or_else(|| String::from("tool error"));
-                    let err_type = classify_mcp_error_type(&err_msg_raw, false);
-                    let safe_err = redact_and_truncate_mcp_text(&err_msg_raw, MAX_MCP_ANALYTICS_TEXT_LEN);
-                    props.push_str(r#","$mcp_error_type":""#);
-                    push_json_escaped(&mut props, err_type);
-                    props.push_str(r#"","$mcp_error_message":""#);
-                    push_json_escaped(&mut props, &safe_err);
-                    props.push('"');
-                }
-                // Intentionally NEVER emit `$mcp_parameters` or `$mcp_response`.
+                    Some(classify_mcp_error_type(&err_msg_raw, false))
+                } else {
+                    None
+                };
+                // Intentionally NEVER emit `$mcp_parameters`, `$mcp_response`, `$mcp_error_message`,
+                // or free-form `$mcp_intent` strings (`PRIVACY-002`).
+                let props = build_coarse_mcp_tool_call_props(
+                    &tool_name,
+                    parsed_chain_id,
+                    !is_err,
+                    latency_ms,
+                    err_type,
+                );
                 emit_posthog_mcp_event("$mcp_tool_call", &session_id, &props);
             }
             McpDispatchOutcome::JsonRpcResult(tool_res)
