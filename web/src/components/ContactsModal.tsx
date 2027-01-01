@@ -18,6 +18,7 @@ import {
 import {
   type AddressRequestItem,
   type PendingAddressRequest,
+  type PendingEmailVerificationRecord,
   type VaultContact,
   type VaultContactInboxKey,
   type VerifiedEmailRecord,
@@ -39,18 +40,22 @@ import {
   removeContactAddress,
   sendRequestEmailApi,
   sendRequestEmailBatchApi,
+  sha256EmailHex,
   startEmailVerifyApi,
   unlinkEmailApi,
   upsertContactManual,
 } from "../services/contacts";
 import {
-  DEFAULT_FORT_TFRC20_ADDR,
-  FORT_ADVISORY_POOL_MARANAIA_ADDR,
-  FORT_GRANTS_DAO_MARANAIA_ADDR,
-  FORT_INVESTOR_POOL_MARANAIA_ADDR,
   getKnownFortitudeContract,
+  type TokenConfig,
 } from "../services/tokens";
 import { IosSwitch } from "./IosSwitch";
+
+export interface WalletFortitudeTokenPreset {
+  chainId: number;
+  chainName: string;
+  token: TokenConfig;
+}
 
 export interface ContactsModalProps {
   vaultId: string;
@@ -59,6 +64,8 @@ export interface ContactsModalProps {
   contacts: VaultContact[];
   pendingRequests: PendingAddressRequest[];
   verifiedEmail?: VerifiedEmailRecord;
+  pendingEmailVerification?: PendingEmailVerificationRecord;
+  walletFortitudeTokens?: WalletFortitudeTokenPreset[];
   mcpShareContacts: boolean;
   initialTab?: "book" | "request" | "bulk" | "email";
   initialRequestPreset?: AddressRequestItem;
@@ -77,6 +84,9 @@ export interface ContactsModalProps {
     }>
   ) => Promise<void>;
   onUpdateVerifiedEmail: (rec: VerifiedEmailRecord | undefined) => Promise<void>;
+  onUpdatePendingEmailVerification: (
+    rec: PendingEmailVerificationRecord | undefined
+  ) => Promise<void>;
   onToggleMcpShareContacts: (enabled: boolean) => Promise<void>;
   onEnsureInboxKey: () => Promise<VaultContactInboxKey>;
   onSyncInbox: () => Promise<{ merged: number; rejected: number }>;
@@ -95,6 +105,8 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
   contacts,
   pendingRequests,
   verifiedEmail,
+  pendingEmailVerification,
+  walletFortitudeTokens = [],
   mcpShareContacts,
   initialTab = "book",
   initialRequestPreset,
@@ -102,6 +114,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
   onUpdatePendingRequests,
   onRecordCreatedRequests,
   onUpdateVerifiedEmail,
+  onUpdatePendingEmailVerification,
   onToggleMcpShareContacts,
   onEnsureInboxKey,
   onSyncInbox,
@@ -171,12 +184,24 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
 
   // Email verification state
   const [sesConfigured, setSesConfigured] = useState<boolean | null>(null);
-  const [verifyEmailInput, setVerifyEmailInput] = useState(verifiedEmail?.email || "");
+  const [serverVerifiedInfo, setServerVerifiedInfo] = useState<{
+    emailHash: string;
+    verifiedAtMs: number;
+  } | null>(null);
+  const [verifyEmailInput, setVerifyEmailInput] = useState(
+    verifiedEmail?.email || pendingEmailVerification?.email || ""
+  );
   const [verifyDisplayName, setVerifyDisplayName] = useState(
-    verifiedEmail?.displayName || requesterName || ""
+    verifiedEmail?.displayName || pendingEmailVerification?.displayName || requesterName || ""
   );
   const [verifyCodeInput, setVerifyCodeInput] = useState("");
-  const [verifyStepSent, setVerifyStepSent] = useState(false);
+  const [verifyStepSent, setVerifyStepSent] = useState(
+    Boolean(
+      !verifiedEmail &&
+        pendingEmailVerification &&
+        pendingEmailVerification.expiresAt > Date.now()
+    )
+  );
   const [emailBusy, setEmailBusy] = useState(false);
 
   useEffect(() => {
@@ -185,10 +210,35 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
       authToken,
       email: verifiedEmail?.email,
     })
-      .then((st) => {
+      .then(async (st) => {
         setSesConfigured(st.sesConfigured);
         if (verifiedEmail && !st.verified) {
-          void onUpdateVerifiedEmail(undefined);
+          await onUpdateVerifiedEmail(undefined);
+        }
+        if (st.hasVerifiedEmail && st.emailHash) {
+          setServerVerifiedInfo({
+            emailHash: st.emailHash,
+            verifiedAtMs: st.verifiedAtMs ?? Date.now(),
+          });
+          if (!verifiedEmail && pendingEmailVerification?.email) {
+            const h = await sha256EmailHex(pendingEmailVerification.email);
+            if (h === st.emailHash) {
+              const norm = pendingEmailVerification.email.trim().toLowerCase();
+              await onUpdateVerifiedEmail({
+                email: norm,
+                verifiedAt: st.verifiedAtMs ?? Date.now(),
+                displayName: pendingEmailVerification.displayName || undefined,
+              });
+              setVerifyStepSent(false);
+              setVerifyCodeInput("");
+              setBanner({
+                kind: "ok",
+                text: `Verified ${norm} and saved it in your Passkey-encrypted vault!`,
+              });
+            }
+          }
+        } else {
+          setServerVerifiedInfo(null);
         }
       })
       .catch(() => {});
@@ -345,119 +395,79 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
   const renderPresetBar = (
     setter: React.Dispatch<React.SetStateAction<AddressRequestItem[]>>
   ) => (
-    <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
       <button
         type="button"
         className="hp-btn-secondary"
-        style={{ padding: "4px 8px", fontSize: "0.71rem" }}
+        style={{ width: "auto", padding: "5px 10px", fontSize: "0.73rem" }}
         onClick={() =>
           appendPreset(setter, {
             id: makeItemId("evm"),
             kind: "evm",
-            chainId: 8453,
-            chainName: "Base",
-            tokenSymbol: "USDC",
-            label: "USDC Payment",
-            amount: "$40 USDC",
-          })
-        }
-      >
-        + EVM ($40 USDC)
-      </button>
-      <button
-        type="button"
-        className="hp-btn-secondary"
-        style={{ padding: "4px 8px", fontSize: "0.71rem" }}
-        onClick={() =>
-          appendPreset(setter, {
-            id: makeItemId("fort"),
-            kind: "fortitude_native",
-            chainId: 4314,
-            chainName: "Fortitude Maranaia",
-            tokenSymbol: "FORT",
-            label: "Native FORT (forts3:)",
+            label: "EVM Address",
             amount: "",
           })
         }
       >
-        + Native FORT
+        + EVM Address
       </button>
-      <button
-        type="button"
-        className="hp-btn-secondary"
-        style={{ padding: "4px 8px", fontSize: "0.71rem" }}
-        onClick={() =>
-          appendPreset(setter, {
-            id: makeItemId("inv"),
-            kind: "fortitude_tag40",
-            chainId: 4314,
-            chainName: "Fortitude Maranaia",
-            contract: FORT_INVESTOR_POOL_MARANAIA_ADDR,
-            label: "Grexie Investor Pool",
-          })
+      {walletFortitudeTokens.map(({ chainId, chainName, token }) => {
+        if (token.kind === "native") {
+          return (
+            <button
+              key={`native:${chainId}:${token.symbol}`}
+              type="button"
+              className="hp-btn-secondary"
+              style={{ width: "auto", padding: "5px 10px", fontSize: "0.73rem" }}
+              onClick={() =>
+                appendPreset(setter, {
+                  id: makeItemId("fort"),
+                  kind: "fortitude_native",
+                  chainId,
+                  chainName,
+                  tokenSymbol: token.symbol,
+                  label: `Native ${token.symbol} (forts3:)`,
+                  amount: "",
+                })
+              }
+            >
+              + Native {token.symbol}
+            </button>
+          );
         }
-      >
-        + Investor Pool
-      </button>
-      <button
-        type="button"
-        className="hp-btn-secondary"
-        style={{ padding: "4px 8px", fontSize: "0.71rem" }}
-        onClick={() =>
-          appendPreset(setter, {
-            id: makeItemId("adv"),
-            kind: "fortitude_tag40",
-            chainId: 4314,
-            chainName: "Fortitude Maranaia",
-            contract: FORT_ADVISORY_POOL_MARANAIA_ADDR,
-            label: "Grexie Advisory Pool",
-          })
+        if ((token.kind === "frc20" || token.kind === "frc34") && isValidFortAddress(token.address)) {
+          return (
+            <button
+              key={`ft:${chainId}:${token.address}`}
+              type="button"
+              className="hp-btn-secondary"
+              style={{ width: "auto", padding: "5px 10px", fontSize: "0.73rem" }}
+              onClick={() =>
+                appendPreset(setter, {
+                  id: makeItemId("tok"),
+                  kind: "fortitude_tag40",
+                  chainId,
+                  chainName,
+                  contract: token.address,
+                  tokenSymbol: token.symbol,
+                  label: token.name || token.symbol,
+                  amount: "",
+                })
+              }
+            >
+              + {token.symbol}
+            </button>
+          );
         }
-      >
-        + Advisory Pool
-      </button>
-      <button
-        type="button"
-        className="hp-btn-secondary"
-        style={{ padding: "4px 8px", fontSize: "0.71rem" }}
-        onClick={() =>
-          appendPreset(setter, {
-            id: makeItemId("tfrc20"),
-            kind: "fortitude_tag40",
-            chainId: 4314,
-            chainName: "Fortitude Maranaia",
-            contract: DEFAULT_FORT_TFRC20_ADDR,
-            tokenSymbol: "tFRC20",
-            label: "tFRC20 Token",
-          })
-        }
-      >
-        + tFRC20
-      </button>
-      <button
-        type="button"
-        className="hp-btn-secondary"
-        style={{ padding: "4px 8px", fontSize: "0.71rem" }}
-        onClick={() =>
-          appendPreset(setter, {
-            id: makeItemId("dao"),
-            kind: "fortitude_tag40",
-            chainId: 4314,
-            chainName: "Fortitude Maranaia",
-            contract: FORT_GRANTS_DAO_MARANAIA_ADDR,
-            label: "Fortitude Grants DAO",
-          })
-        }
-      >
-        + Grants DAO
-      </button>
+        return null;
+      })}
     </div>
   );
 
   const renderCustomContractAdder = (
     setter: React.Dispatch<React.SetStateAction<AddressRequestItem[]>>
   ) => (
-    <div style={{ display: "grid", gridTemplateColumns: "1fr auto auto", gap: 6, marginTop: 6 }}>
+    <div style={{ display: "grid", gridTemplateColumns: "1fr auto auto", gap: 6, marginTop: 8 }}>
       <input
         className="hp-input hp-mono"
         placeholder="Custom fort1… contract"
@@ -469,7 +479,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
         className="hp-select"
         value={String(customContractChain)}
         onChange={(e) => setCustomContractChain(e.target.value === "4134" ? 4134 : 4314)}
-        style={{ width: "auto", fontSize: "0.74rem", padding: "6px 8px" }}
+        style={{ width: "auto", minWidth: 82, fontSize: "0.74rem", padding: "6px 26px 6px 10px" }}
       >
         <option value="4314">4314</option>
         <option value="4134">4134</option>
@@ -477,7 +487,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
       <button
         type="button"
         className="hp-btn-secondary"
-        style={{ padding: "6px 10px", fontSize: "0.74rem" }}
+        style={{ width: "auto", padding: "6px 10px", fontSize: "0.74rem" }}
         onClick={() => {
           const clean = customContractInput.trim().toLowerCase();
           if (!isValidFortAddress(clean)) {
@@ -761,18 +771,48 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
       setBanner({ kind: "err", text: "Enter a valid email address." });
       return;
     }
+    const normEmail = verifyEmailInput.trim().toLowerCase();
+    const cleanName = verifyDisplayName.trim() || undefined;
     setEmailBusy(true);
     try {
-      await startEmailVerifyApi({
+      // If this exact email is already verified on the server for this vault (e.g. verified via
+      // email link in another tab before vault sync), link it directly into the encrypted vault!
+      const st = await fetchEmailStatusApi({
         vaultId,
         authToken,
-        email: verifyEmailInput.trim().toLowerCase(),
-        displayName: verifyDisplayName.trim() || requesterName,
+        email: normEmail,
+      });
+      if (st.verified) {
+        await onUpdateVerifiedEmail({
+          email: normEmail,
+          verifiedAt: st.verifiedAtMs ?? Date.now(),
+          displayName: cleanName,
+        });
+        setVerifyStepSent(false);
+        setVerifyCodeInput("");
+        setBanner({
+          kind: "ok",
+          text: `${normEmail} was already verified on the server and is now saved in your Passkey-encrypted vault!`,
+        });
+        return;
+      }
+
+      const startRes = await startEmailVerifyApi({
+        vaultId,
+        authToken,
+        email: normEmail,
+        displayName: cleanName || requesterName,
+      });
+      await onUpdatePendingEmailVerification({
+        email: normEmail,
+        displayName: cleanName,
+        requestedAt: Date.now(),
+        expiresAt: startRes.expiresAtMs,
       });
       setVerifyStepSent(true);
       setBanner({
         kind: "ok",
-        text: `Verification email sent from noreply@grexie.com to ${verifyEmailInput.trim()}. Click the link or enter the 6-digit code below.`,
+        text: `Verification email sent from noreply@grexie.com to ${normEmail}. Click the link (unlocking your Passkey if prompted) or enter the 6-digit code below.`,
       });
     } catch (err: any) {
       setBanner({ kind: "err", text: err?.message || "Failed to send verification email." });
@@ -786,14 +826,15 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
     setBanner(null);
     setEmailBusy(true);
     try {
+      const normEmail = verifyEmailInput.trim().toLowerCase();
       const res = await confirmEmailVerifyApi({
         vaultId,
         authToken,
-        email: verifyEmailInput.trim().toLowerCase(),
+        email: normEmail,
         code: verifyCodeInput.trim(),
       });
       await onUpdateVerifiedEmail({
-        email: verifyEmailInput.trim().toLowerCase(),
+        email: normEmail,
         verifiedAt: res.verifiedAtMs,
         displayName: verifyDisplayName.trim() || undefined,
       });
@@ -813,6 +854,10 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
     try {
       await unlinkEmailApi({ vaultId, authToken });
       await onUpdateVerifiedEmail(undefined);
+      await onUpdatePendingEmailVerification(undefined);
+      setServerVerifiedInfo(null);
+      setVerifyStepSent(false);
+      setVerifyCodeInput("");
       setBanner({ kind: "ok", text: "Verified email unlinked." });
     } catch (err: any) {
       setBanner({ kind: "err", text: err?.message || "Failed to unlink email." });
@@ -1373,7 +1418,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                   <label className="hp-label">Note (optional)</label>
                   <input
                     className="hp-input"
-                    placeholder="e.g. Q1 vesting + $40 USDC"
+                    placeholder="Optional note for recipient"
                     value={reqNote}
                     onChange={(e) => setReqNote(e.target.value)}
                   />
@@ -1476,7 +1521,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                 <textarea
                   className="hp-input hp-mono"
                   rows={5}
-                  placeholder={"Alice Smith, alice@example.com, email, $40 USDC\nBob Jones, , social, 250000 FORT"}
+                  placeholder={"Alice Smith, alice@example.com, email, 100 USDC\nBob Jones, , social, 50 FORT"}
                   value={bulkCsv}
                   onChange={(e) => setBulkCsv(e.target.value)}
                   style={{ fontSize: "0.75rem", resize: "vertical" }}
@@ -1610,6 +1655,8 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                   </strong>
                   {verifiedEmail?.email ? (
                     <span className="hp-badge green">Verified</span>
+                  ) : serverVerifiedInfo ? (
+                    <span className="hp-badge green">Verified on server</span>
                   ) : (
                     <span className="hp-badge">Not linked</span>
                   )}
@@ -1618,6 +1665,15 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                 {sesConfigured === false && (
                   <div className="hp-alert warn" style={{ marginBottom: 0, fontSize: "0.73rem" }}>
                     AWS SES credentials are not configured on this server instance yet; you can still create and share short links via copy/social/TSV.
+                  </div>
+                )}
+
+                {!verifiedEmail?.email && serverVerifiedInfo && (
+                  <div className="hp-alert" style={{ marginBottom: 0, fontSize: "0.74rem" }}>
+                    <strong>Email already verified on server:</strong> Because Honeypot only stores a
+                    SHA-256 hash on the server, re-enter that verified email address below to save it
+                    into your Passkey-encrypted vault without sending a new email (or unlink it to
+                    verify a different address).
                   </div>
                 )}
 
@@ -1658,8 +1714,22 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                       />
                       <button type="submit" className="hp-btn-primary" disabled={emailBusy}>
                         <Mail size={14} />
-                        {emailBusy ? "Sending Verification…" : "Send Verification Email"}
+                        {emailBusy
+                          ? "Checking / Sending…"
+                          : serverVerifiedInfo
+                            ? "Link Verified Email / Send New Verification"
+                            : "Send Verification Email"}
                       </button>
+                      {serverVerifiedInfo && (
+                        <button
+                          type="button"
+                          className="hp-btn-secondary"
+                          onClick={() => void handleUnlinkEmail()}
+                          disabled={emailBusy}
+                        >
+                          Unlink Server Email
+                        </button>
+                      )}
                     </form>
 
                     {verifyStepSent && (

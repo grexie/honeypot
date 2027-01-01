@@ -138,6 +138,13 @@ export interface VerifiedEmailRecord {
   displayName?: string;
 }
 
+export interface PendingEmailVerificationRecord {
+  email: string;
+  displayName?: string;
+  requestedAt: number;
+  expiresAt: number;
+}
+
 export interface VaultPayload {
   version: 1;
   createdAt: number;
@@ -198,6 +205,8 @@ export interface VaultPayload {
   pendingAddressRequests?: PendingAddressRequest[];
   /** User's verified email address (verified via `noreply@grexie.com`) stored in encrypted vault. */
   verifiedEmail?: VerifiedEmailRecord;
+  /** Pending email verification started from this vault (encrypted in vault, never plaintext on server). */
+  pendingEmailVerification?: PendingEmailVerificationRecord;
   customTokens: {
     chainKey: string;
     address: string;

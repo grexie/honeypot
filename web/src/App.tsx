@@ -84,14 +84,19 @@ import {
 import {
   ackConnectInboxApi,
   clearPendingConnectToken,
+  clearPendingVerifyEmailToken,
   confirmEmailVerifyApi,
   extractApproveAddressBatchFromLocation,
   extractConnectTokenFromLocation,
   extractVerifyEmailTokenFromLocation,
   fetchConnectInboxApi,
+  fetchEmailStatusApi,
   loadPendingConnectToken,
+  loadPendingVerifyEmailToken,
   mergeDecryptedConnectResponseIntoVault,
   savePendingConnectToken,
+  savePendingVerifyEmailToken,
+  sha256EmailHex,
   upsertContactsForCreatedRequests,
 } from "./services/contacts";
 import {
@@ -329,6 +334,20 @@ export const App: React.FC = () => {
     if (typeof window === "undefined") return null;
     return extractApproveAddressBatchFromLocation(window.location).batchId;
   });
+  const [pendingVerifyEmailToken, setPendingVerifyEmailToken] = useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    const extracted = extractVerifyEmailTokenFromLocation(window.location);
+    if (extracted.hadVerifyParam) {
+      if (extracted.token) {
+        savePendingVerifyEmailToken(extracted.token);
+        return extracted.token;
+      }
+      return null;
+    }
+    return loadPendingVerifyEmailToken();
+  });
+  const verifyingEmailTokenRef = useRef<string | null>(null);
+  const emailAutoReconciledRef = useRef<string | null>(null);
   const [showContacts, setShowContacts] = useState(false);
   const [contactsInitialTab, setContactsInitialTab] = useState<
     "book" | "request" | "bulk" | "email"
@@ -461,13 +480,10 @@ export const App: React.FC = () => {
           window.history.replaceState(null, "", extractedEmail.cleanUrl);
         } catch {}
         if (extractedEmail.token) {
-          void confirmEmailVerifyApi({ token: extractedEmail.token })
-            .then(() => {
-              flash("Email address verified for Honeypot Wallet!");
-            })
-            .catch((err: any) => {
-              flash(err?.message || "Email verification link is invalid or expired.");
-            });
+          // Defer server confirmation until the user unlocks their Passkey vault so the
+          // token is never burned before the verified email can be saved into the vault.
+          savePendingVerifyEmailToken(extractedEmail.token);
+          setPendingVerifyEmailToken(extractedEmail.token);
         }
       }
       return extracted.uri;
@@ -1177,6 +1193,108 @@ export const App: React.FC = () => {
     },
     [ensureVaultEncryptionKey, establishBrowserSession, flash]
   );
+
+  // Complete email verification link AFTER Passkey unlock so we bind it to the unlocked
+  // vault and immediately persist `verifiedEmail` inside the Passkey-encrypted payload.
+  useEffect(() => {
+    if (!session || !pendingVerifyEmailToken) return;
+    if (verifyingEmailTokenRef.current === pendingVerifyEmailToken) return;
+    verifyingEmailTokenRef.current = pendingVerifyEmailToken;
+    const tok = pendingVerifyEmailToken;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await confirmEmailVerifyApi({
+          token: tok,
+          vaultId: session.vaultId,
+          authToken: session.authToken,
+        });
+        if (cancelled) return;
+        clearPendingVerifyEmailToken();
+        setPendingVerifyEmailToken(null);
+        const pending = session.payload.pendingEmailVerification;
+        const existing = session.payload.verifiedEmail;
+        if (pending && res.emailHash && (await sha256EmailHex(pending.email)) === res.emailHash) {
+          const normEmail = pending.email.trim().toLowerCase();
+          await persistPayload((prev) => ({
+            ...prev,
+            verifiedEmail: {
+              email: normEmail,
+              verifiedAt: res.verifiedAtMs,
+              displayName: pending.displayName || prev.verifiedEmail?.displayName,
+            },
+            pendingEmailVerification: undefined,
+          }));
+          setContactsInitialTab("email");
+          setShowContacts(true);
+          flash(`Verified ${normEmail} and saved it in your Passkey vault!`);
+        } else if (
+          existing &&
+          res.emailHash &&
+          (await sha256EmailHex(existing.email)) === res.emailHash
+        ) {
+          setContactsInitialTab("email");
+          setShowContacts(true);
+          flash(`${existing.email} is verified in your Passkey vault.`);
+        } else {
+          setContactsInitialTab("email");
+          setShowContacts(true);
+          flash(
+            "Email verified on the server! Enter your email address once below to save it in your encrypted vault."
+          );
+        }
+      } catch (err: any) {
+        if (cancelled) return;
+        clearPendingVerifyEmailToken();
+        setPendingVerifyEmailToken(null);
+        flash(err?.message || "Email verification link is invalid or expired.");
+      } finally {
+        if (verifyingEmailTokenRef.current === tok) {
+          verifyingEmailTokenRef.current = null;
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [session, pendingVerifyEmailToken, persistPayload, flash]);
+
+  // If the user started verification in one tab and clicked the email link in another tab,
+  // auto-promote `pendingEmailVerification` -> `verifiedEmail` on vault unlock / sync.
+  useEffect(() => {
+    if (!session || session.payload.verifiedEmail) return;
+    const pending = session.payload.pendingEmailVerification;
+    if (!pending?.email) return;
+    const key = `${session.vaultId}:${pending.email.trim().toLowerCase()}`;
+    if (emailAutoReconciledRef.current === key) return;
+    emailAutoReconciledRef.current = key;
+    let cancelled = false;
+    void fetchEmailStatusApi({
+      vaultId: session.vaultId,
+      authToken: session.authToken,
+      email: pending.email.trim().toLowerCase(),
+    })
+      .then(async (st) => {
+        if (cancelled || !st.verified) return;
+        const normEmail = pending.email.trim().toLowerCase();
+        await persistPayload((prev) => {
+          if (prev.verifiedEmail?.email === normEmail) return prev;
+          return {
+            ...prev,
+            verifiedEmail: {
+              email: normEmail,
+              verifiedAt: st.verifiedAtMs ?? Date.now(),
+              displayName: pending.displayName || undefined,
+            },
+            pendingEmailVerification: undefined,
+          };
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [session, persistPayload]);
 
   const currentBalanceScope = activeAccount ? `${activeAccount.id}:${activeNetwork.key}` : "";
   const isInitialScopeLoading =
@@ -3270,6 +3388,7 @@ export const App: React.FC = () => {
             pendingTag40Request={pendingTag40Request}
             pendingConnectToken={pendingConnectToken}
             pendingBatchId={pendingApproveBatchId}
+            pendingVerifyEmailToken={pendingVerifyEmailToken}
           />
         </BulkAddressRequestApprovalPanel>
         {weakPassphraseModal}
@@ -3490,6 +3609,7 @@ export const App: React.FC = () => {
         pendingWcUri={pendingWcUri}
         pendingTag40Request={pendingTag40Request}
         pendingConnectToken={pendingConnectToken}
+        pendingVerifyEmailToken={pendingVerifyEmailToken}
       />
     );
   }
@@ -4800,6 +4920,18 @@ export const App: React.FC = () => {
           contacts={session.payload.contacts ?? []}
           pendingRequests={session.payload.pendingAddressRequests ?? []}
           verifiedEmail={session.payload.verifiedEmail}
+          pendingEmailVerification={session.payload.pendingEmailVerification}
+          walletFortitudeTokens={visibleNetworks
+            .filter((n) => n.kind === "fortitude" && !n.isComingSoon)
+            .flatMap((n) =>
+              getTokensForChain(n.key, session.payload.customTokens ?? [])
+                .filter((tok) => !tok.nonTransferable)
+                .map((tok) => ({
+                  chainId: n.chainId,
+                  chainName: n.name,
+                  token: tok,
+                }))
+            )}
           mcpShareContacts={Boolean(session.payload.mcpShareContacts)}
           initialTab={contactsInitialTab}
           initialRequestPreset={contactsInitialPreset}
@@ -4820,7 +4952,17 @@ export const App: React.FC = () => {
             });
           }}
           onUpdateVerifiedEmail={async (rec) => {
-            await persistPayload((prev) => ({ ...prev, verifiedEmail: rec }));
+            await persistPayload((prev) => ({
+              ...prev,
+              verifiedEmail: rec,
+              ...(rec ? { pendingEmailVerification: undefined } : {}),
+            }));
+          }}
+          onUpdatePendingEmailVerification={async (rec) => {
+            await persistPayload((prev) => ({
+              ...prev,
+              pendingEmailVerification: rec,
+            }));
           }}
           onToggleMcpShareContacts={async (enabled) => {
             let inboxKey = session.payload.contactInboxKey;

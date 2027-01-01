@@ -569,13 +569,17 @@ pub(crate) fn email_status_inner(body_str: &str) -> (u16, String) {
     };
     let stored = db::get_item(TABLE_MCP, &key, true).ok().flatten();
     let mut verified = false;
+    let mut has_verified_email = false;
     let mut verified_at_ms: Option<u64> = None;
+    let mut verified_email_hash: Option<String> = None;
     if let Some(item) = stored {
         let stored_hash = json_get_str(&item.attributes_json, "emailHash");
         let vat = json_get_u64(&item.attributes_json, "verifiedAtMs");
-        if let Some(ref sh) = stored_hash {
+        if let Some(sh) = stored_hash {
+            has_verified_email = true;
+            verified_email_hash = Some(sh.clone());
             if let Some(ref em) = check_email {
-                if is_valid_email(em) && ct_eq_ascii_hex(sh, &email_hash_hex(em)) {
+                if is_valid_email(em) && ct_eq_ascii_hex(&sh, &email_hash_hex(em)) {
                     verified = true;
                     verified_at_ms = vat;
                 }
@@ -588,11 +592,18 @@ pub(crate) fn email_status_inner(body_str: &str) -> (u16, String) {
 
     let mut out = String::from(r#"{"ok":true,"verified":"#);
     out.push_str(if verified { "true" } else { "false" });
+    out.push_str(r#","hasVerifiedEmail":"#);
+    out.push_str(if has_verified_email { "true" } else { "false" });
     out.push_str(r#","sesConfigured":"#);
     out.push_str(if cfg.is_configured() { "true" } else { "false" });
     if let Some(v) = verified_at_ms {
         out.push_str(r#","verifiedAtMs":"#);
         push_u64(&mut out, v);
+    }
+    if let Some(ref eh) = verified_email_hash {
+        out.push_str(r#","emailHash":""#);
+        push_json_escaped(&mut out, eh);
+        out.push('"');
     }
     out.push('}');
     (200, out)
@@ -769,6 +780,21 @@ pub(crate) fn email_verify_confirm_inner(body_str: &str) -> (u16, String) {
         if !trimmed.starts_with("emv_") || trimmed.len() != 52 {
             return (400, json_err_body("invalid verification token"));
         }
+        // Optional vault authentication: when the unlocked wallet submits `vaultId` + `authToken`
+        // alongside the link token, verify ownership BEFORE burning the token and support idempotent
+        // confirmation if the link was already clicked/prefetched for this same vault.
+        let authed_vid = {
+            let vid_in = json_get_str(body_str, "vaultId");
+            let auth_in = json_get_str(body_str, "authToken");
+            if vid_in.is_some() || auth_in.is_some() {
+                match verify_vault_credentials(vid_in.as_deref(), auth_in.as_deref()) {
+                    Ok((v, _)) => Some(v),
+                    Err((st, msg)) => return (st, json_err_body(msg)),
+                }
+            } else {
+                None
+            }
+        };
         let tok_hash = sha256_hex(trimmed.as_bytes());
         let key = db::KeyValue {
             pk: prefixed("EMAIL_VERIFY_TOK#", &tok_hash),
@@ -776,7 +802,32 @@ pub(crate) fn email_verify_confirm_inner(body_str: &str) -> (u16, String) {
         };
         let item = match db::get_item(TABLE_MCP, &key, true) {
             Ok(Some(it)) => it,
-            Ok(None) => return (404, json_err_body("verification link is invalid or already used")),
+            Ok(None) => {
+                if let Some(ref avid) = authed_vid {
+                    if let Ok(Some(ver_item)) = db::get_item(
+                        TABLE_MCP,
+                        &db::KeyValue {
+                            pk: prefixed("EMAIL_VERIFIED#", avid),
+                            sk: None,
+                        },
+                        true,
+                    ) {
+                        if let Some(sh) = json_get_str(&ver_item.attributes_json, "emailHash") {
+                            let vat = json_get_u64(&ver_item.attributes_json, "verifiedAtMs")
+                                .unwrap_or(now_ms);
+                            let mut out = String::from(
+                                r#"{"ok":true,"verified":true,"alreadyVerified":true,"verifiedAtMs":"#,
+                            );
+                            push_u64(&mut out, vat);
+                            out.push_str(r#","emailHash":""#);
+                            push_json_escaped(&mut out, &sh);
+                            out.push_str(r#""}"#);
+                            return (200, out);
+                        }
+                    }
+                }
+                return (404, json_err_body("verification link is invalid or already used"));
+            }
             Err(_) => return (503, json_err_body("verification store unavailable")),
         };
         let doc = &item.attributes_json;
@@ -791,6 +842,16 @@ pub(crate) fn email_verify_confirm_inner(body_str: &str) -> (u16, String) {
         let Some(vid) = json_get_str(doc, "vaultId") else {
             return (500, json_err_body("corrupted verification record"));
         };
+        if let Some(ref avid) = authed_vid {
+            if avid != &vid {
+                return (
+                    403,
+                    json_err_body(
+                        "This verification link belongs to a different Honeypot vault. Sign in with the vault that requested it.",
+                    ),
+                );
+            }
+        }
         let Some(eh) = json_get_str(doc, "emailHash") else {
             return (500, json_err_body("corrupted verification record"));
         };
@@ -816,6 +877,7 @@ pub(crate) fn email_verify_confirm_inner(body_str: &str) -> (u16, String) {
         if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
             return (400, json_err_body("verification code must be 6 digits"));
         }
+        let want_eh = email_hash_hex(&raw_email);
 
         let key = db::KeyValue {
             pk: prefixed("EMAIL_VERIFY_CODE#", &vid),
@@ -823,7 +885,34 @@ pub(crate) fn email_verify_confirm_inner(body_str: &str) -> (u16, String) {
         };
         let item = match db::get_item(TABLE_MCP, &key, true) {
             Ok(Some(it)) => it,
-            Ok(None) => return (404, json_err_body("no pending email verification found")),
+            Ok(None) => {
+                // Idempotent fallback: if the user already clicked the email link in another tab,
+                // `EMAIL_VERIFY_CODE#` was consumed while `EMAIL_VERIFIED#` holds this exact emailHash.
+                if let Ok(Some(ver_item)) = db::get_item(
+                    TABLE_MCP,
+                    &db::KeyValue {
+                        pk: prefixed("EMAIL_VERIFIED#", &vid),
+                        sk: None,
+                    },
+                    true,
+                ) {
+                    if let Some(sh) = json_get_str(&ver_item.attributes_json, "emailHash") {
+                        if ct_eq_ascii_hex(&sh, &want_eh) {
+                            let vat = json_get_u64(&ver_item.attributes_json, "verifiedAtMs")
+                                .unwrap_or(now_ms);
+                            let mut out = String::from(
+                                r#"{"ok":true,"verified":true,"alreadyVerified":true,"verifiedAtMs":"#,
+                            );
+                            push_u64(&mut out, vat);
+                            out.push_str(r#","emailHash":""#);
+                            push_json_escaped(&mut out, &sh);
+                            out.push_str(r#""}"#);
+                            return (200, out);
+                        }
+                    }
+                }
+                return (404, json_err_body("no pending email verification found"));
+            }
             Err(_) => return (503, json_err_body("verification store unavailable")),
         };
         let doc = &item.attributes_json;
@@ -841,7 +930,6 @@ pub(crate) fn email_verify_confirm_inner(body_str: &str) -> (u16, String) {
         let Some(stored_ch) = json_get_str(doc, "codeHash") else {
             return (500, json_err_body("corrupted verification record"));
         };
-        let want_eh = email_hash_hex(&raw_email);
         let mut preimage = String::with_capacity(vid.len() + want_eh.len() + 16);
         preimage.push_str(&vid);
         preimage.push(':');
@@ -895,7 +983,9 @@ pub(crate) fn email_verify_confirm_inner(body_str: &str) -> (u16, String) {
 
     let mut out = String::from(r#"{"ok":true,"verified":true,"verifiedAtMs":"#);
     push_u64(&mut out, now_ms);
-    out.push('}');
+    out.push_str(r#","emailHash":""#);
+    push_json_escaped(&mut out, &email_hash);
+    out.push_str(r#""}"#);
     (200, out)
 }
 

@@ -614,6 +614,41 @@ export function extractApproveAddressBatchFromLocation(loc: {
   };
 }
 
+export function savePendingVerifyEmailToken(token: string): void {
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      sessionStorage.setItem(PENDING_VERIFY_EMAIL_TOKEN_KEY, token);
+    }
+  } catch {}
+}
+
+export function loadPendingVerifyEmailToken(): string | null {
+  try {
+    if (typeof sessionStorage === "undefined") return null;
+    const raw = sessionStorage.getItem(PENDING_VERIFY_EMAIL_TOKEN_KEY);
+    return raw && raw.startsWith("emv_") ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearPendingVerifyEmailToken(): void {
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      sessionStorage.removeItem(PENDING_VERIFY_EMAIL_TOKEN_KEY);
+    }
+  } catch {}
+}
+
+export async function sha256EmailHex(email: string): Promise<string> {
+  const norm = email.trim().toLowerCase();
+  const data = new TextEncoder().encode(norm);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
 export function savePendingConnectToken(token: string): void {
   try {
     if (typeof sessionStorage !== "undefined") {
@@ -930,7 +965,13 @@ export async function ackConnectInboxApi(
 export async function fetchEmailStatusApi(
   args: { vaultId: string; authToken: string; email?: string },
   fetchFn: typeof fetch = fetch
-): Promise<{ verified: boolean; sesConfigured: boolean; verifiedAtMs?: number }> {
+): Promise<{
+  verified: boolean;
+  hasVerifiedEmail: boolean;
+  sesConfigured: boolean;
+  verifiedAtMs?: number;
+  emailHash?: string;
+}> {
   const res = await fetchFn("/api/email/status", {
     method: "POST",
     credentials: "same-origin",
@@ -944,8 +985,10 @@ export async function fetchEmailStatusApi(
   }
   return {
     verified: Boolean(data.verified),
+    hasVerifiedEmail: Boolean(data.hasVerifiedEmail ?? data.verified),
     sesConfigured: Boolean(data.sesConfigured),
     verifiedAtMs: typeof data.verifiedAtMs === "number" ? data.verifiedAtMs : undefined,
+    emailHash: typeof data.emailHash === "string" ? data.emailHash : undefined,
   };
 }
 
@@ -969,10 +1012,15 @@ export async function startEmailVerifyApi(
 
 export async function confirmEmailVerifyApi(
   args:
-    | { token: string }
+    | { token: string; vaultId?: string; authToken?: string }
     | { vaultId: string; authToken: string; email: string; code: string },
   fetchFn: typeof fetch = fetch
-): Promise<{ verified: true; verifiedAtMs: number }> {
+): Promise<{
+  verified: true;
+  verifiedAtMs: number;
+  emailHash?: string;
+  alreadyVerified?: boolean;
+}> {
   const res = await fetchFn("/api/email/verify/confirm", {
     method: "POST",
     credentials: "same-origin",

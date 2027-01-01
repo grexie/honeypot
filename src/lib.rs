@@ -9125,10 +9125,52 @@ mod tests {
         let mail2 = String::from_utf8(captured_mock_http_requests()[0].body.clone().unwrap()).unwrap();
         let emv_pos = mail2.find("emv_").unwrap();
         let link_tok = &mail2[emv_pos..emv_pos + 52];
-        let (lt_st, _) = ses::email_verify_confirm_inner(&format!(r#"{{"token":"{link_tok}"}}"#));
-        assert_eq!(lt_st, 200);
-        // Single-use link token fails on replay
+
+        // Wrong vault attempting to confirm another vault's link token gets 403 WITHOUT burning the token!
+        let other_tok = "9999999999999999999999999999999999999999999999999999999999999999";
+        create_test_vault(
+            "hp_email_other",
+            other_tok,
+            "8888888888888888888888888888888888888888888888888888888888888888",
+            1000,
+        );
+        assert_eq!(
+            ses::email_verify_confirm_inner(&format!(
+                r#"{{"token":"{link_tok}","vaultId":"hp_email_other","authToken":"{other_tok}"}}"#
+            ))
+            .0,
+            403
+        );
+
+        // Correct unlocked vault confirms link token and receives `emailHash`
+        let (lt_st, lt_body) = ses::email_verify_confirm_inner(&format!(
+            r#"{{"token":"{link_tok}","vaultId":"hp_email_v1","authToken":"{tok}"}}"#
+        ));
+        assert_eq!(lt_st, 200, "link verify failed: {lt_body}");
+        assert!(lt_body.contains(r#""emailHash":""#));
+
+        // Unauthenticated replay of single-use link token still fails with 404
         assert_eq!(ses::email_verify_confirm_inner(&format!(r#"{{"token":"{link_tok}"}}"#)).0, 404);
+
+        // Authenticated same-vault retry of 6-digit code OR link token succeeds idempotently (alreadyVerified)
+        let (idem_code_st, idem_code_body) = ses::email_verify_confirm_inner(&format!(
+            r#"{{"vaultId":"hp_email_v1","authToken":"{tok}","email":"tim@grexie.com","code":"000000"}}"#
+        ));
+        assert_eq!(idem_code_st, 200);
+        assert!(idem_code_body.contains(r#""alreadyVerified":true"#));
+        let (idem_link_st, idem_link_body) = ses::email_verify_confirm_inner(&format!(
+            r#"{{"token":"{link_tok}","vaultId":"hp_email_v1","authToken":"{tok}"}}"#
+        ));
+        assert_eq!(idem_link_st, 200);
+        assert!(idem_link_body.contains(r#""alreadyVerified":true"#));
+
+        // Status endpoint reports `hasVerifiedEmail: true` + `emailHash` for vault reconciliation
+        let (st_ok, st_body) = ses::email_status_inner(&format!(
+            r#"{{"vaultId":"hp_email_v1","authToken":"{tok}"}}"#
+        ));
+        assert_eq!(st_ok, 200);
+        assert!(st_body.contains(r#""hasVerifiedEmail":true"#));
+        assert!(st_body.contains(r#""emailHash":""#));
 
         clear_mock_env_vars();
         set_mock_http_response(None);

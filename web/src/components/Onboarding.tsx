@@ -71,6 +71,7 @@ interface OnboardingProps {
   pendingTag40Request?: PendingTag40Request | null;
   pendingConnectToken?: string | null;
   pendingBatchId?: string | null;
+  pendingVerifyEmailToken?: string | null;
 }
 
 type Mode = "home" | "restore" | "passphrase-fallback";
@@ -81,6 +82,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({
   pendingTag40Request,
   pendingConnectToken,
   pendingBatchId,
+  pendingVerifyEmailToken,
 }) => {
   const localRec = loadLocalVaultRecord();
   const theme = useTheme();
@@ -561,6 +563,13 @@ export const Onboarding: React.FC<OnboardingProps> = ({
           <div className="hp-alert">
             <strong>Bulk Address Requests Waiting:</strong> Unlock your Honeypot to review and
             approve generating the staged <code>/connect</code> request links with your Passkey.
+          </div>
+        )}
+
+        {pendingVerifyEmailToken && (
+          <div className="hp-alert">
+            <strong>Email Verification Ready:</strong> Unlock your Honeypot with your Passkey to
+            confirm and save your verified email address inside your encrypted vault.
           </div>
         )}
 
