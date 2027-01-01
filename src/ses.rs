@@ -1069,6 +1069,54 @@ fn describe_request_item_plain(item_raw: &str) -> String {
     line
 }
 
+fn extract_bare_email_addr(from_header: &str) -> &str {
+    let trimmed = from_header.trim();
+    if let (Some(lt), Some(gt)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
+        if lt < gt {
+            return trimmed[lt + 1..gt].trim();
+        }
+    }
+    trimmed
+}
+
+fn format_from_with_display_name(display_name: &str, base_from: &str) -> String {
+    let addr = extract_bare_email_addr(base_from);
+    let mut clean = String::with_capacity(display_name.len().min(72));
+    let mut last_ws = true;
+    for ch in display_name.chars() {
+        if clean.len() >= 72 {
+            break;
+        }
+        // RFC 5322 quoted-string safe printable ASCII only (strip quotes/backslashes/angle brackets/controls)
+        if ch.is_ascii_control() || matches!(ch, '"' | '\\' | '<' | '>') {
+            continue;
+        }
+        if !ch.is_ascii() {
+            continue;
+        }
+        if ch.is_ascii_whitespace() {
+            if !last_ws && !clean.is_empty() {
+                clean.push(' ');
+                last_ws = true;
+            }
+        } else {
+            clean.push(ch);
+            last_ws = false;
+        }
+    }
+    let clean = clean.trim();
+    if clean.is_empty() || addr.is_empty() {
+        return base_from.to_string();
+    }
+    let mut out = String::with_capacity(clean.len() + addr.len() + 6);
+    out.push('"');
+    out.push_str(clean);
+    out.push_str("\" <");
+    out.push_str(addr);
+    out.push('>');
+    out
+}
+
 fn send_single_address_request_email(
     cfg: &SesConfig,
     vault_id: &str,
@@ -1214,9 +1262,15 @@ fn send_single_address_request_email(
     html.push_str(&safe_sender);
     html.push_str("</p></div></body></html>");
 
+    let from_header = if requester_name == "A Honeypot user" {
+        cfg.from_noreply.clone()
+    } else {
+        format_from_with_display_name(&requester_name, &cfg.from_noreply)
+    };
+
     match send_ses_v2(
         cfg,
-        &cfg.from_noreply,
+        &from_header,
         &[recipient_email.as_str()],
         Some(sender_email),
         &subject,

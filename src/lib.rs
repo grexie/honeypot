@@ -9098,6 +9098,7 @@ mod tests {
         assert_eq!(reqs_after.len(), 1);
         let req_mail = String::from_utf8(reqs_after[0].body.clone().unwrap()).unwrap();
         assert!(req_mail.contains(&format!("https://honeypot.grexie.com/connect/{ctok}")));
+        assert!(req_mail.contains(r#""FromEmailAddress":"\"Tim\" <noreply@grexie.com>""#));
         assert!(req_mail.contains(r#""ReplyToAddresses":["tim@grexie.com"]"#));
         assert!(req_mail.contains("$40 USDC"));
 
