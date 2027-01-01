@@ -4,12 +4,12 @@ import {
   Check,
   Copy,
   Fingerprint,
-  Lock,
   Mail,
   Send,
   ShieldCheck,
   Users,
 } from "lucide-react";
+import { SubRouteHeader } from "./SubRouteHeader";
 import type {
   AddressRequestItem,
   VaultContact,
@@ -340,22 +340,7 @@ export const BulkAddressRequestApprovalPanel: React.FC<BulkAddressRequestApprova
 
   return (
     <div className="hp-shell">
-      <header className="hp-site-header">
-        <div className="hp-site-header-inner">
-          <div className="hp-header-left">
-            <a className="hp-brand" href="/">
-              <img src="/logo.png" alt="Honeypot" />
-              <span className="hp-brand-name">Honeypot</span>
-            </a>
-          </div>
-          <div className="hp-header-right">
-            <a className="hp-pill-btn" href="/">Open Wallet</a>
-            <button className="hp-icon-btn" title="Lock Honeypot" onClick={onLock}>
-              <Lock size={15} />
-            </button>
-          </div>
-        </div>
-      </header>
+      <SubRouteHeader onLock={onLock} showOpenWallet />
 
       <main className="hp-main">
         <div

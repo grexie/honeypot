@@ -6,10 +6,10 @@ import {
   Copy,
   ExternalLink,
   Fingerprint,
-  Lock,
   Rocket,
   ShieldCheck,
 } from "lucide-react";
+import { SubRouteHeader } from "./SubRouteHeader";
 import { decodeFortAddress } from "libfortitude";
 import { bytesToHex, hexToBytes, type DerivedWalletAccount } from "../crypto/bip";
 import { formatTokenBalance } from "../crypto/evm";
@@ -913,24 +913,7 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
 
   return (
     <div className="hp-shell">
-      <header className="hp-site-header">
-        <div className="hp-site-header-inner">
-          <div className="hp-header-left">
-            <a className="hp-brand" href="/">
-              <img src="/logo.png" alt="Honeypot" />
-              <span className="hp-brand-name">Honeypot</span>
-            </a>
-          </div>
-          <div className="hp-header-right">
-            <a className="hp-pill-btn" href="/">
-              Open Wallet
-            </a>
-            <button className="hp-icon-btn" title="Lock Honeypot" onClick={onLock}>
-              <Lock size={15} />
-            </button>
-          </div>
-        </div>
-      </header>
+      <SubRouteHeader onLock={onLock} showOpenWallet />
 
       <main className="hp-main">
         <div className="hp-wallet-card ph-no-capture" data-pii="true" style={{ padding: 22 }}>
