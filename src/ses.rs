@@ -33,6 +33,7 @@ const EMAIL_SEND_MAX_PER_HOUR: u64 = 50;
 const EMAIL_SEND_MAX_PER_DAY: u64 = 200;
 const EMAIL_SEND_DEDUP_MS: u64 = 60 * 1000; // 60 seconds per (vaultId, recipientEmail)
 const MAX_EMAIL_SEND_BATCH: usize = 50;
+const MAX_VERIFIED_EMAILS_PER_VAULT: usize = 16;
 const SES_TIMEOUT_MS: u64 = 8_000;
 const SES_MAX_RESP_BYTES: usize = 64 * 1024;
 
@@ -447,22 +448,92 @@ pub(crate) fn send_ses_v2(
 }
 
 /// Checks if `email` (after lowercase trim + SHA-256) matches the stored verified email hash for `vault_id`.
-pub(crate) fn is_email_verified_for_vault(vault_id: &str, email: &str) -> bool {
-    if !is_valid_email(email) {
-        return false;
-    }
+fn load_verified_emails_for_vault(vault_id: &str) -> Vec<(String, u64)> {
     let key = db::KeyValue {
         pk: prefixed("EMAIL_VERIFIED#", vault_id),
         sk: None,
     };
     let Ok(Some(item)) = db::get_item(TABLE_MCP, &key, true) else {
-        return false;
+        return Vec::new();
     };
-    let Some(stored_hash) = json_get_str(&item.attributes_json, "emailHash") else {
-        return false;
+    let doc = &item.attributes_json;
+    let mut out: Vec<(String, u64)> = Vec::new();
+    if let Some(arr_raw) = json_get_raw(doc, "emails") {
+        if let Some(elems) = split_json_array_elements(arr_raw) {
+            for elem in elems {
+                if let Some(eh) = json_get_str(&elem, "emailHash").filter(|s| !s.is_empty()) {
+                    let vat = json_get_u64(&elem, "verifiedAtMs").unwrap_or(0);
+                    if !out.iter().any(|(existing, _)| ct_eq_ascii_hex(existing, &eh)) {
+                        out.push((eh, vat));
+                    }
+                }
+            }
+        }
+    }
+    // Backward compatibility with legacy single-email `EMAIL_VERIFIED#<vaultId>` items
+    if let Some(legacy_eh) = json_get_str(doc, "emailHash").filter(|s| !s.is_empty()) {
+        let vat = json_get_u64(doc, "verifiedAtMs").unwrap_or(0);
+        if !out.iter().any(|(existing, _)| ct_eq_ascii_hex(existing, &legacy_eh)) {
+            out.push((legacy_eh, vat));
+        }
+    }
+    out
+}
+
+fn push_verified_emails_json_array(out: &mut String, list: &[(String, u64)]) {
+    out.push('[');
+    for (idx, (eh, vat)) in list.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(r#"{"emailHash":""#);
+        push_json_escaped(out, eh);
+        out.push_str(r#"","verifiedAtMs":"#);
+        push_u64(out, *vat);
+        out.push('}');
+    }
+    out.push(']');
+}
+
+fn save_verified_emails_for_vault(vault_id: &str, list: &[(String, u64)]) -> Result<(), ()> {
+    let key = db::KeyValue {
+        pk: prefixed("EMAIL_VERIFIED#", vault_id),
+        sk: None,
     };
+    if list.is_empty() {
+        let _ = db::delete_item(TABLE_MCP, &key);
+        return Ok(());
+    }
+    let (latest_eh, latest_vat) = list.last().unwrap();
+    let mut doc = String::from(r#"{"emailHash":""#);
+    push_json_escaped(&mut doc, latest_eh);
+    doc.push_str(r#"","verifiedAtMs":"#);
+    push_u64(&mut doc, *latest_vat);
+    doc.push_str(r#","emails":"#);
+    push_verified_emails_json_array(&mut doc, list);
+    doc.push('}');
+    db::put_item(
+        TABLE_MCP,
+        &db::Item {
+            pk: key.pk,
+            sk: None,
+            attributes_json: doc,
+        },
+    )
+    .map_err(|_| ())
+}
+
+pub(crate) fn is_email_verified_for_vault(vault_id: &str, email: &str) -> bool {
+    if !is_valid_email(email) {
+        return false;
+    }
+    let list = load_verified_emails_for_vault(vault_id);
+    if list.is_empty() {
+        return false;
+    }
     let want_hash = email_hash_hex(email);
-    ct_eq_ascii_hex(&stored_hash, &want_hash)
+    list.iter()
+        .any(|(stored_hash, _)| ct_eq_ascii_hex(stored_hash, &want_hash))
 }
 
 fn check_and_bump_rate_bucket(
@@ -563,31 +634,25 @@ pub(crate) fn email_status_inner(body_str: &str) -> (u16, String) {
     };
     let cfg = SesConfig::from_env();
     let check_email = json_get_str(body_str, "email");
-    let key = db::KeyValue {
-        pk: prefixed("EMAIL_VERIFIED#", &vault_id),
-        sk: None,
-    };
-    let stored = db::get_item(TABLE_MCP, &key, true).ok().flatten();
+    let list = load_verified_emails_for_vault(&vault_id);
+    let has_verified_email = !list.is_empty();
     let mut verified = false;
-    let mut has_verified_email = false;
     let mut verified_at_ms: Option<u64> = None;
     let mut verified_email_hash: Option<String> = None;
-    if let Some(item) = stored {
-        let stored_hash = json_get_str(&item.attributes_json, "emailHash");
-        let vat = json_get_u64(&item.attributes_json, "verifiedAtMs");
-        if let Some(sh) = stored_hash {
-            has_verified_email = true;
-            verified_email_hash = Some(sh.clone());
-            if let Some(ref em) = check_email {
-                if is_valid_email(em) && ct_eq_ascii_hex(&sh, &email_hash_hex(em)) {
-                    verified = true;
-                    verified_at_ms = vat;
-                }
-            } else {
+
+    if let Some(ref em) = check_email {
+        if is_valid_email(em) {
+            let want = email_hash_hex(em);
+            if let Some((eh, vat)) = list.iter().find(|(h, _)| ct_eq_ascii_hex(h, &want)) {
                 verified = true;
-                verified_at_ms = vat;
+                verified_email_hash = Some(eh.clone());
+                verified_at_ms = Some(*vat);
             }
         }
+    } else if let Some((eh, vat)) = list.last() {
+        verified = true;
+        verified_email_hash = Some(eh.clone());
+        verified_at_ms = Some(*vat);
     }
 
     let mut out = String::from(r#"{"ok":true,"verified":"#);
@@ -605,6 +670,8 @@ pub(crate) fn email_status_inner(body_str: &str) -> (u16, String) {
         push_json_escaped(&mut out, eh);
         out.push('"');
     }
+    out.push_str(r#","verifiedEmails":"#);
+    push_verified_emails_json_array(&mut out, &list);
     out.push('}');
     (200, out)
 }
@@ -641,6 +708,17 @@ pub(crate) fn email_verify_start_inner(body_str: &str) -> (u16, String) {
 
     let now_ms = server_now_ms();
     let email_hash = email_hash_hex(&email);
+    let existing_verified = load_verified_emails_for_vault(&vault_id);
+    if existing_verified.len() >= MAX_VERIFIED_EMAILS_PER_VAULT
+        && !existing_verified
+            .iter()
+            .any(|(eh, _)| ct_eq_ascii_hex(eh, &email_hash))
+    {
+        return (
+            400,
+            json_err_body("Maximum 16 verified sender emails per vault. Unlink one before adding another."),
+        );
+    }
     let mut dedup_pk = String::from("EMAIL_VERIFY_DEDUP#");
     dedup_pk.push_str(&vault_id);
     dedup_pk.push('#');
@@ -713,12 +791,24 @@ pub(crate) fn email_verify_start_inner(body_str: &str) -> (u16, String) {
         sk: None,
         attributes_json: doc.clone(),
     };
+    let mut per_email_code_pk = String::from("EMAIL_VERIFY_CODE#");
+    per_email_code_pk.push_str(&vault_id);
+    per_email_code_pk.push('#');
+    per_email_code_pk.push_str(&email_hash);
+    let per_email_code_item = db::Item {
+        pk: per_email_code_pk,
+        sk: None,
+        attributes_json: doc.clone(),
+    };
     let code_item = db::Item {
         pk: prefixed("EMAIL_VERIFY_CODE#", &vault_id),
         sk: None,
         attributes_json: doc,
     };
-    if db::put_item(TABLE_MCP, &tok_item).is_err() || db::put_item(TABLE_MCP, &code_item).is_err() {
+    if db::put_item(TABLE_MCP, &tok_item).is_err()
+        || db::put_item(TABLE_MCP, &per_email_code_item).is_err()
+        || db::put_item(TABLE_MCP, &code_item).is_err()
+    {
         clear_dedup_window(&dedup_pk);
         return (500, json_err_body("failed to persist verification challenge"));
     }
@@ -804,26 +894,18 @@ pub(crate) fn email_verify_confirm_inner(body_str: &str) -> (u16, String) {
             Ok(Some(it)) => it,
             Ok(None) => {
                 if let Some(ref avid) = authed_vid {
-                    if let Ok(Some(ver_item)) = db::get_item(
-                        TABLE_MCP,
-                        &db::KeyValue {
-                            pk: prefixed("EMAIL_VERIFIED#", avid),
-                            sk: None,
-                        },
-                        true,
-                    ) {
-                        if let Some(sh) = json_get_str(&ver_item.attributes_json, "emailHash") {
-                            let vat = json_get_u64(&ver_item.attributes_json, "verifiedAtMs")
-                                .unwrap_or(now_ms);
-                            let mut out = String::from(
-                                r#"{"ok":true,"verified":true,"alreadyVerified":true,"verifiedAtMs":"#,
-                            );
-                            push_u64(&mut out, vat);
-                            out.push_str(r#","emailHash":""#);
-                            push_json_escaped(&mut out, &sh);
-                            out.push_str(r#""}"#);
-                            return (200, out);
-                        }
+                    let list = load_verified_emails_for_vault(avid);
+                    if let Some((sh, vat)) = list.last() {
+                        let mut out = String::from(
+                            r#"{"ok":true,"verified":true,"alreadyVerified":true,"verifiedAtMs":"#,
+                        );
+                        push_u64(&mut out, *vat);
+                        out.push_str(r#","emailHash":""#);
+                        push_json_escaped(&mut out, sh);
+                        out.push_str(r#"","verifiedEmails":"#);
+                        push_verified_emails_json_array(&mut out, &list);
+                        out.push('}');
+                        return (200, out);
                     }
                 }
                 return (404, json_err_body("verification link is invalid or already used"));
@@ -879,42 +961,45 @@ pub(crate) fn email_verify_confirm_inner(body_str: &str) -> (u16, String) {
         }
         let want_eh = email_hash_hex(&raw_email);
 
-        let key = db::KeyValue {
+        let mut per_email_pk = String::from("EMAIL_VERIFY_CODE#");
+        per_email_pk.push_str(&vid);
+        per_email_pk.push('#');
+        per_email_pk.push_str(&want_eh);
+        let per_email_key = db::KeyValue {
+            pk: per_email_pk,
+            sk: None,
+        };
+        let legacy_key = db::KeyValue {
             pk: prefixed("EMAIL_VERIFY_CODE#", &vid),
             sk: None,
         };
-        let item = match db::get_item(TABLE_MCP, &key, true) {
-            Ok(Some(it)) => it,
-            Ok(None) => {
-                // Idempotent fallback: if the user already clicked the email link in another tab,
-                // `EMAIL_VERIFY_CODE#` was consumed while `EMAIL_VERIFIED#` holds this exact emailHash.
-                if let Ok(Some(ver_item)) = db::get_item(
-                    TABLE_MCP,
-                    &db::KeyValue {
-                        pk: prefixed("EMAIL_VERIFIED#", &vid),
-                        sk: None,
-                    },
-                    true,
-                ) {
-                    if let Some(sh) = json_get_str(&ver_item.attributes_json, "emailHash") {
-                        if ct_eq_ascii_hex(&sh, &want_eh) {
-                            let vat = json_get_u64(&ver_item.attributes_json, "verifiedAtMs")
-                                .unwrap_or(now_ms);
-                            let mut out = String::from(
-                                r#"{"ok":true,"verified":true,"alreadyVerified":true,"verifiedAtMs":"#,
-                            );
-                            push_u64(&mut out, vat);
-                            out.push_str(r#","emailHash":""#);
-                            push_json_escaped(&mut out, &sh);
-                            out.push_str(r#""}"#);
-                            return (200, out);
-                        }
-                    }
-                }
-                return (404, json_err_body("no pending email verification found"));
-            }
+        let item_opt = match db::get_item(TABLE_MCP, &per_email_key, true) {
+            Ok(Some(it)) => Some(it),
+            Ok(None) => match db::get_item(TABLE_MCP, &legacy_key, true) {
+                Ok(v) => v,
+                Err(_) => return (503, json_err_body("verification store unavailable")),
+            },
             Err(_) => return (503, json_err_body("verification store unavailable")),
         };
+        let Some(item) = item_opt else {
+            // Idempotent fallback: if the user already clicked the email link in another tab,
+            // pending code items were consumed while `EMAIL_VERIFIED#` holds this exact emailHash.
+            let list = load_verified_emails_for_vault(&vid);
+            if let Some((sh, vat)) = list.iter().find(|(h, _)| ct_eq_ascii_hex(h, &want_eh)) {
+                let mut out = String::from(
+                    r#"{"ok":true,"verified":true,"alreadyVerified":true,"verifiedAtMs":"#,
+                );
+                push_u64(&mut out, *vat);
+                out.push_str(r#","emailHash":""#);
+                push_json_escaped(&mut out, sh);
+                out.push_str(r#"","verifiedEmails":"#);
+                push_verified_emails_json_array(&mut out, &list);
+                out.push('}');
+                return (200, out);
+            }
+            return (404, json_err_body("no pending email verification found"));
+        };
+        let key = per_email_key;
         let doc = &item.attributes_json;
         if json_get_raw(doc, "used").map(|s| s.trim()) == Some("true") {
             return (409, json_err_body("verification code has already been used"));
@@ -944,23 +1029,24 @@ pub(crate) fn email_verify_confirm_inner(body_str: &str) -> (u16, String) {
         (vid, stored_eh, tok_hash)
     };
 
-    // Persist verified email hash for vault and burn pending challenge items
-    let mut verified_doc = String::from(r#"{"emailHash":""#);
-    verified_doc.push_str(&email_hash);
-    verified_doc.push_str(r#"","verifiedAtMs":"#);
-    push_u64(&mut verified_doc, now_ms);
-    verified_doc.push('}');
-
-    if db::put_item(
-        TABLE_MCP,
-        &db::Item {
-            pk: prefixed("EMAIL_VERIFIED#", &vault_id),
-            sk: None,
-            attributes_json: verified_doc,
-        },
-    )
-    .is_err()
+    // Append/upsert verified email hash for vault (preserving any previously verified emails!)
+    let mut verified_list = load_verified_emails_for_vault(&vault_id);
+    if let Some(entry) = verified_list
+        .iter_mut()
+        .find(|(eh, _)| ct_eq_ascii_hex(eh, &email_hash))
     {
+        entry.1 = now_ms;
+    } else {
+        if verified_list.len() >= MAX_VERIFIED_EMAILS_PER_VAULT {
+            return (
+                400,
+                json_err_body("Maximum 16 verified sender emails per vault. Unlink one before adding another."),
+            );
+        }
+        verified_list.push((email_hash.clone(), now_ms));
+    }
+
+    if save_verified_emails_for_vault(&vault_id, &verified_list).is_err() {
         return (500, json_err_body("failed to save verified email"));
     }
 
@@ -973,6 +1059,17 @@ pub(crate) fn email_verify_confirm_inner(body_str: &str) -> (u16, String) {
             },
         );
     }
+    let mut per_email_code_pk = String::from("EMAIL_VERIFY_CODE#");
+    per_email_code_pk.push_str(&vault_id);
+    per_email_code_pk.push('#');
+    per_email_code_pk.push_str(&email_hash);
+    let _ = db::delete_item(
+        TABLE_MCP,
+        &db::KeyValue {
+            pk: per_email_code_pk,
+            sk: None,
+        },
+    );
     let _ = db::delete_item(
         TABLE_MCP,
         &db::KeyValue {
@@ -985,7 +1082,9 @@ pub(crate) fn email_verify_confirm_inner(body_str: &str) -> (u16, String) {
     push_u64(&mut out, now_ms);
     out.push_str(r#","emailHash":""#);
     push_json_escaped(&mut out, &email_hash);
-    out.push_str(r#""}"#);
+    out.push_str(r#"","verifiedEmails":"#);
+    push_verified_emails_json_array(&mut out, &verified_list);
+    out.push('}');
     (200, out)
 }
 
@@ -999,21 +1098,62 @@ pub(crate) fn email_unlink_inner(body_str: &str) -> (u16, String) {
         Ok(v) => v,
         Err((st, msg)) => return (st, json_err_body(msg)),
     };
-    let _ = db::delete_item(
-        TABLE_MCP,
-        &db::KeyValue {
-            pk: prefixed("EMAIL_VERIFIED#", &vault_id),
-            sk: None,
-        },
-    );
-    let _ = db::delete_item(
-        TABLE_MCP,
-        &db::KeyValue {
-            pk: prefixed("EMAIL_VERIFY_CODE#", &vault_id),
-            sk: None,
-        },
-    );
-    (200, String::from(r#"{"ok":true,"verified":false}"#))
+
+    let target_hash = if let Some(em) = json_get_str(body_str, "email").filter(|s| !s.trim().is_empty()) {
+        if !is_valid_email(&em) {
+            return (400, json_err_body("invalid email address"));
+        }
+        Some(email_hash_hex(&em))
+    } else {
+        json_get_str(body_str, "emailHash")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+
+    let remaining = if let Some(ref th) = target_hash {
+        let mut list = load_verified_emails_for_vault(&vault_id);
+        list.retain(|(eh, _)| !ct_eq_ascii_hex(eh, th));
+        if save_verified_emails_for_vault(&vault_id, &list).is_err() {
+            return (500, json_err_body("failed to update verified emails"));
+        }
+        let mut per_email_code_pk = String::from("EMAIL_VERIFY_CODE#");
+        per_email_code_pk.push_str(&vault_id);
+        per_email_code_pk.push('#');
+        per_email_code_pk.push_str(th);
+        let _ = db::delete_item(
+            TABLE_MCP,
+            &db::KeyValue {
+                pk: per_email_code_pk,
+                sk: None,
+            },
+        );
+        list
+    } else {
+        let _ = db::delete_item(
+            TABLE_MCP,
+            &db::KeyValue {
+                pk: prefixed("EMAIL_VERIFIED#", &vault_id),
+                sk: None,
+            },
+        );
+        let _ = db::delete_item(
+            TABLE_MCP,
+            &db::KeyValue {
+                pk: prefixed("EMAIL_VERIFY_CODE#", &vault_id),
+                sk: None,
+            },
+        );
+        Vec::new()
+    };
+
+    let mut out = String::from(r#"{"ok":true,"verified":"#);
+    out.push_str(if remaining.is_empty() { "false" } else { "true" });
+    out.push_str(r#","remainingCount":"#);
+    push_u64(&mut out, remaining.len() as u64);
+    out.push_str(r#","verifiedEmails":"#);
+    push_verified_emails_json_array(&mut out, &remaining);
+    out.push('}');
+    (200, out)
 }
 
 fn describe_request_item_plain(item_raw: &str) -> String {

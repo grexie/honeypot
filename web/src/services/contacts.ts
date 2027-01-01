@@ -19,6 +19,7 @@ import type {
   VaultContact,
   VaultContactFortitudeTag,
   VaultPayload,
+  VerifiedEmailRecord,
 } from "../crypto/passkey";
 import { getKnownFortitudeContract } from "./tokens";
 
@@ -44,6 +45,121 @@ export function isValidEmailClient(raw: string): boolean {
   const s = raw.trim();
   if (s.length < 5 || s.length > 254) return false;
   return /^[^\s@<>"\\,;]+@[^\s@<>"\\,;.]+\.[^\s@<>"\\,;]{2,}$/.test(s);
+}
+
+/**
+ * Returns the deduplicated list of verified sender emails stored in the encrypted vault,
+ * placing the default (`verifiedEmail`) first for consistent UI selection and backward compatibility.
+ */
+export function getVerifiedEmailsList(
+  payload: Pick<VaultPayload, "verifiedEmail" | "verifiedEmails">
+): VerifiedEmailRecord[] {
+  const map = new Map<string, VerifiedEmailRecord>();
+  const add = (rec?: VerifiedEmailRecord) => {
+    if (!rec?.email) return;
+    const norm = rec.email.trim().toLowerCase();
+    if (!norm) return;
+    const prev = map.get(norm);
+    map.set(norm, {
+      email: norm,
+      verifiedAt: Math.max(prev?.verifiedAt ?? 0, rec.verifiedAt || Date.now()),
+      displayName: rec.displayName?.trim() || prev?.displayName || undefined,
+    });
+  };
+  if (payload.verifiedEmail) add(payload.verifiedEmail);
+  for (const r of payload.verifiedEmails ?? []) add(r);
+
+  const list = Array.from(map.values());
+  const defaultNorm = payload.verifiedEmail?.email?.trim().toLowerCase();
+  if (defaultNorm) {
+    list.sort((a, b) => (a.email === defaultNorm ? -1 : b.email === defaultNorm ? 1 : 0));
+  }
+  return list;
+}
+
+export function upsertVerifiedEmailInVault(
+  payload: Pick<VaultPayload, "verifiedEmail" | "verifiedEmails" | "pendingEmailVerification">,
+  rec: VerifiedEmailRecord,
+  makeDefault = false
+): {
+  verifiedEmail: VerifiedEmailRecord;
+  verifiedEmails: VerifiedEmailRecord[];
+  pendingEmailVerification?: VaultPayload["pendingEmailVerification"];
+} {
+  const norm = rec.email.trim().toLowerCase();
+  const clean: VerifiedEmailRecord = {
+    email: norm,
+    verifiedAt: rec.verifiedAt || Date.now(),
+    ...(rec.displayName?.trim() ? { displayName: rec.displayName.trim() } : {}),
+  };
+  const current = getVerifiedEmailsList(payload);
+  const idx = current.findIndex((e) => e.email === norm);
+  const nextList = current.slice();
+  if (idx >= 0) {
+    nextList[idx] = {
+      ...nextList[idx],
+      ...clean,
+      displayName:
+        rec.displayName !== undefined
+          ? rec.displayName.trim() || undefined
+          : nextList[idx].displayName,
+    };
+  } else {
+    nextList.push(clean);
+  }
+  const currentDefaultNorm = payload.verifiedEmail?.email?.trim().toLowerCase();
+  const nextDefault =
+    makeDefault || !currentDefaultNorm || currentDefaultNorm === norm
+      ? nextList.find((e) => e.email === norm)!
+      : (nextList.find((e) => e.email === currentDefaultNorm) ?? nextList[0]);
+  const sorted = [
+    nextDefault,
+    ...nextList.filter((e) => e.email !== nextDefault.email),
+  ];
+  const clearPending =
+    payload.pendingEmailVerification?.email?.trim().toLowerCase() === norm;
+  return {
+    verifiedEmail: nextDefault,
+    verifiedEmails: sorted,
+    pendingEmailVerification: clearPending ? undefined : payload.pendingEmailVerification,
+  };
+}
+
+export function removeVerifiedEmailFromVault(
+  payload: Pick<VaultPayload, "verifiedEmail" | "verifiedEmails">,
+  emailToRemove?: string
+): {
+  verifiedEmail?: VerifiedEmailRecord;
+  verifiedEmails: VerifiedEmailRecord[];
+} {
+  if (!emailToRemove) {
+    return { verifiedEmail: undefined, verifiedEmails: [] };
+  }
+  const norm = emailToRemove.trim().toLowerCase();
+  const remaining = getVerifiedEmailsList(payload).filter((e) => e.email !== norm);
+  return {
+    verifiedEmail: remaining[0],
+    verifiedEmails: remaining,
+  };
+}
+
+export function setDefaultVerifiedEmailInVault(
+  payload: Pick<VaultPayload, "verifiedEmail" | "verifiedEmails">,
+  email: string
+): {
+  verifiedEmail?: VerifiedEmailRecord;
+  verifiedEmails: VerifiedEmailRecord[];
+} {
+  const norm = email.trim().toLowerCase();
+  const list = getVerifiedEmailsList(payload);
+  const target = list.find((e) => e.email === norm);
+  if (!target) {
+    return { verifiedEmail: list[0], verifiedEmails: list };
+  }
+  return {
+    verifiedEmail: target,
+    verifiedEmails: [target, ...list.filter((e) => e.email !== norm)],
+  };
 }
 
 export function hasCollectedAddresses(contact: VaultContact): boolean {
@@ -962,6 +1078,11 @@ export async function ackConnectInboxApi(
   return Number(data.deleted ?? 0);
 }
 
+export interface ServerVerifiedEmailHashEntry {
+  emailHash: string;
+  verifiedAtMs: number;
+}
+
 export async function fetchEmailStatusApi(
   args: { vaultId: string; authToken: string; email?: string },
   fetchFn: typeof fetch = fetch
@@ -971,6 +1092,7 @@ export async function fetchEmailStatusApi(
   sesConfigured: boolean;
   verifiedAtMs?: number;
   emailHash?: string;
+  verifiedEmails: ServerVerifiedEmailHashEntry[];
 }> {
   const res = await fetchFn("/api/email/status", {
     method: "POST",
@@ -983,12 +1105,23 @@ export async function fetchEmailStatusApi(
   if (!res.ok || !data?.ok) {
     throw new Error(data?.error || `Failed to check email status (HTTP ${res.status})`);
   }
+  const verifiedEmails: ServerVerifiedEmailHashEntry[] = Array.isArray(data.verifiedEmails)
+    ? data.verifiedEmails
+        .filter((e: any) => typeof e?.emailHash === "string" && e.emailHash.length > 0)
+        .map((e: any) => ({
+          emailHash: String(e.emailHash),
+          verifiedAtMs: typeof e.verifiedAtMs === "number" ? e.verifiedAtMs : Date.now(),
+        }))
+    : typeof data.emailHash === "string" && data.emailHash.length > 0
+      ? [{ emailHash: data.emailHash, verifiedAtMs: Number(data.verifiedAtMs) || Date.now() }]
+      : [];
   return {
     verified: Boolean(data.verified),
-    hasVerifiedEmail: Boolean(data.hasVerifiedEmail ?? data.verified),
+    hasVerifiedEmail: Boolean(data.hasVerifiedEmail ?? data.verified ?? verifiedEmails.length > 0),
     sesConfigured: Boolean(data.sesConfigured),
     verifiedAtMs: typeof data.verifiedAtMs === "number" ? data.verifiedAtMs : undefined,
     emailHash: typeof data.emailHash === "string" ? data.emailHash : undefined,
+    verifiedEmails,
   };
 }
 
@@ -1020,6 +1153,7 @@ export async function confirmEmailVerifyApi(
   verifiedAtMs: number;
   emailHash?: string;
   alreadyVerified?: boolean;
+  verifiedEmails?: ServerVerifiedEmailHashEntry[];
 }> {
   const res = await fetchFn("/api/email/verify/confirm", {
     method: "POST",
@@ -1036,9 +1170,9 @@ export async function confirmEmailVerifyApi(
 }
 
 export async function unlinkEmailApi(
-  args: { vaultId: string; authToken: string },
+  args: { vaultId: string; authToken: string; email?: string; emailHash?: string },
   fetchFn: typeof fetch = fetch
-): Promise<void> {
+): Promise<{ remainingCount: number; verifiedEmails: ServerVerifiedEmailHashEntry[] }> {
   const res = await fetchFn("/api/email/unlink", {
     method: "POST",
     credentials: "same-origin",
@@ -1050,6 +1184,10 @@ export async function unlinkEmailApi(
   if (!res.ok || !data?.ok) {
     throw new Error(data?.error || `Failed to unlink email (HTTP ${res.status})`);
   }
+  return {
+    remainingCount: Number(data.remainingCount ?? 0),
+    verifiedEmails: Array.isArray(data.verifiedEmails) ? data.verifiedEmails : [],
+  };
 }
 
 export async function sendRequestEmailApi(

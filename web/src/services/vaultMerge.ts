@@ -13,6 +13,7 @@ import type {
 } from "../crypto/passkey";
 import {
   dedupeFortitudeTags,
+  getVerifiedEmailsList,
   hasCollectedAddresses,
   normalizeContactName,
 } from "./contacts";
@@ -284,20 +285,53 @@ export function mergeVaultPayloads(
   // Never lose an established E2E contact inbox keypair (prefer remote if both exist).
   const contactInboxKey = remote.contactInboxKey ?? local.contactInboxKey;
 
-  const verifiedEmail = chooseScalar(
-    base?.verifiedEmail,
-    remote.verifiedEmail,
-    local.verifiedEmail,
+  const baseEmails = base ? getVerifiedEmailsList(base) : undefined;
+  const remoteEmails = getVerifiedEmailsList(remote);
+  const localEmails = getVerifiedEmailsList(local);
+  const mergedVerifiedEmails = mergeKeyedList(
+    baseEmails,
+    remoteEmails,
+    localEmails,
+    (e) => e.email.trim().toLowerCase(),
+    (b, r, l) => {
+      const lChanged = b ? stableJson(l) !== stableJson(b) : false;
+      const rChanged = b ? stableJson(r) !== stableJson(b) : false;
+      const primary = lChanged && !rChanged ? l : r;
+      const fallback = primary === l ? r : l;
+      return {
+        email: primary.email.trim().toLowerCase(),
+        verifiedAt: Math.max(r.verifiedAt || 0, l.verifiedAt || 0),
+        ...(primary.displayName || fallback.displayName
+          ? { displayName: primary.displayName || fallback.displayName }
+          : {}),
+      };
+    }
+  );
+  const chosenDefault = chooseScalar(
+    base?.verifiedEmail?.email?.trim().toLowerCase(),
+    remote.verifiedEmail?.email?.trim().toLowerCase(),
+    local.verifiedEmail?.email?.trim().toLowerCase(),
     hasBase
   );
-  const pendingEmailVerification = verifiedEmail
-    ? undefined
-    : chooseScalar(
-        base?.pendingEmailVerification,
-        remote.pendingEmailVerification,
-        local.pendingEmailVerification,
-        hasBase
-      );
+  const verifiedEmail =
+    (chosenDefault
+      ? mergedVerifiedEmails.find((e) => e.email === chosenDefault)
+      : undefined) ?? mergedVerifiedEmails[0];
+  const verifiedEmails = verifiedEmail
+    ? [verifiedEmail, ...mergedVerifiedEmails.filter((e) => e.email !== verifiedEmail.email)]
+    : [];
+
+  const pendingCandidate = chooseScalar(
+    base?.pendingEmailVerification,
+    remote.pendingEmailVerification,
+    local.pendingEmailVerification,
+    hasBase
+  );
+  const pendingEmailVerification =
+    pendingCandidate &&
+    verifiedEmails.some((e) => e.email === pendingCandidate.email.trim().toLowerCase())
+      ? undefined
+      : pendingCandidate;
 
   const accounts = mergeKeyedList(
     base?.accounts,
@@ -445,6 +479,9 @@ export function mergeVaultPayloads(
     ...(contactInboxKey ? { contactInboxKey } : {}),
     pendingAddressRequests,
     verifiedEmail,
+    ...(verifiedEmails.length > 0 || remote.verifiedEmails || local.verifiedEmails
+      ? { verifiedEmails }
+      : {}),
     pendingEmailVerification,
     customTokens,
     customNetworks,

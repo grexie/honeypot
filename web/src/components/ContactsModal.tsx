@@ -64,6 +64,7 @@ export interface ContactsModalProps {
   contacts: VaultContact[];
   pendingRequests: PendingAddressRequest[];
   verifiedEmail?: VerifiedEmailRecord;
+  verifiedEmails?: VerifiedEmailRecord[];
   pendingEmailVerification?: PendingEmailVerificationRecord;
   walletFortitudeTokens?: WalletFortitudeTokenPreset[];
   mcpShareContacts: boolean;
@@ -85,6 +86,9 @@ export interface ContactsModalProps {
     }>
   ) => Promise<void>;
   onUpdateVerifiedEmail: (rec: VerifiedEmailRecord | undefined) => Promise<void>;
+  onAddOrUpdateVerifiedEmail?: (rec: VerifiedEmailRecord, makeDefault?: boolean) => Promise<void>;
+  onRemoveVerifiedEmail?: (email?: string) => Promise<void>;
+  onSetDefaultVerifiedEmail?: (email: string) => Promise<void>;
   onUpdatePendingEmailVerification: (
     rec: PendingEmailVerificationRecord | undefined
   ) => Promise<void>;
@@ -110,6 +114,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
   contacts,
   pendingRequests,
   verifiedEmail,
+  verifiedEmails,
   pendingEmailVerification,
   walletFortitudeTokens = [],
   mcpShareContacts,
@@ -120,6 +125,9 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
   onUpdatePendingRequests,
   onRecordCreatedRequests,
   onUpdateVerifiedEmail,
+  onAddOrUpdateVerifiedEmail,
+  onRemoveVerifiedEmail,
+  onSetDefaultVerifiedEmail,
   onUpdatePendingEmailVerification,
   onToggleMcpShareContacts,
   onEnsureInboxKey,
@@ -128,6 +136,37 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
   onAuthorizeAction,
   onClose,
 }) => {
+  const allVerifiedEmails = useMemo<VerifiedEmailRecord[]>(() => {
+    const map = new Map<string, VerifiedEmailRecord>();
+    if (verifiedEmail?.email) {
+      const k = verifiedEmail.email.trim().toLowerCase();
+      map.set(k, { ...verifiedEmail, email: k });
+    }
+    for (const r of verifiedEmails ?? []) {
+      if (!r?.email) continue;
+      const k = r.email.trim().toLowerCase();
+      if (!map.has(k)) map.set(k, { ...r, email: k });
+    }
+    return Array.from(map.values());
+  }, [verifiedEmail, verifiedEmails]);
+
+  const [selectedSenderEmail, setSelectedSenderEmail] = useState<string>(
+    () => allVerifiedEmails[0]?.email ?? ""
+  );
+
+  useEffect(() => {
+    setSelectedSenderEmail((prev) =>
+      prev && allVerifiedEmails.some((e) => e.email === prev)
+        ? prev
+        : (allVerifiedEmails[0]?.email ?? "")
+    );
+  }, [allVerifiedEmails]);
+
+  const activeSender = useMemo<VerifiedEmailRecord | undefined>(
+    () => allVerifiedEmails.find((e) => e.email === selectedSenderEmail) ?? allVerifiedEmails[0],
+    [allVerifiedEmails, selectedSenderEmail]
+  );
+
   const [tab, setTab] = useState<"book" | "request" | "bulk" | "email">(initialTab);
   const [search, setSearch] = useState("");
   const [syncingInbox, setSyncingInbox] = useState(false);
@@ -175,7 +214,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
   );
   const [bulkCsv, setBulkCsv] = useState("");
   const [bulkNote, setBulkNote] = useState("");
-  const [bulkSendEmail, setBulkSendEmail] = useState(Boolean(verifiedEmail?.email));
+  const [bulkSendEmail, setBulkSendEmail] = useState(allVerifiedEmails.length > 0);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkResults, setBulkResults] = useState<
     Array<{
@@ -191,25 +230,40 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
 
   // Email verification state
   const [sesConfigured, setSesConfigured] = useState<boolean | null>(null);
-  const [serverVerifiedInfo, setServerVerifiedInfo] = useState<{
-    emailHash: string;
-    verifiedAtMs: number;
-  } | null>(null);
+  const [serverVerifiedHashes, setServerVerifiedHashes] = useState<
+    Array<{ emailHash: string; verifiedAtMs: number }>
+  >([]);
   const [verifyEmailInput, setVerifyEmailInput] = useState(
-    verifiedEmail?.email || pendingEmailVerification?.email || ""
+    pendingEmailVerification?.email || ""
   );
   const [verifyDisplayName, setVerifyDisplayName] = useState(
-    verifiedEmail?.displayName || pendingEmailVerification?.displayName || requesterName || ""
+    pendingEmailVerification?.displayName || requesterName || ""
   );
   const [verifyCodeInput, setVerifyCodeInput] = useState("");
   const [verifyStepSent, setVerifyStepSent] = useState(
     Boolean(
-      !verifiedEmail &&
-        pendingEmailVerification &&
-        pendingEmailVerification.expiresAt > Date.now()
+      pendingEmailVerification &&
+        pendingEmailVerification.expiresAt > Date.now() &&
+        !allVerifiedEmails.some(
+          (e) => e.email === pendingEmailVerification.email.trim().toLowerCase()
+        )
     )
   );
   const [emailBusy, setEmailBusy] = useState(false);
+
+  const saveVerifiedRecord = async (rec: VerifiedEmailRecord, makeDefault?: boolean) => {
+    if (onAddOrUpdateVerifiedEmail) {
+      await onAddOrUpdateVerifiedEmail(rec, makeDefault);
+    } else {
+      await onUpdateVerifiedEmail(rec);
+    }
+  };
+
+  useEffect(() => {
+    if (allVerifiedEmails.length > 0 && !bulkSendEmail) {
+      setBulkSendEmail(true);
+    }
+  }, [allVerifiedEmails.length]);
 
   useEffect(() => {
     void onSyncCloudVault?.({ interactive: false }).catch(() => {});
@@ -219,37 +273,45 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
     void fetchEmailStatusApi({
       vaultId,
       authToken,
-      email: verifiedEmail?.email,
     })
       .then(async (st) => {
         setSesConfigured(st.sesConfigured);
-        if (verifiedEmail && !st.verified) {
-          await onUpdateVerifiedEmail(undefined);
+        setServerVerifiedHashes(st.verifiedEmails);
+        const serverHashSet = new Set(st.verifiedEmails.map((e) => e.emailHash));
+        // Only prune unverified vault records when this tab is NOT behind a newer cloud revision
+        if (!remoteUpdateAvailable && allVerifiedEmails.length > 0) {
+          for (const rec of allVerifiedEmails) {
+            const h = await sha256EmailHex(rec.email);
+            if (!serverHashSet.has(h)) {
+              if (onRemoveVerifiedEmail) {
+                await onRemoveVerifiedEmail(rec.email);
+              } else {
+                await onUpdateVerifiedEmail(undefined);
+              }
+            }
+          }
         }
-        if (st.hasVerifiedEmail && st.emailHash) {
-          setServerVerifiedInfo({
-            emailHash: st.emailHash,
-            verifiedAtMs: st.verifiedAtMs ?? Date.now(),
-          });
-          if (!verifiedEmail && pendingEmailVerification?.email) {
-            const h = await sha256EmailHex(pendingEmailVerification.email);
-            if (h === st.emailHash) {
-              const norm = pendingEmailVerification.email.trim().toLowerCase();
-              await onUpdateVerifiedEmail({
+        if (pendingEmailVerification?.email) {
+          const norm = pendingEmailVerification.email.trim().toLowerCase();
+          const alreadyInVault = allVerifiedEmails.some((e) => e.email === norm);
+          if (!alreadyInVault) {
+            const h = await sha256EmailHex(norm);
+            const matched = st.verifiedEmails.find((e) => e.emailHash === h);
+            if (matched) {
+              await saveVerifiedRecord({
                 email: norm,
-                verifiedAt: st.verifiedAtMs ?? Date.now(),
+                verifiedAt: matched.verifiedAtMs ?? Date.now(),
                 displayName: pendingEmailVerification.displayName || undefined,
               });
               setVerifyStepSent(false);
               setVerifyCodeInput("");
+              setVerifyEmailInput("");
               setBanner({
                 kind: "ok",
                 text: `Verified ${norm} and saved it in your Passkey-encrypted vault!`,
               });
             }
           }
-        } else {
-          setServerVerifiedInfo(null);
         }
       })
       .catch(() => {});
@@ -387,18 +449,22 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
   };
 
   const handleResendEmailForReq = async (req: PendingAddressRequest) => {
-    if (!verifiedEmail?.email || !req.recipientEmail) return;
+    if (!activeSender?.email || !req.recipientEmail) return;
     setBanner(null);
     try {
+      const senderName = activeSender.displayName || requesterName;
       await sendRequestEmailApi({
         vaultId,
         authToken,
-        senderEmail: verifiedEmail.email,
-        senderName: verifiedEmail.displayName || requesterName,
+        senderEmail: activeSender.email,
+        senderName,
         token: req.token,
         recipientEmail: req.recipientEmail,
       });
-      setBanner({ kind: "ok", text: `Resent address request email to ${req.recipientEmail}.` });
+      setBanner({
+        kind: "ok",
+        text: `Resent address request email to ${req.recipientEmail} from ${activeSender.email}.`,
+      });
     } catch (err: any) {
       setBanner({ kind: "err", text: err?.message || "Failed to resend email." });
     }
@@ -606,12 +672,13 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
     try {
       await onAuthorizeAction(`Create address request link for ${reqContactName.trim()}`);
       const inboxKey = await onEnsureInboxKey();
+      const senderDisplayName = activeSender?.displayName || requesterName || "Honeypot User";
       const created = await createConnectBatchApi({
         vaultId,
         authToken,
         inboxPubKeyJwk: inboxKey.publicJwk,
-        requesterName: verifiedEmail?.displayName || requesterName || "Honeypot User",
-        requesterEmail: verifiedEmail?.email,
+        requesterName: senderDisplayName,
+        requesterEmail: activeSender?.email,
         requests: [
           {
             contactName: reqContactName.trim(),
@@ -622,12 +689,12 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
       });
       const rec = created.requests[0];
       let emailSent = false;
-      if (reqChannel === "email" && reqEmail.trim() && verifiedEmail?.email) {
+      if (reqChannel === "email" && reqEmail.trim() && activeSender?.email) {
         await sendRequestEmailApi({
           vaultId,
           authToken,
-          senderEmail: verifiedEmail.email,
-          senderName: verifiedEmail.displayName || requesterName,
+          senderEmail: activeSender.email,
+          senderName: senderDisplayName,
           token: rec.token,
           recipientEmail: reqEmail.trim().toLowerCase(),
         });
@@ -647,7 +714,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
       ]);
       const msg = buildShareableRequestMessage({
         contactName: reqContactName.trim(),
-        requesterName: verifiedEmail?.displayName || requesterName,
+        requesterName: senderDisplayName,
         items: reqItems,
         url: rec.url,
         note: reqNote.trim() || undefined,
@@ -663,7 +730,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
       setBanner({
         kind: "ok",
         text: emailSent
-          ? `Created /connect/${rec.token} and emailed ${reqEmail.trim()}!`
+          ? `Created /connect/${rec.token} and emailed ${reqEmail.trim()} from ${activeSender?.email}!`
           : `Created /connect/${rec.token} (expires in 90 days)!`,
       });
     } catch (err: any) {
@@ -693,6 +760,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
     try {
       await onAuthorizeAction(`Create ${parsedRows.length} bulk /connect address request links`);
       const inboxKey = await onEnsureInboxKey();
+      const senderDisplayName = activeSender?.displayName || requesterName || "Honeypot User";
       const perRowItems = parsedRows.map((row) =>
         row.amountOrNote && bulkItems.length === 1 && !bulkItems[0].amount
           ? [{ ...bulkItems[0], amount: row.amountOrNote }]
@@ -702,8 +770,8 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
         vaultId,
         authToken,
         inboxPubKeyJwk: inboxKey.publicJwk,
-        requesterName: verifiedEmail?.displayName || requesterName || "Honeypot User",
-        requesterEmail: verifiedEmail?.email,
+        requesterName: senderDisplayName,
+        requesterEmail: activeSender?.email,
         requests: parsedRows.map((row, i) => ({
           contactName: row.contactName,
           note:
@@ -714,7 +782,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
       });
 
       const emailResMap = new Map<string, { ok: boolean; error?: string }>();
-      if (bulkSendEmail && verifiedEmail?.email) {
+      if (bulkSendEmail && activeSender?.email) {
         const emailTargets = created.requests
           .map((cr, i) => ({
             token: cr.token,
@@ -725,8 +793,8 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
           const sent = await sendRequestEmailBatchApi({
             vaultId,
             authToken,
-            senderEmail: verifiedEmail.email,
-            senderName: verifiedEmail.displayName || requesterName,
+            senderEmail: activeSender.email,
+            senderName: senderDisplayName,
             requests: emailTargets,
           });
           for (const r of sent.results) {
@@ -762,7 +830,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
             url: cr.url,
             message: buildShareableRequestMessage({
               contactName: row.contactName,
-              requesterName: verifiedEmail?.displayName || requesterName,
+              requesterName: senderDisplayName,
               items: perRowItems[i],
               url: cr.url,
               note: bulkNote.trim() || undefined,
@@ -801,17 +869,20 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
         authToken,
         email: normEmail,
       });
+      setServerVerifiedHashes(st.verifiedEmails);
       if (st.verified) {
-        await onUpdateVerifiedEmail({
+        await saveVerifiedRecord({
           email: normEmail,
           verifiedAt: st.verifiedAtMs ?? Date.now(),
           displayName: cleanName,
         });
         setVerifyStepSent(false);
         setVerifyCodeInput("");
+        setVerifyEmailInput("");
+        setSelectedSenderEmail(normEmail);
         setBanner({
           kind: "ok",
-          text: `${normEmail} was already verified on the server and is now saved in your Passkey-encrypted vault!`,
+          text: `${normEmail} is verified and saved in your Passkey-encrypted vault!`,
         });
         return;
       }
@@ -852,14 +923,17 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
         email: normEmail,
         code: verifyCodeInput.trim(),
       });
-      await onUpdateVerifiedEmail({
+      if (res.verifiedEmails) setServerVerifiedHashes(res.verifiedEmails);
+      await saveVerifiedRecord({
         email: normEmail,
         verifiedAt: res.verifiedAtMs,
         displayName: verifyDisplayName.trim() || undefined,
       });
       setVerifyStepSent(false);
       setVerifyCodeInput("");
-      setBanner({ kind: "ok", text: "Email verified and saved in your Passkey-encrypted vault!" });
+      setVerifyEmailInput("");
+      setSelectedSenderEmail(normEmail);
+      setBanner({ kind: "ok", text: `Verified ${normEmail} and saved in your Passkey-encrypted vault!` });
     } catch (err: any) {
       setBanner({ kind: "err", text: err?.message || "Verification code failed." });
     } finally {
@@ -867,19 +941,48 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
     }
   };
 
-  const handleUnlinkEmail = async () => {
+  const handleUnlinkEmail = async (targetEmail?: string) => {
     setEmailBusy(true);
     setBanner(null);
     try {
-      await unlinkEmailApi({ vaultId, authToken });
-      await onUpdateVerifiedEmail(undefined);
-      await onUpdatePendingEmailVerification(undefined);
-      setServerVerifiedInfo(null);
-      setVerifyStepSent(false);
-      setVerifyCodeInput("");
-      setBanner({ kind: "ok", text: "Verified email unlinked." });
+      const res = await unlinkEmailApi({
+        vaultId,
+        authToken,
+        ...(targetEmail ? { email: targetEmail } : {}),
+      });
+      setServerVerifiedHashes(res.verifiedEmails);
+      if (onRemoveVerifiedEmail) {
+        await onRemoveVerifiedEmail(targetEmail);
+      } else {
+        await onUpdateVerifiedEmail(undefined);
+      }
+      if (!targetEmail) {
+        await onUpdatePendingEmailVerification(undefined);
+        setVerifyStepSent(false);
+        setVerifyCodeInput("");
+      }
+      setBanner({
+        kind: "ok",
+        text: targetEmail ? `Unlinked ${targetEmail}.` : "Unlinked all verified sender emails.",
+      });
     } catch (err: any) {
       setBanner({ kind: "err", text: err?.message || "Failed to unlink email." });
+    } finally {
+      setEmailBusy(false);
+    }
+  };
+
+  const handleMakeDefaultEmail = async (email: string) => {
+    setEmailBusy(true);
+    setBanner(null);
+    try {
+      if (onSetDefaultVerifiedEmail) {
+        await onSetDefaultVerifiedEmail(email);
+      }
+      setSelectedSenderEmail(email);
+      setBanner({ kind: "ok", text: `${email} is now your default sender email.` });
+    } catch (err: any) {
+      setBanner({ kind: "err", text: err?.message || "Failed to set default sender email." });
     } finally {
       setEmailBusy(false);
     }
@@ -982,7 +1085,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
           {tab === "book" && (
             <>
               <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                <div style={{ flex: 1, position: "relative" }}>
+                <div style={{ flex: 1, minWidth: 0, position: "relative" }}>
                   <Search
                     size={14}
                     style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", opacity: 0.6 }}
@@ -998,7 +1101,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                 <button
                   type="button"
                   className="hp-btn-secondary"
-                  style={{ padding: "8px 10px", fontSize: "0.76rem", whiteSpace: "nowrap" }}
+                  style={{ width: "auto", flexShrink: 0, padding: "8px 12px", fontSize: "0.76rem", whiteSpace: "nowrap" }}
                   onClick={() => void handleRefreshInbox()}
                   disabled={syncingInbox}
                 >
@@ -1008,7 +1111,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                 <button
                   type="button"
                   className="hp-btn-primary"
-                  style={{ padding: "8px 10px", fontSize: "0.76rem", whiteSpace: "nowrap" }}
+                  style={{ width: "auto", flexShrink: 0, padding: "8px 12px", fontSize: "0.76rem", whiteSpace: "nowrap" }}
                   onClick={() => {
                     resetContactForm();
                     setShowAddForm(true);
@@ -1332,7 +1435,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                             <button
                               type="button"
                               className="hp-btn-secondary"
-                              style={{ padding: "4px 8px", fontSize: "0.7rem" }}
+                              style={{ width: "auto", padding: "4px 8px", fontSize: "0.7rem" }}
                               onClick={() => void copyVal(`plink:${latestReq.token}`, latestUrl)}
                             >
                               {copiedKey === `plink:${latestReq.token}` ? "Copied Link!" : "Copy Link"}
@@ -1340,14 +1443,14 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                             <button
                               type="button"
                               className="hp-btn-secondary"
-                              style={{ padding: "4px 8px", fontSize: "0.7rem" }}
+                              style={{ width: "auto", padding: "4px 8px", fontSize: "0.7rem" }}
                               onClick={() => void copyVal(`pmsg:${latestReq.token}`, latestMsg)}
                             >
                               {copiedKey === `pmsg:${latestReq.token}` ? "Copied!" : "Copy Message"}
                             </button>
                             <a
                               className="hp-btn-secondary"
-                              style={{ padding: "4px 8px", fontSize: "0.7rem", textDecoration: "none" }}
+                              style={{ width: "auto", padding: "4px 8px", fontSize: "0.7rem", textDecoration: "none" }}
                               href={buildXShareUrl(latestMsg)}
                               target="_blank"
                               rel="noopener noreferrer"
@@ -1356,18 +1459,18 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                             </a>
                             <a
                               className="hp-btn-secondary"
-                              style={{ padding: "4px 8px", fontSize: "0.7rem", textDecoration: "none" }}
+                              style={{ width: "auto", padding: "4px 8px", fontSize: "0.7rem", textDecoration: "none" }}
                               href={buildTelegramShareUrl(latestUrl, latestMsg)}
                               target="_blank"
                               rel="noopener noreferrer"
                             >
                               Telegram
                             </a>
-                            {latestReq.recipientEmail && verifiedEmail?.email && (
+                            {latestReq.recipientEmail && allVerifiedEmails.length > 0 && (
                               <button
                                 type="button"
                                 className="hp-btn-secondary"
-                                style={{ padding: "4px 8px", fontSize: "0.7rem" }}
+                                style={{ width: "auto", padding: "4px 8px", fontSize: "0.7rem" }}
                                 onClick={() => void handleResendEmailForReq(latestReq)}
                               >
                                 Resend Email
@@ -1376,7 +1479,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                             <button
                               type="button"
                               className="hp-btn-secondary"
-                              style={{ padding: "4px 8px", fontSize: "0.7rem", color: "#f87171" }}
+                              style={{ width: "auto", padding: "4px 8px", fontSize: "0.7rem", color: "#f87171" }}
                               onClick={() => void handleCancelPendingRequest(latestReq.token)}
                             >
                               Cancel
@@ -1455,8 +1558,9 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                   >
                     <option value="link">Short Link (Copy)</option>
                     <option value="social">Social / DM (X, Telegram)</option>
-                    <option value="email" disabled={!verifiedEmail?.email}>
-                      Email via noreply@grexie.com {verifiedEmail?.email ? "" : "(verify email first)"}
+                    <option value="email" disabled={allVerifiedEmails.length === 0}>
+                      Email via noreply@grexie.com{" "}
+                      {allVerifiedEmails.length > 0 ? "" : "(verify email first)"}
                     </option>
                   </select>
                 </div>
@@ -1470,6 +1574,24 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                   />
                 </div>
               </div>
+
+              {reqChannel === "email" && allVerifiedEmails.length > 0 && (
+                <div>
+                  <label className="hp-label">Send From (Display Name &amp; Reply-To)</label>
+                  <select
+                    className="hp-select"
+                    value={activeSender?.email ?? ""}
+                    onChange={(e) => setSelectedSenderEmail(e.target.value)}
+                  >
+                    {allVerifiedEmails.map((em, idx) => (
+                      <option key={em.email} value={em.email}>
+                        {em.displayName ? `${em.displayName} <${em.email}>` : em.email}
+                        {idx === 0 ? " (Default)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               <div className="hp-card-box" style={{ marginBottom: 0 }}>
                 <div className="hp-label">Requested Addresses (combine multiple in one link!)</div>
@@ -1514,7 +1636,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                     <button
                       type="button"
                       className="hp-btn-primary"
-                      style={{ padding: "6px 12px", fontSize: "0.75rem" }}
+                      style={{ width: "auto", padding: "6px 12px", fontSize: "0.75rem" }}
                       onClick={() => void copyVal("single-link", singleCreated.url)}
                     >
                       {copiedKey === "single-link" ? "Copied Link!" : "Copy Link"}
@@ -1522,14 +1644,14 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                     <button
                       type="button"
                       className="hp-btn-secondary"
-                      style={{ padding: "6px 12px", fontSize: "0.75rem" }}
+                      style={{ width: "auto", padding: "6px 12px", fontSize: "0.75rem" }}
                       onClick={() => void copyVal("single-msg", singleCreated.message)}
                     >
                       {copiedKey === "single-msg" ? "Copied Message!" : "Copy Message"}
                     </button>
                     <a
                       className="hp-btn-secondary"
-                      style={{ padding: "6px 12px", fontSize: "0.75rem", textDecoration: "none" }}
+                      style={{ width: "auto", padding: "6px 12px", fontSize: "0.75rem", textDecoration: "none" }}
                       href={buildXShareUrl(singleCreated.message)}
                       target="_blank"
                       rel="noopener noreferrer"
@@ -1538,7 +1660,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                     </a>
                     <a
                       className="hp-btn-secondary"
-                      style={{ padding: "6px 12px", fontSize: "0.75rem", textDecoration: "none" }}
+                      style={{ width: "auto", padding: "6px 12px", fontSize: "0.75rem", textDecoration: "none" }}
                       href={buildTelegramShareUrl(singleCreated.url, singleCreated.message)}
                       target="_blank"
                       rel="noopener noreferrer"
@@ -1584,18 +1706,37 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                 />
               </div>
 
-              {verifiedEmail?.email && (
-                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "0.78rem", cursor: "pointer" }}>
-                  <input
-                    type="checkbox"
-                    checked={bulkSendEmail}
-                    onChange={(e) => setBulkSendEmail(e.target.checked)}
-                    style={{ accentColor: "#9340ff" }}
-                  />
-                  <span>
-                    Send emails via <code>noreply@grexie.com</code> (Reply-To: {verifiedEmail.email}) for rows with an email
-                  </span>
-                </label>
+              {allVerifiedEmails.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "0.78rem", cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={bulkSendEmail}
+                      onChange={(e) => setBulkSendEmail(e.target.checked)}
+                      style={{ accentColor: "#9340ff" }}
+                    />
+                    <span>
+                      Send emails via <code>noreply@grexie.com</code> for rows with an email
+                    </span>
+                  </label>
+                  {bulkSendEmail && (
+                    <div>
+                      <label className="hp-label">Send From (Display Name &amp; Reply-To)</label>
+                      <select
+                        className="hp-select"
+                        value={activeSender?.email ?? ""}
+                        onChange={(e) => setSelectedSenderEmail(e.target.value)}
+                      >
+                        {allVerifiedEmails.map((em, idx) => (
+                          <option key={em.email} value={em.email}>
+                            {em.displayName ? `${em.displayName} <${em.email}>` : em.email}
+                            {idx === 0 ? " (Default)" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
               )}
 
               <button type="submit" className="hp-btn-primary" disabled={bulkBusy || bulkItems.length === 0}>
@@ -1612,7 +1753,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                     <button
                       type="button"
                       className="hp-btn-primary"
-                      style={{ padding: "5px 10px", fontSize: "0.73rem" }}
+                      style={{ width: "auto", flexShrink: 0, padding: "5px 10px", fontSize: "0.73rem" }}
                       onClick={() =>
                         void copyVal(
                           "bulk-tsv",
@@ -1652,7 +1793,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                           <button
                             type="button"
                             className="hp-btn-secondary"
-                            style={{ padding: "3px 7px", fontSize: "0.69rem" }}
+                            style={{ width: "auto", padding: "3px 7px", fontSize: "0.69rem" }}
                             onClick={() => void copyVal(`bl:${r.token}`, r.url)}
                           >
                             {copiedKey === `bl:${r.token}` ? "Copied!" : "Copy Link"}
@@ -1660,14 +1801,14 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                           <button
                             type="button"
                             className="hp-btn-secondary"
-                            style={{ padding: "3px 7px", fontSize: "0.69rem" }}
+                            style={{ width: "auto", padding: "3px 7px", fontSize: "0.69rem" }}
                             onClick={() => void copyVal(`bm:${r.token}`, r.message)}
                           >
                             {copiedKey === `bm:${r.token}` ? "Copied!" : "Copy Message"}
                           </button>
                           <a
                             className="hp-btn-secondary"
-                            style={{ padding: "3px 7px", fontSize: "0.69rem", textDecoration: "none" }}
+                            style={{ width: "auto", padding: "3px 7px", fontSize: "0.69rem", textDecoration: "none" }}
                             href={buildXShareUrl(r.message)}
                             target="_blank"
                             rel="noopener noreferrer"
@@ -1676,7 +1817,7 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                           </a>
                           <a
                             className="hp-btn-secondary"
-                            style={{ padding: "3px 7px", fontSize: "0.69rem", textDecoration: "none" }}
+                            style={{ width: "auto", padding: "3px 7px", fontSize: "0.69rem", textDecoration: "none" }}
                             href={buildTelegramShareUrl(r.url, r.message)}
                             target="_blank"
                             rel="noopener noreferrer"
@@ -1694,15 +1835,19 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
 
           {tab === "email" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <div className="hp-card-box" style={{ marginBottom: 0, display: "flex", flexDirection: "column", gap: 8 }}>
+              <div className="hp-card-box" style={{ marginBottom: 0, display: "flex", flexDirection: "column", gap: 10 }}>
                 <div className="hp-row">
                   <strong style={{ fontSize: "0.86rem", display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <Mail size={15} color="var(--honey)" /> Verified Sender Email (noreply@grexie.com)
+                    <Mail size={15} color="var(--honey)" /> Verified Sender Emails (noreply@grexie.com)
                   </strong>
-                  {verifiedEmail?.email ? (
-                    <span className="hp-badge green">Verified</span>
-                  ) : serverVerifiedInfo ? (
-                    <span className="hp-badge green">Verified on server</span>
+                  {allVerifiedEmails.length > 0 ? (
+                    <span className="hp-badge green">
+                      {allVerifiedEmails.length} Verified
+                    </span>
+                  ) : serverVerifiedHashes.length > 0 ? (
+                    <span className="hp-badge green">
+                      {serverVerifiedHashes.length} Verified on server
+                    </span>
                   ) : (
                     <span className="hp-badge">Not linked</span>
                   )}
@@ -1714,86 +1859,150 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                   </div>
                 )}
 
-                {!verifiedEmail?.email && serverVerifiedInfo && (
+                {serverVerifiedHashes.length > allVerifiedEmails.length && (
                   <div className="hp-alert" style={{ marginBottom: 0, fontSize: "0.74rem" }}>
-                    <strong>Email already verified on server:</strong> Because Honeypot only stores a
-                    SHA-256 hash on the server, re-enter that verified email address below to save it
-                    into your Passkey-encrypted vault without sending a new email (or unlink it to
-                    verify a different address).
+                    <strong>Verified email(s) found on server:</strong> Because Honeypot only stores
+                    SHA-256 hashes on the server, enter a previously verified email address below to
+                    save it into your Passkey-encrypted vault without sending a new email.
                   </div>
                 )}
 
-                {verifiedEmail?.email ? (
-                  <>
-                    <div className="hp-mono" style={{ fontSize: "0.8rem" }}>
-                      {verifiedEmail.email}
+                {allVerifiedEmails.length > 0 && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {allVerifiedEmails.map((em, idx) => (
+                      <div
+                        key={em.email}
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: 8,
+                          background: "rgba(0,0,0,0.06)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            {em.displayName && (
+                              <strong style={{ fontSize: "0.8rem" }}>{em.displayName}</strong>
+                            )}
+                            <span className="hp-mono" style={{ fontSize: "0.78rem" }}>
+                              {em.email}
+                            </span>
+                            {idx === 0 && <span className="hp-badge green">Default</span>}
+                          </div>
+                        </div>
+                        <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                          {idx !== 0 && (
+                            <button
+                              type="button"
+                              className="hp-btn-secondary"
+                              style={{ width: "auto", padding: "4px 8px", fontSize: "0.7rem" }}
+                              onClick={() => void handleMakeDefaultEmail(em.email)}
+                              disabled={emailBusy}
+                            >
+                              Set Default
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="hp-btn-secondary"
+                            style={{
+                              width: "auto",
+                              padding: "4px 8px",
+                              fontSize: "0.7rem",
+                              color: "#f87171",
+                            }}
+                            onClick={() => void handleUnlinkEmail(em.email)}
+                            disabled={emailBusy}
+                          >
+                            Unlink
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                    <div className="hp-muted" style={{ fontSize: "0.72rem" }}>
+                      Outgoing address requests are sent from{" "}
+                      <code>&quot;&lt;Display Name&gt;&quot; &lt;noreply@grexie.com&gt;</code> with{" "}
+                      <code>Reply-To</code> set to the verified sender you pick. Only SHA-256 hashes
+                      are stored on the server.
                     </div>
-                    <div className="hp-muted" style={{ fontSize: "0.73rem" }}>
-                      Address requests emailed via Honeypot are sent from <code>noreply@grexie.com</code>{" "}
-                      with <code>Reply-To: {verifiedEmail.email}</code>. Only a SHA-256 hash is stored on the server.
+                  </div>
+                )}
+
+                <form
+                  onSubmit={(e) => void handleStartVerifyEmail(e)}
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                    ...(allVerifiedEmails.length > 0
+                      ? { paddingTop: 8, borderTop: "1px solid var(--border)" }
+                      : {}),
+                  }}
+                >
+                  {allVerifiedEmails.length > 0 && (
+                    <div className="hp-label" style={{ marginBottom: 0 }}>
+                      Add Another Verified Sender Email (up to 16)
                     </div>
+                  )}
+                  <input
+                    className="hp-input"
+                    type="email"
+                    placeholder="your.email@domain.com"
+                    value={verifyEmailInput}
+                    onChange={(e) => setVerifyEmailInput(e.target.value)}
+                    required
+                  />
+                  <input
+                    className="hp-input"
+                    placeholder="Display name shown in From header (e.g. Grexie Treasury)"
+                    value={verifyDisplayName}
+                    onChange={(e) => setVerifyDisplayName(e.target.value)}
+                  />
+                  <button type="submit" className="hp-btn-primary" disabled={emailBusy}>
+                    <Mail size={14} />
+                    {emailBusy
+                      ? "Checking / Sending…"
+                      : allVerifiedEmails.length > 0
+                        ? "Add & Verify Sender Email"
+                        : serverVerifiedHashes.length > 0
+                          ? "Link Verified Email / Send New Verification"
+                          : "Send Verification Email"}
+                  </button>
+                  {allVerifiedEmails.length === 0 && serverVerifiedHashes.length > 0 && (
                     <button
                       type="button"
                       className="hp-btn-secondary"
                       onClick={() => void handleUnlinkEmail()}
                       disabled={emailBusy}
                     >
-                      Unlink Email
+                      Unlink Server Email(s)
                     </button>
-                  </>
-                ) : (
-                  <>
-                    <form onSubmit={(e) => void handleStartVerifyEmail(e)} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      <input
-                        className="hp-input"
-                        type="email"
-                        placeholder="your.email@domain.com"
-                        value={verifyEmailInput}
-                        onChange={(e) => setVerifyEmailInput(e.target.value)}
-                        required
-                      />
-                      <input
-                        className="hp-input"
-                        placeholder="Display name shown to recipients (optional)"
-                        value={verifyDisplayName}
-                        onChange={(e) => setVerifyDisplayName(e.target.value)}
-                      />
-                      <button type="submit" className="hp-btn-primary" disabled={emailBusy}>
-                        <Mail size={14} />
-                        {emailBusy
-                          ? "Checking / Sending…"
-                          : serverVerifiedInfo
-                            ? "Link Verified Email / Send New Verification"
-                            : "Send Verification Email"}
-                      </button>
-                      {serverVerifiedInfo && (
-                        <button
-                          type="button"
-                          className="hp-btn-secondary"
-                          onClick={() => void handleUnlinkEmail()}
-                          disabled={emailBusy}
-                        >
-                          Unlink Server Email
-                        </button>
-                      )}
-                    </form>
+                  )}
+                </form>
 
-                    {verifyStepSent && (
-                      <form onSubmit={(e) => void handleConfirmVerifyCode(e)} style={{ display: "flex", gap: 6, marginTop: 4 }}>
-                        <input
-                          className="hp-input hp-mono"
-                          placeholder="6-digit code"
-                          value={verifyCodeInput}
-                          onChange={(e) => setVerifyCodeInput(e.target.value)}
-                          maxLength={6}
-                          required
-                        />
-                        <button type="submit" className="hp-btn-primary" disabled={emailBusy} style={{ whiteSpace: "nowrap" }}>
-                          Confirm Code
-                        </button>
-                      </form>
-                    )}
-                  </>
+                {verifyStepSent && (
+                  <form onSubmit={(e) => void handleConfirmVerifyCode(e)} style={{ display: "flex", gap: 6, marginTop: 4 }}>
+                    <input
+                      className="hp-input hp-mono"
+                      placeholder="6-digit code"
+                      value={verifyCodeInput}
+                      onChange={(e) => setVerifyCodeInput(e.target.value)}
+                      maxLength={6}
+                      required
+                    />
+                    <button
+                      type="submit"
+                      className="hp-btn-primary"
+                      disabled={emailBusy}
+                      style={{ width: "auto", flexShrink: 0, whiteSpace: "nowrap", padding: "8px 14px" }}
+                    >
+                      Confirm Code
+                    </button>
+                  </form>
                 )}
               </div>
 
@@ -1827,19 +2036,29 @@ export const ContactsModal: React.FC<ContactsModalProps> = ({
                             {r.items.map(describeAddressRequestItem).join(" · ")}
                           </div>
                           {st === "pending" && (
-                            <div style={{ display: "flex", gap: 6, marginTop: 5 }}>
+                            <div style={{ display: "flex", gap: 6, marginTop: 5, flexWrap: "wrap" }}>
                               <button
                                 type="button"
                                 className="hp-btn-secondary"
-                                style={{ padding: "3px 7px", fontSize: "0.69rem" }}
+                                style={{ width: "auto", padding: "3px 7px", fontSize: "0.69rem" }}
                                 onClick={() => void copyVal(`hist:${r.token}`, url)}
                               >
                                 {copiedKey === `hist:${r.token}` ? "Copied!" : "Copy Link"}
                               </button>
+                              {r.recipientEmail && activeSender?.email && (
+                                <button
+                                  type="button"
+                                  className="hp-btn-secondary"
+                                  style={{ width: "auto", padding: "3px 7px", fontSize: "0.69rem" }}
+                                  onClick={() => void handleResendEmailForReq(r)}
+                                >
+                                  Resend Email
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className="hp-btn-secondary"
-                                style={{ padding: "3px 7px", fontSize: "0.69rem", color: "#f87171" }}
+                                style={{ width: "auto", padding: "3px 7px", fontSize: "0.69rem", color: "#f87171" }}
                                 onClick={() => void handleCancelPendingRequest(r.token)}
                               >
                                 Cancel

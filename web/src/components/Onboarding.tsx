@@ -44,6 +44,7 @@ import {
   reconcileVaultRecords,
   type StoredVaultRecord,
 } from "../services/vaultApi";
+import { mergeVaultPayloads } from "../services/vaultMerge";
 
 export interface UnlockedSession {
   vaultId: string;
@@ -283,8 +284,22 @@ export const Onboarding: React.FC<OnboardingProps> = ({
       let cloudSynced = !needsCloudPush;
       let serverUpdatedAt = cloudRec?.updatedAt ?? rec.updatedAt ?? payload.updatedAt ?? 0;
       if (needsCloudPush) {
+        if (cloudRec && localRec && cloudRec.vaultId === localRec.vaultId) {
+          // Never blindly clobber cloud with a diverging local cache — merge BOTH non-destructively!
+          try {
+            const cloudPayload = await decryptVaultWithPrf(cloudRec.envelope, auth.prfSecret);
+            payload = mergeVaultPayloads(null, cloudPayload, payload);
+          } catch {
+            // If cloud envelope can't be decrypted with this key, keep local payload
+          }
+        }
         setStatus("Syncing newer local vault changes to cloud...");
-        const nextTs = Math.max(Date.now(), (rec.updatedAt || 0) + 1, (payload.updatedAt || 0) + 1);
+        const nextTs = Math.max(
+          Date.now(),
+          (rec.updatedAt || 0) + 1,
+          (cloudRec?.updatedAt || 0) + 1,
+          (payload.updatedAt || 0) + 1
+        );
         payload = { ...payload, updatedAt: nextTs };
         const envelope = await encryptVaultWithPrf(payload, auth.prfSecret, { vaultId: rec.vaultId });
         const seedFingerprint = computeSeedFingerprint(payload.mnemonic);
@@ -421,9 +436,21 @@ export const Onboarding: React.FC<OnboardingProps> = ({
         let serverUpdatedAt = cloudRec?.updatedAt ?? activeRec.updatedAt ?? finalPayload.updatedAt ?? 0;
 
         if (upgraded.upgradedFromLegacyKdf || needsCloudPush) {
+          if (needsCloudPush && cloudRec && localRec && cloudRec.vaultId === localRec.vaultId) {
+            try {
+              const cloudUpgraded = await unlockAndUpgradePassphraseVault(
+                cloudRec.envelope,
+                fallbackPassphrase
+              );
+              finalPayload = mergeVaultPayloads(null, cloudUpgraded.payload, finalPayload);
+            } catch {
+              // Keep local payload if cloud cannot be decrypted with current passphrase
+            }
+          }
           const nextTs = Math.max(
             Date.now(),
             (activeRec.updatedAt || 0) + 1,
+            (cloudRec?.updatedAt || 0) + 1,
             (finalPayload.updatedAt || 0) + 1
           );
           finalPayload = { ...finalPayload, updatedAt: nextTs };

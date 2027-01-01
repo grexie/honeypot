@@ -1261,6 +1261,41 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
     }
   };
 
+  const parsedBalanceAction = useMemo(() => {
+    if (action?.kind !== "shielded_balance") return null;
+    try {
+      return normalizeShieldedBalanceRequests(action.payload);
+    } catch {
+      return null;
+    }
+  }, [action]);
+  const decodedContractCall = useMemo(() => {
+    if (action?.kind !== "contract_call" || !action.calldata_hex) return null;
+    if (targetNetwork?.kind === "evm") {
+      return { kind: "evm" as const, decoded: decodeEvmCalldata(action.calldata_hex) };
+    }
+    return {
+      kind: "frc20" as const,
+      decoded: decodeFrc20Calldata(action.calldata_hex, {
+        chainId: action.chain_id,
+        contractAddress: action.target,
+      }),
+    };
+  }, [action, targetNetwork?.kind]);
+  const tag40WebhookCheck = useMemo(() => {
+    if (action?.kind !== "request_tag40") return null;
+    const raw =
+      typeof action.payload?.webhook_url === "string"
+        ? action.payload.webhook_url.trim()
+        : "";
+    if (!raw) return null;
+    return validateTag40WebhookUrlClient(raw);
+  }, [action]);
+  const knownActionTarget = useMemo(() => {
+    if (!action?.target) return null;
+    return getKnownFortitudeContract(action.target, action.chain_id);
+  }, [action?.target, action?.chain_id]);
+
   if (!unlocked) {
     return <>{children}</>;
   }
@@ -1307,43 +1342,9 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
     action?.kind === "contract_call" && Array.isArray(action.payload?.payout_slots)
       ? action.payload.payout_slots
       : [];
-  const parsedBalanceAction = useMemo(() => {
-    if (action?.kind !== "shielded_balance") return null;
-    try {
-      return normalizeShieldedBalanceRequests(action.payload);
-    } catch {
-      return null;
-    }
-  }, [action]);
   const permitCbPreview = permitNormalized?.callbackDataHex
     ? decodePermitCallbackPreview(permitNormalized.callbackDataHex, verifiedPermitSpenderName)
     : null;
-  const decodedContractCall = useMemo(() => {
-    if (action?.kind !== "contract_call" || !action.calldata_hex) return null;
-    if (targetNetwork?.kind === "evm") {
-      return { kind: "evm" as const, decoded: decodeEvmCalldata(action.calldata_hex) };
-    }
-    return {
-      kind: "frc20" as const,
-      decoded: decodeFrc20Calldata(action.calldata_hex, {
-        chainId: action.chain_id,
-        contractAddress: action.target,
-      }),
-    };
-  }, [action, targetNetwork?.kind]);
-  const tag40WebhookCheck = useMemo(() => {
-    if (action?.kind !== "request_tag40") return null;
-    const raw =
-      typeof action.payload?.webhook_url === "string"
-        ? action.payload.webhook_url.trim()
-        : "";
-    if (!raw) return null;
-    return validateTag40WebhookUrlClient(raw);
-  }, [action]);
-  const knownActionTarget = useMemo(() => {
-    if (!action?.target) return null;
-    return getKnownFortitudeContract(action.target, action.chain_id);
-  }, [action?.target, action?.chain_id]);
 
   const formatDisplayValue = (v: unknown): string => {
     if (typeof v === "object" && v !== null) {

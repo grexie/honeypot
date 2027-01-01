@@ -330,11 +330,18 @@ fn send_insufficient_scope_mcp(
     required_scope: &str,
     request_origin: Option<&str>,
 ) {
+    let advertised = if required_scope == "accounts:read" {
+        String::from("accounts:read")
+    } else {
+        let mut s = String::from("accounts:read ");
+        s.push_str(required_scope);
+        s
+    };
     let mut www = String::from(r#"Bearer realm="honeypot", error="insufficient_scope", scope=""#);
-    www.push_str(required_scope);
+    www.push_str(&advertised);
     www.push('"');
     let mut body = String::from(r#"{"error":"insufficient_scope","scope":""#);
-    push_json_escaped(&mut body, required_scope);
+    push_json_escaped(&mut body, &advertised);
     body.push_str(r#"","error_description":"Re-authorize with the required OAuth scope to invoke this tool"}"#);
     let headers = Fields::new();
     let _ = headers.set(&"content-type".to_string(), &[b"application/json; charset=utf-8".to_vec()]);
@@ -422,7 +429,7 @@ pub fn handle(
         push_json_escaped(&mut doc, &origin);
         doc.push_str(r#"/mcp","authorization_servers":[""#);
         push_json_escaped(&mut doc, &origin);
-        doc.push_str(r#""],"bearer_methods_supported":["header"],"scopes_supported":["accounts:read","actions:link"],"resource_documentation":""#);
+        doc.push_str(r#""],"bearer_methods_supported":["header"],"scopes_supported":["accounts:read","actions:send","actions:contract","actions:deploy","actions:requests","actions:link"],"resource_documentation":""#);
         push_json_escaped(&mut doc, &origin);
         doc.push_str(r#"/skill/SKILL.md"}"#);
         send_cors_json(out, 200, "public, max-age=300", doc.as_bytes(), req_origin.as_deref());
@@ -441,7 +448,7 @@ pub fn handle(
         push_json_escaped(&mut doc, &origin);
         doc.push_str(r#"/oauth/token","registration_endpoint":""#);
         push_json_escaped(&mut doc, &origin);
-        doc.push_str(r#"/oauth/register","response_types_supported":["code"],"response_modes_supported":["query"],"grant_types_supported":["authorization_code"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none"],"scopes_supported":["accounts:read","actions:link"],"service_documentation":""#);
+        doc.push_str(r#"/oauth/register","response_types_supported":["code"],"response_modes_supported":["query"],"grant_types_supported":["authorization_code"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none"],"scopes_supported":["accounts:read","actions:send","actions:contract","actions:deploy","actions:requests","actions:link"],"service_documentation":""#);
         push_json_escaped(&mut doc, &origin);
         doc.push_str(r#"/skill/SKILL.md"}"#);
         send_cors_json(out, 200, "public, max-age=300", doc.as_bytes(), req_origin.as_deref());
@@ -673,29 +680,60 @@ pub(crate) fn verify_registered_oauth_client_redirect(
 
 pub(crate) fn normalize_oauth_scopes(raw_scope: Option<&str>) -> Result<String, (u16, &'static str)> {
     let Some(raw) = raw_scope.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
-        return Ok(String::from("accounts:read actions:link"));
+        return Ok(String::from(
+            "accounts:read actions:send actions:contract actions:deploy actions:requests actions:link",
+        ));
     };
     let mut has_accounts_read = false;
+    let mut has_actions_send = false;
+    let mut has_actions_contract = false;
+    let mut has_actions_deploy = false;
+    let mut has_actions_requests = false;
     let mut has_actions_link = false;
     for tok in raw.split_ascii_whitespace() {
         match tok {
             "accounts:read" => has_accounts_read = true,
+            "actions:send" => has_actions_send = true,
+            "actions:contract" => has_actions_contract = true,
+            "actions:deploy" => has_actions_deploy = true,
+            "actions:requests" => has_actions_requests = true,
             "actions:link" => has_actions_link = true,
             _ => return Err((400, "invalid_scope")),
         }
     }
-    if !has_accounts_read && !has_actions_link {
+    if !has_accounts_read
+        && !has_actions_send
+        && !has_actions_contract
+        && !has_actions_deploy
+        && !has_actions_requests
+        && !has_actions_link
+    {
         return Err((400, "invalid_scope"));
     }
     let mut out = String::new();
-    if has_accounts_read {
-        out.push_str("accounts:read");
-    }
-    if has_actions_link {
+    let mut push_tok = |t: &str| {
         if !out.is_empty() {
             out.push(' ');
         }
-        out.push_str("actions:link");
+        out.push_str(t);
+    };
+    if has_accounts_read {
+        push_tok("accounts:read");
+    }
+    if has_actions_send {
+        push_tok("actions:send");
+    }
+    if has_actions_contract {
+        push_tok("actions:contract");
+    }
+    if has_actions_deploy {
+        push_tok("actions:deploy");
+    }
+    if has_actions_requests {
+        push_tok("actions:requests");
+    }
+    if has_actions_link {
+        push_tok("actions:link");
     }
     Ok(out)
 }
@@ -2219,13 +2257,25 @@ pub(crate) fn required_scope_for_tool(name: &str) -> &'static str {
         | "honeypot_list_contacts"
         | "honeypot_lookup_contact"
         | "honeypot_get_action_status" => "accounts:read",
+        "honeypot_create_send_link" => "actions:send",
+        "honeypot_create_deploy_link" => "actions:deploy",
+        "honeypot_create_contract_call_link"
+        | "honeypot_create_permit_link"
+        | "honeypot_create_shielded_action_link"
+        | "honeypot_create_claim_commitment_link" => "actions:contract",
+        "honeypot_create_address_request_link"
+        | "honeypot_create_scoped_tag_link"
+        | "honeypot_request_tag40"
+        | "honeypot_create_shielded_balance_link" => "actions:requests",
         _ => "actions:link",
     }
 }
 
 pub(crate) fn scope_allows_tool(granted_scope: &str, tool_name: &str) -> bool {
     let req = required_scope_for_tool(tool_name);
-    granted_scope.split_ascii_whitespace().any(|s| s == req)
+    granted_scope.split_ascii_whitespace().any(|s| {
+        s == req || (req.starts_with("actions:") && s == "actions:link")
+    })
 }
 
 pub(crate) fn action_get_inner(

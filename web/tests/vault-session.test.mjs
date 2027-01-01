@@ -32,6 +32,14 @@ const { LOCAL_VAULT_KEY, pushEncryptedVaultToCloud, reconcileVaultRecords } = aw
 const { mergeVaultPayloads } = await import(
   pathToFileURL(path.join(compiledDir, "services/vaultMerge.js")).href
 );
+const {
+  getVerifiedEmailsList,
+  removeVerifiedEmailFromVault,
+  setDefaultVerifiedEmailInVault,
+  upsertVerifiedEmailInVault,
+} = await import(
+  pathToFileURL(path.join(compiledDir, "services/contacts.js")).href
+);
 
 if (!globalThis.crypto) {
   globalThis.crypto = webcrypto;
@@ -548,4 +556,63 @@ test("Multi-tab sync: pushEncryptedVaultToCloud does NOT clobber newer localStor
     else globalThis.localStorage = prevStorage;
     globalThis.fetch = prevFetch;
   }
+});
+
+test("Multi-email sender support: upsert, default selection, selective removal, and 3-way vault merge", () => {
+  const legacyPayload = {
+    ...samplePayload(),
+    verifiedEmail: { email: "hello@grexie.com", verifiedAt: 1000, displayName: "Grexie Treasury" },
+  };
+  assert.equal(getVerifiedEmailsList(legacyPayload).length, 1);
+
+  const afterAdd = {
+    ...legacyPayload,
+    ...upsertVerifiedEmailInVault(legacyPayload, {
+      email: "Tim@Grexie.com",
+      verifiedAt: 2000,
+      displayName: "Tim Behrsin",
+    }),
+  };
+  assert.equal(afterAdd.verifiedEmail.email, "hello@grexie.com", "Original default preserved");
+  assert.deepEqual(
+    afterAdd.verifiedEmails.map((e) => e.email),
+    ["hello@grexie.com", "tim@grexie.com"]
+  );
+
+  const afterDefault = {
+    ...afterAdd,
+    ...setDefaultVerifiedEmailInVault(afterAdd, "tim@grexie.com"),
+  };
+  assert.equal(afterDefault.verifiedEmail.email, "tim@grexie.com");
+  assert.deepEqual(
+    afterDefault.verifiedEmails.map((e) => e.email),
+    ["tim@grexie.com", "hello@grexie.com"]
+  );
+
+  // Concurrent additions across tabs merge cleanly
+  const remoteAdd = {
+    ...legacyPayload,
+    updatedAt: 2100,
+    ...upsertVerifiedEmailInVault(legacyPayload, {
+      email: "grants@grexie.com",
+      verifiedAt: 2100,
+      displayName: "Fortitude Grants",
+    }),
+  };
+  const merged = mergeVaultPayloads(legacyPayload, remoteAdd, { ...afterAdd, updatedAt: 2050 });
+  assert.deepEqual(
+    merged.verifiedEmails.map((e) => e.email).sort(),
+    ["grants@grexie.com", "hello@grexie.com", "tim@grexie.com"]
+  );
+
+  // Selective removal promotes next remaining email as default
+  const afterRemove = {
+    ...afterDefault,
+    ...removeVerifiedEmailFromVault(afterDefault, "tim@grexie.com"),
+  };
+  assert.equal(afterRemove.verifiedEmail.email, "hello@grexie.com");
+  assert.deepEqual(
+    afterRemove.verifiedEmails.map((e) => e.email),
+    ["hello@grexie.com"]
+  );
 });

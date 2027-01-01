@@ -7231,13 +7231,22 @@ mod tests {
             Some("http://127.0.0.1:8787")
         );
 
-        // 3. WALLET-004: OAuth scope enforcement (`accounts:read` vs `actions:link`)
+        // 3. WALLET-004: OAuth scope enforcement (`accounts:read`, granular `actions:*`, and `actions:link` umbrella)
         assert!(mcp::scope_allows_tool("accounts:read", "honeypot_list_accounts"));
         assert!(mcp::scope_allows_tool("accounts:read", "honeypot_get_active_account"));
         assert!(!mcp::scope_allows_tool("accounts:read", "honeypot_create_send_link"));
         assert!(!mcp::scope_allows_tool("accounts:read", "honeypot_create_shielded_action_link"));
         assert!(mcp::scope_allows_tool("accounts:read actions:link", "honeypot_create_send_link"));
         assert!(mcp::scope_allows_tool("accounts:read actions:link", "honeypot_create_shielded_action_link"));
+        // Granular per-capability scopes: send-only cannot deploy or call contracts, etc.
+        assert!(mcp::scope_allows_tool("accounts:read actions:send", "honeypot_create_send_link"));
+        assert!(!mcp::scope_allows_tool("accounts:read actions:send", "honeypot_create_deploy_link"));
+        assert!(!mcp::scope_allows_tool("accounts:read actions:send", "honeypot_create_contract_call_link"));
+        assert!(mcp::scope_allows_tool("accounts:read actions:deploy", "honeypot_create_deploy_link"));
+        assert!(mcp::scope_allows_tool("accounts:read actions:contract", "honeypot_create_contract_call_link"));
+        assert!(mcp::scope_allows_tool("accounts:read actions:requests", "honeypot_create_address_request_link"));
+        assert!(mcp::normalize_oauth_scopes(Some("accounts:read actions:send actions:deploy")).is_ok());
+        assert!(mcp::normalize_oauth_scopes(Some("accounts:read bogus:scope")).is_err());
 
         // 4. WALLET-001 & WALLET-002: native symbol check & placeholder allowlist in MCP tools
         create_test_vault(
@@ -9188,13 +9197,60 @@ mod tests {
         assert_eq!(idem_link_st, 200);
         assert!(idem_link_body.contains(r#""alreadyVerified":true"#));
 
-        // Status endpoint reports `hasVerifiedEmail: true` + `emailHash` for vault reconciliation
+        // Status endpoint reports `hasVerifiedEmail: true` + `emailHash` + `verifiedEmails`
         let (st_ok, st_body) = ses::email_status_inner(&format!(
             r#"{{"vaultId":"hp_email_v1","authToken":"{tok}"}}"#
         ));
         assert_eq!(st_ok, 200);
         assert!(st_body.contains(r#""hasVerifiedEmail":true"#));
         assert!(st_body.contains(r#""emailHash":""#));
+        assert!(st_body.contains(r#""verifiedEmails":[{"emailHash":""#));
+
+        // 7. Multiple verified sender emails per vault + selective unlink
+        set_mock_now_ms(base_ms + 240_000);
+        clear_mock_http_requests();
+        assert_eq!(
+            ses::email_verify_start_inner(&format!(
+                r#"{{"vaultId":"hp_email_v1","authToken":"{tok}","email":"treasury@grexie.com","displayName":"Grexie Treasury"}}"#
+            ))
+            .0,
+            200
+        );
+        let mail3 = String::from_utf8(captured_mock_http_requests()[0].body.clone().unwrap()).unwrap();
+        let emv_pos3 = mail3.find("emv_").unwrap();
+        let link_tok3 = &mail3[emv_pos3..emv_pos3 + 52];
+        let (lt3_st, lt3_body) = ses::email_verify_confirm_inner(&format!(
+            r#"{{"token":"{link_tok3}","vaultId":"hp_email_v1","authToken":"{tok}"}}"#
+        ));
+        assert_eq!(lt3_st, 200, "second email verify failed: {lt3_body}");
+        assert!(ses::is_email_verified_for_vault("hp_email_v1", "tim@grexie.com"));
+        assert!(ses::is_email_verified_for_vault("hp_email_v1", "treasury@grexie.com"));
+
+        // Sending from the second verified email succeeds with its display name + Reply-To!
+        clear_mock_http_requests();
+        let (s2_st, s2_body) = ses::email_send_request_inner(&format!(
+            r#"{{"vaultId":"hp_email_v1","authToken":"{tok}","senderEmail":"treasury@grexie.com","senderName":"Grexie Treasury","token":"{ctok}","recipientEmail":"dave@example.com"}}"#
+        ));
+        assert_eq!(s2_st, 200, "second sender email failed: {s2_body}");
+        let sent2 = String::from_utf8(captured_mock_http_requests()[0].body.clone().unwrap()).unwrap();
+        assert!(sent2.contains(r#""FromEmailAddress":"\"Grexie Treasury\" <noreply@grexie.com>""#));
+        assert!(sent2.contains(r#""ReplyToAddresses":["treasury@grexie.com"]"#));
+
+        // Selective unlink removes ONLY tim@grexie.com while keeping treasury@grexie.com verified!
+        let (ul_st, ul_body) = ses::email_unlink_inner(&format!(
+            r#"{{"vaultId":"hp_email_v1","authToken":"{tok}","email":"tim@grexie.com"}}"#
+        ));
+        assert_eq!(ul_st, 200);
+        assert!(ul_body.contains(r#""remainingCount":1"#));
+        assert!(!ses::is_email_verified_for_vault("hp_email_v1", "tim@grexie.com"));
+        assert!(ses::is_email_verified_for_vault("hp_email_v1", "treasury@grexie.com"));
+        assert_eq!(
+            ses::email_send_request_inner(&format!(
+                r#"{{"vaultId":"hp_email_v1","authToken":"{tok}","senderEmail":"tim@grexie.com","token":"{ctok}","recipientEmail":"erin@example.com"}}"#
+            ))
+            .0,
+            403
+        );
 
         clear_mock_env_vars();
         set_mock_http_response(None);

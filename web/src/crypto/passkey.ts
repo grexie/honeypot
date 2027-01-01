@@ -205,8 +205,10 @@ export interface VaultPayload {
   contactInboxKey?: VaultContactInboxKey;
   /** Outgoing `/connect/XXXXX-XXXXX-XXXXX` address requests tracked locally in encrypted vault. */
   pendingAddressRequests?: PendingAddressRequest[];
-  /** User's verified email address (verified via `noreply@grexie.com`) stored in encrypted vault. */
+  /** User's primary/default verified email address (verified via `noreply@grexie.com`) stored in encrypted vault. */
   verifiedEmail?: VerifiedEmailRecord;
+  /** Additional verified sender emails stored in encrypted vault so the user can choose which sender to use. */
+  verifiedEmails?: VerifiedEmailRecord[];
   /** Pending email verification started from this vault (encrypted in vault, never plaintext on server). */
   pendingEmailVerification?: PendingEmailVerificationRecord;
   customTokens: {

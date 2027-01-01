@@ -92,13 +92,17 @@ import {
   extractVerifyEmailTokenFromLocation,
   fetchConnectInboxApi,
   fetchEmailStatusApi,
+  getVerifiedEmailsList,
   loadPendingConnectToken,
   loadPendingVerifyEmailToken,
   mergeDecryptedConnectResponseIntoVault,
+  removeVerifiedEmailFromVault,
   savePendingConnectToken,
   savePendingVerifyEmailToken,
+  setDefaultVerifiedEmailInVault,
   sha256EmailHex,
   upsertContactsForCreatedRequests,
+  upsertVerifiedEmailInVault,
 } from "./services/contacts";
 import {
   parseScopedPermitRequest,
@@ -809,7 +813,18 @@ export const App: React.FC = () => {
         if (prfSecret) {
           payload = await decryptVaultWithPrf(rec.envelope, prfSecret);
           if (needsCloudPush) {
-            const nextTs = Math.max(Date.now(), (rec.updatedAt || 0) + 1, (payload.updatedAt || 0) + 1);
+            if (cloudRec && localRec && cloudRec.vaultId === localRec.vaultId) {
+              try {
+                const cloudPayload = await decryptVaultWithPrf(cloudRec.envelope, prfSecret);
+                payload = mergeVaultPayloads(null, cloudPayload, payload);
+              } catch {}
+            }
+            const nextTs = Math.max(
+              Date.now(),
+              (rec.updatedAt || 0) + 1,
+              (cloudRec?.updatedAt || 0) + 1,
+              (payload.updatedAt || 0) + 1
+            );
             payload = { ...payload, updatedAt: nextTs };
             const reEnvelope = await encryptVaultWithPrf(payload, prfSecret, { vaultId: rec.vaultId });
             const pushed = await pushEncryptedVaultToCloud({
@@ -1632,35 +1647,41 @@ export const App: React.FC = () => {
         clearPendingVerifyEmailToken();
         setPendingVerifyEmailToken(null);
         const pending = session.payload.pendingEmailVerification;
-        const existing = session.payload.verifiedEmail;
+        const existingList = getVerifiedEmailsList(session.payload);
         if (pending && res.emailHash && (await sha256EmailHex(pending.email)) === res.emailHash) {
           const normEmail = pending.email.trim().toLowerCase();
           await persistPayload((prev) => ({
             ...prev,
-            verifiedEmail: {
+            ...upsertVerifiedEmailInVault(prev, {
               email: normEmail,
               verifiedAt: res.verifiedAtMs,
-              displayName: pending.displayName || prev.verifiedEmail?.displayName,
-            },
-            pendingEmailVerification: undefined,
+              displayName: pending.displayName || undefined,
+            }),
           }));
           setContactsInitialTab("email");
           setShowContacts(true);
           flash(`Verified ${normEmail} and saved it in your Passkey vault!`);
-        } else if (
-          existing &&
-          res.emailHash &&
-          (await sha256EmailHex(existing.email)) === res.emailHash
-        ) {
-          setContactsInitialTab("email");
-          setShowContacts(true);
-          flash(`${existing.email} is verified in your Passkey vault.`);
         } else {
-          setContactsInitialTab("email");
-          setShowContacts(true);
-          flash(
-            "Email verified on the server! Enter your email address once below to save it in your encrypted vault."
-          );
+          let matchedExisting: string | null = null;
+          if (res.emailHash) {
+            for (const em of existingList) {
+              if ((await sha256EmailHex(em.email)) === res.emailHash) {
+                matchedExisting = em.email;
+                break;
+              }
+            }
+          }
+          if (matchedExisting) {
+            setContactsInitialTab("email");
+            setShowContacts(true);
+            flash(`${matchedExisting} is verified in your Passkey vault.`);
+          } else {
+            setContactsInitialTab("email");
+            setShowContacts(true);
+            flash(
+              "Email verified on the server! Enter your email address once below to save it in your encrypted vault."
+            );
+          }
         }
       } catch (err: any) {
         if (cancelled) return;
@@ -1679,35 +1700,34 @@ export const App: React.FC = () => {
   }, [session, pendingVerifyEmailToken, persistPayload, flash]);
 
   // If the user started verification in one tab and clicked the email link in another tab,
-  // auto-promote `pendingEmailVerification` -> `verifiedEmail` on vault unlock / sync.
+  // auto-promote `pendingEmailVerification` into `verifiedEmails` on vault unlock / sync
+  // (works for 1st, 2nd, or Nth verified sender email!).
   useEffect(() => {
-    if (!session || session.payload.verifiedEmail) return;
+    if (!session) return;
     const pending = session.payload.pendingEmailVerification;
     if (!pending?.email) return;
-    const key = `${session.vaultId}:${pending.email.trim().toLowerCase()}`;
+    const normPending = pending.email.trim().toLowerCase();
+    const existingList = getVerifiedEmailsList(session.payload);
+    if (existingList.some((e) => e.email === normPending)) return;
+    const key = `${session.vaultId}:${normPending}`;
     if (emailAutoReconciledRef.current === key) return;
     emailAutoReconciledRef.current = key;
     let cancelled = false;
     void fetchEmailStatusApi({
       vaultId: session.vaultId,
       authToken: session.authToken,
-      email: pending.email.trim().toLowerCase(),
+      email: normPending,
     })
       .then(async (st) => {
         if (cancelled || !st.verified) return;
-        const normEmail = pending.email.trim().toLowerCase();
-        await persistPayload((prev) => {
-          if (prev.verifiedEmail?.email === normEmail) return prev;
-          return {
-            ...prev,
-            verifiedEmail: {
-              email: normEmail,
-              verifiedAt: st.verifiedAtMs ?? Date.now(),
-              displayName: pending.displayName || undefined,
-            },
-            pendingEmailVerification: undefined,
-          };
-        });
+        await persistPayload((prev) => ({
+          ...prev,
+          ...upsertVerifiedEmailInVault(prev, {
+            email: normPending,
+            verifiedAt: st.verifiedAtMs ?? Date.now(),
+            displayName: pending.displayName || undefined,
+          }),
+        }));
       })
       .catch(() => {});
     return () => {
@@ -3792,6 +3812,7 @@ export const App: React.FC = () => {
             session?.payload.verifiedEmail?.displayName || activeAccount?.label || "Honeypot User"
           }
           verifiedEmail={session?.payload.verifiedEmail}
+          verifiedEmails={session ? getVerifiedEmailsList(session.payload) : []}
           existingContacts={session?.payload.contacts ?? []}
           onEnsureInboxKey={ensureContactInboxKey}
           onRecordCreatedRequests={async (created) => {
@@ -5406,6 +5427,7 @@ export const App: React.FC = () => {
           contacts={session.payload.contacts ?? []}
           pendingRequests={session.payload.pendingAddressRequests ?? []}
           verifiedEmail={session.payload.verifiedEmail}
+          verifiedEmails={getVerifiedEmailsList(session.payload)}
           pendingEmailVerification={session.payload.pendingEmailVerification}
           walletFortitudeTokens={visibleNetworks
             .filter((n) => n.kind === "fortitude" && !n.isComingSoon)
@@ -5439,10 +5461,36 @@ export const App: React.FC = () => {
             });
           }}
           onUpdateVerifiedEmail={async (rec) => {
+            await persistPayload((prev) => {
+              if (!rec) {
+                return {
+                  ...prev,
+                  verifiedEmail: undefined,
+                  verifiedEmails: [],
+                };
+              }
+              return {
+                ...prev,
+                ...upsertVerifiedEmailInVault(prev, rec),
+              };
+            });
+          }}
+          onAddOrUpdateVerifiedEmail={async (rec, makeDefault) => {
             await persistPayload((prev) => ({
               ...prev,
-              verifiedEmail: rec,
-              ...(rec ? { pendingEmailVerification: undefined } : {}),
+              ...upsertVerifiedEmailInVault(prev, rec, makeDefault),
+            }));
+          }}
+          onRemoveVerifiedEmail={async (email) => {
+            await persistPayload((prev) => ({
+              ...prev,
+              ...removeVerifiedEmailFromVault(prev, email),
+            }));
+          }}
+          onSetDefaultVerifiedEmail={async (email) => {
+            await persistPayload((prev) => ({
+              ...prev,
+              ...setDefaultVerifiedEmailInVault(prev, email),
             }));
           }}
           onUpdatePendingEmailVerification={async (rec) => {

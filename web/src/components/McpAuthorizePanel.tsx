@@ -136,13 +136,27 @@ export const McpAuthorizePanel: React.FC<McpAuthorizePanelProps> = ({
   const codeChallenge = qs.get("code_challenge") || "";
   const codeChallengeMethod = qs.get("code_challenge_method") || "S256";
   const requestedScopeTokens = useMemo(() => {
-    const raw = (qs.get("scope") || "accounts:read actions:link").trim();
+    const raw = (
+      qs.get("scope") ||
+      "accounts:read actions:send actions:contract actions:deploy actions:requests actions:link"
+    ).trim();
     return new Set(raw.split(/\s+/).filter(Boolean));
   }, [qs]);
 
-  const [grantActionsLink, setGrantActionsLink] = useState(
-    () => requestedScopeTokens.has("actions:link") || !qs.get("scope")
+  const noExplicitScope = !qs.get("scope") || requestedScopeTokens.has("actions:link");
+  const [grantSend, setGrantSend] = useState(
+    () => noExplicitScope || requestedScopeTokens.has("actions:send")
   );
+  const [grantContract, setGrantContract] = useState(
+    () => noExplicitScope || requestedScopeTokens.has("actions:contract")
+  );
+  const [grantDeploy, setGrantDeploy] = useState(
+    () => noExplicitScope || requestedScopeTokens.has("actions:deploy")
+  );
+  const [grantRequests, setGrantRequests] = useState(
+    () => noExplicitScope || requestedScopeTokens.has("actions:requests")
+  );
+  const allActionScopesChecked = grantSend && grantContract && grantDeploy && grantRequests;
   const [sharedAccountIds, setSharedAccountIds] = useState<string[]>(() => {
     const activeId = activeAccount?.id ?? payload?.activeAccountId;
     return activeId ? [activeId] : [];
@@ -202,7 +216,15 @@ export const McpAuthorizePanel: React.FC<McpAuthorizePanelProps> = ({
     setBusy(true);
     setError(null);
     try {
-      const grantedScope = grantActionsLink ? "accounts:read actions:link" : "accounts:read";
+      const grantedTokens = ["accounts:read"];
+      if (grantSend) grantedTokens.push("actions:send");
+      if (grantContract) grantedTokens.push("actions:contract");
+      if (grantDeploy) grantedTokens.push("actions:deploy");
+      if (grantRequests) grantedTokens.push("actions:requests");
+      if (grantSend && grantContract && grantDeploy && grantRequests) {
+        grantedTokens.push("actions:link");
+      }
+      const grantedScope = grantedTokens.join(" ");
       const finalSharedIds =
         sharedAccountIds.length > 0
           ? sharedAccountIds
@@ -301,23 +323,72 @@ export const McpAuthorizePanel: React.FC<McpAuthorizePanelProps> = ({
               </div>
 
               <div className="hp-card-box" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <div style={{ fontWeight: 650, fontSize: "0.84rem" }}>Requested OAuth Scopes</div>
-                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "0.8rem" }}>
-                  <input type="checkbox" checked readOnly />
+                <div className="hp-row">
+                  <div style={{ fontWeight: 650, fontSize: "0.84rem" }}>Requested OAuth Scopes</div>
+                  <button
+                    type="button"
+                    className="hp-btn-secondary"
+                    style={{ width: "auto", padding: "3px 8px", fontSize: "0.7rem" }}
+                    onClick={() => {
+                      const next = !allActionScopesChecked;
+                      setGrantSend(next);
+                      setGrantContract(next);
+                      setGrantDeploy(next);
+                      setGrantRequests(next);
+                    }}
+                  >
+                    {allActionScopesChecked ? "Read-Only" : "Select All"}
+                  </button>
+                </div>
+                <label style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: "0.79rem" }}>
+                  <input type="checkbox" checked readOnly style={{ marginTop: 2 }} />
                   <span>
-                    <code>accounts:read</code> — Look up approved public account labels, <code>fort1...</code>,{" "}
-                    <code>forts3:...</code> &amp; <code>0x...</code> addresses
+                    <code>accounts:read</code> — Read approved public account labels, addresses (
+                    <code>fort1…</code>, <code>forts3:…</code>, <code>0x…</code>) &amp; opt-in contacts
                   </span>
                 </label>
-                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "0.8rem", cursor: "pointer" }}>
+                <label style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: "0.79rem", cursor: "pointer" }}>
                   <input
                     type="checkbox"
-                    checked={grantActionsLink}
-                    onChange={(e) => setGrantActionsLink(e.target.checked)}
+                    checked={grantSend}
+                    onChange={(e) => setGrantSend(e.target.checked)}
+                    style={{ marginTop: 2 }}
                   />
                   <span>
-                    <code>actions:link</code> — Create Passkey-gated Honeypot deep links for transfers,
-                    contract calls &amp; deploys
+                    <code>actions:send</code> — Prepare Passkey-gated transfer / send links (FORT &amp; EVM tokens)
+                  </span>
+                </label>
+                <label style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: "0.79rem", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={grantContract}
+                    onChange={(e) => setGrantContract(e.target.checked)}
+                    style={{ marginTop: 2 }}
+                  />
+                  <span>
+                    <code>actions:contract</code> — Prepare Passkey-gated contract calls, scoped permits &amp; shielded L2 actions
+                  </span>
+                </label>
+                <label style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: "0.79rem", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={grantDeploy}
+                    onChange={(e) => setGrantDeploy(e.target.checked)}
+                    style={{ marginTop: 2 }}
+                  />
+                  <span>
+                    <code>actions:deploy</code> — Prepare Passkey-gated contract creation / deployment links
+                  </span>
+                </label>
+                <label style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: "0.79rem", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={grantRequests}
+                    onChange={(e) => setGrantRequests(e.target.checked)}
+                    style={{ marginTop: 2 }}
+                  />
+                  <span>
+                    <code>actions:requests</code> — Prepare Passkey-gated address book requests, Tag40 &amp; shielded balance consent links
                   </span>
                 </label>
                 <div style={{ fontWeight: 650, fontSize: "0.82rem", marginTop: 6 }}>

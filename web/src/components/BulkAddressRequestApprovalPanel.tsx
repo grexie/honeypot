@@ -63,6 +63,7 @@ export interface BulkAddressRequestApprovalPanelProps {
   authToken?: string;
   requesterName: string;
   verifiedEmail?: VerifiedEmailRecord;
+  verifiedEmails?: VerifiedEmailRecord[];
   existingContacts: VaultContact[];
   onEnsureInboxKey: () => Promise<VaultContactInboxKey>;
   onRecordCreatedRequests: (
@@ -88,6 +89,7 @@ export const BulkAddressRequestApprovalPanel: React.FC<BulkAddressRequestApprova
   authToken,
   requesterName,
   verifiedEmail,
+  verifiedEmails,
   existingContacts,
   onEnsureInboxKey,
   onRecordCreatedRequests,
@@ -95,11 +97,24 @@ export const BulkAddressRequestApprovalPanel: React.FC<BulkAddressRequestApprova
   onLock,
   children,
 }) => {
+  const senderEmails = useMemo(() => {
+    const map = new Map<string, VerifiedEmailRecord>();
+    if (verifiedEmail?.email) map.set(verifiedEmail.email.trim().toLowerCase(), verifiedEmail);
+    for (const e of verifiedEmails ?? []) {
+      const k = e.email.trim().toLowerCase();
+      if (!map.has(k)) map.set(k, e);
+    }
+    return Array.from(map.values());
+  }, [verifiedEmail, verifiedEmails]);
+
   const [action, setAction] = useState<StagedBatchAction | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [checkedIdx, setCheckedIdx] = useState<Record<number, boolean>>({});
-  const [alsoSendEmail, setAlsoSendEmail] = useState(Boolean(verifiedEmail?.email));
+  const [alsoSendEmail, setAlsoSendEmail] = useState(senderEmails.length > 0);
+  const [selectedSenderEmail, setSelectedSenderEmail] = useState<string>(
+    senderEmails[0]?.email ?? ""
+  );
   const [busy, setBusy] = useState(false);
   const [busyLabel, setBusyLabel] = useState("Creating Links…");
   const [createdRows, setCreatedRows] = useState<
@@ -116,8 +131,16 @@ export const BulkAddressRequestApprovalPanel: React.FC<BulkAddressRequestApprova
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   useEffect(() => {
-    setAlsoSendEmail(Boolean(verifiedEmail?.email));
-  }, [verifiedEmail?.email]);
+    setAlsoSendEmail(senderEmails.length > 0);
+    setSelectedSenderEmail((prev) =>
+      prev && senderEmails.some((e) => e.email === prev) ? prev : (senderEmails[0]?.email ?? "")
+    );
+  }, [senderEmails]);
+
+  const activeSender = useMemo(
+    () => senderEmails.find((e) => e.email === selectedSenderEmail) ?? senderEmails[0],
+    [senderEmails, selectedSenderEmail]
+  );
 
   const existingNameSet = useMemo(
     () => new Set(existingContacts.map((c) => normalizeContactName(c.name))),
@@ -213,12 +236,13 @@ export const BulkAddressRequestApprovalPanel: React.FC<BulkAddressRequestApprova
       const inboxKey = await onEnsureInboxKey();
 
       setBusyLabel(`Generating ${selectedEntries.length} Short /connect Links…`);
+      const senderDisplayName = activeSender?.displayName || requesterName || "Honeypot User";
       const created = await createConnectBatchApi({
         vaultId,
         authToken,
         inboxPubKeyJwk: inboxKey.publicJwk,
-        requesterName: verifiedEmail?.displayName || requesterName || "Honeypot User",
-        requesterEmail: verifiedEmail?.email,
+        requesterName: senderDisplayName,
+        requesterEmail: activeSender?.email,
         requests: selectedEntries.map(({ r }) => ({
           contactName: r.contact_name,
           note: r.note,
@@ -227,7 +251,7 @@ export const BulkAddressRequestApprovalPanel: React.FC<BulkAddressRequestApprova
       });
 
       const emailStatusMap = new Map<string, { ok: boolean; error?: string }>();
-      if (alsoSendEmail && verifiedEmail?.email) {
+      if (alsoSendEmail && activeSender?.email) {
         const emailTargets = created.requests
           .map((cr, i) => ({
             token: cr.token,
@@ -239,8 +263,8 @@ export const BulkAddressRequestApprovalPanel: React.FC<BulkAddressRequestApprova
           const sent = await sendRequestEmailBatchApi({
             vaultId,
             authToken,
-            senderEmail: verifiedEmail.email,
-            senderName: verifiedEmail.displayName || requesterName || "Honeypot User",
+            senderEmail: activeSender.email,
+            senderName: senderDisplayName,
             requests: emailTargets,
           });
           for (const r of sent.results) {
@@ -532,29 +556,48 @@ export const BulkAddressRequestApprovalPanel: React.FC<BulkAddressRequestApprova
                 })}
               </div>
 
-              {verifiedEmail?.email ? (
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 8,
-                    fontSize: "0.79rem",
-                    cursor: "pointer",
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={alsoSendEmail}
-                    onChange={(e) => setAlsoSendEmail(e.target.checked)}
-                    disabled={busy}
-                    style={{ accentColor: "#9340ff" }}
-                  />
-                  <span>
-                    <Send size={13} style={{ verticalAlign: "middle", marginRight: 4 }} />
-                    Send email invites via <code>noreply@grexie.com</code> (Reply-To:{" "}
-                    <strong>{verifiedEmail.email}</strong>) for checked recipients with emails
-                  </span>
-                </label>
+              {senderEmails.length > 0 ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: "0.79rem",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={alsoSendEmail}
+                      onChange={(e) => setAlsoSendEmail(e.target.checked)}
+                      disabled={busy}
+                      style={{ accentColor: "#9340ff" }}
+                    />
+                    <span>
+                      <Send size={13} style={{ verticalAlign: "middle", marginRight: 4 }} />
+                      Send email invites via <code>noreply@grexie.com</code> for checked recipients with emails
+                    </span>
+                  </label>
+                  {alsoSendEmail && (
+                    <div>
+                      <label className="hp-label">Send From (Reply-To &amp; Display Name)</label>
+                      <select
+                        className="hp-select"
+                        value={activeSender?.email ?? ""}
+                        onChange={(e) => setSelectedSenderEmail(e.target.value)}
+                        disabled={busy}
+                      >
+                        {senderEmails.map((em, idx) => (
+                          <option key={em.email} value={em.email}>
+                            {em.displayName ? `${em.displayName} <${em.email}>` : em.email}
+                            {idx === 0 ? " (Default)" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
               ) : (
                 <div className="hp-alert" style={{ marginBottom: 0, fontSize: "0.74rem" }}>
                   Email sending is skipped because you haven&apos;t verified a sender email yet. You
