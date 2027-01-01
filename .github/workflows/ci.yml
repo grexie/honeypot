@@ -60,7 +60,7 @@ jobs:
       - name: Verify fort_zk.wasm SHA-256 integrity (FOUNDRY-004)
         working-directory: honeypot
         run: |
-          EXPECTED_SHA="c3e8e5c0ae340cf99ea366555541f94696f9d63b49a30450edbe1288ef3e394b"
+          EXPECTED_SHA="4c2f15c523508dffb59af3c3183c78d28ec56125d8eb0b1569d94ee49fc6c0ec"
           PUBLIC_SHA="$(sha256sum web/public/fort_zk.wasm | awk '{print $1}')"
           DIST_SHA="$(sha256sum web/dist/fort_zk.wasm | awk '{print $1}')"
           if [ "$PUBLIC_SHA" != "$EXPECTED_SHA" ]; then

@@ -142,7 +142,7 @@ export function buildFortShieldedDeploy(args: {
 export type { NoteMerklePath, OwnedShieldedNote, ShieldedNoteRecord, ShieldedTxEnvelope };
 
 export const EXPECTED_FORT_ZK_WASM_SHA256 =
-  "c3e8e5c0ae340cf99ea366555541f94696f9d63b49a30450edbe1288ef3e394b";
+  "4c2f15c523508dffb59af3c3183c78d28ec56125d8eb0b1569d94ee49fc6c0ec";
 
 let fortZkPromise: Promise<void> | null = null;
 export function ensureFortZkReady(): Promise<void> {
