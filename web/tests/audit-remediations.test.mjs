@@ -1913,6 +1913,43 @@ test("M1 & M2 (WALLET-014 / WALLET-015): syncPublicSpentNullifiers exceeds 50k b
   const nEp1 = { leaf_index: 0, value: 600n, epoch: 1, commitment: new Uint8Array(32), nullifier_hex: "02".repeat(32) };
   assert.throws(() => rpc.selectFortNotesForSpend([nEp0, nEp1], 1000n), /single-epoch/);
 
+  // Auto-consolidation planner handles 3+ same-epoch notes AND cross-epoch notes cleanly
+  const FORT = 10n ** 18n;
+  const FEE = 10n ** 15n; // 0.001 FORT
+  const plan4 = rpc.planFortNoteConsolidation(
+    [
+      { value: 10n * FORT, epoch: 0 },
+      { value: 10n * FORT, epoch: 0 },
+      { value: 10n * FORT, epoch: 0 },
+      { value: 10n * FORT, epoch: 0 },
+    ],
+    30n * FORT + FEE,
+    FEE
+  );
+  assert.equal(plan4.feasible, true);
+  assert.equal(plan4.steps.length, 2, "4x 10 FORT notes consolidate in 2 merges to cover 30.001 FORT");
+  const planCrossEpoch = rpc.planFortNoteConsolidation(
+    [
+      { value: 20n * FORT, epoch: 0 },
+      { value: 20n * FORT, epoch: 1 },
+    ],
+    30n * FORT + FEE,
+    FEE
+  );
+  assert.equal(planCrossEpoch.feasible, true);
+  assert.equal(planCrossEpoch.steps.length, 1);
+  assert.equal(planCrossEpoch.steps[0].kind, "migrate_epoch");
+  const planInsufficient = rpc.planFortNoteConsolidation(
+    [
+      { value: 10n * FORT, epoch: 0 },
+      { value: 10n * FORT, epoch: 0 },
+    ],
+    30n * FORT + FEE,
+    FEE
+  );
+  assert.equal(planInsufficient.feasible, false);
+  assert.equal(planInsufficient.reason, "insufficient_total");
+
   // fetchFortConsistentMerklePaths explicitly rejects mixed-epoch chosenNotes
   await assert.rejects(
     () => rpc.fetchFortConsistentMerklePaths(FORT_TESTNET, [nEp0, nEp1]),

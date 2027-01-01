@@ -16,21 +16,23 @@ import {
   FORT_FRC34_CALL_FEE,
   FORT_SHIELDED_CALL_FEE,
   FORT_SHIELDED_TRANSFER_FEE,
+  getFortShieldedAddressString,
   getFortShieldedContractTag40,
   isValidFortShieldedAddress,
   parseFortTag40,
 } from "../crypto/fortitude";
+import { resolveRequestedAccount } from "../services/accountSelection";
 import { buildFrc34ShieldedTransferEnvelope } from "../services/frc34";
 import type { NetworkConfig } from "../services/networks";
 import {
   broadcastEvmRawTx,
+  ensureFortNotesForSpend,
   fetchFortConsistentMerklePaths,
   getEvmTxParams,
   getFortitudeFinalityLatest,
   getFortitudeStatus,
   getFortitudeUnspentNotes,
   resolvePinnedFortFrc20Contract,
-  selectFortNotesForSpend,
   submitFortitudeTx,
 } from "../services/rpc";
 import type { TokenConfig } from "../services/tokens";
@@ -39,6 +41,7 @@ import { normalizeGenesisHash, resolveLiveFortitudeIdentity } from "../services/
 interface SendModalProps {
   network: NetworkConfig;
   account: DerivedWalletAccount;
+  accounts?: DerivedWalletAccount[];
   tokens: TokenConfig[];
   balances: Record<string, bigint>;
   contacts?: VaultContact[];
@@ -57,6 +60,7 @@ interface SendModalProps {
 export const SendModal: React.FC<SendModalProps> = ({
   network,
   account,
+  accounts = [],
   tokens,
   balances,
   contacts = [],
@@ -147,19 +151,24 @@ export const SendModal: React.FC<SendModalProps> = ({
     // Subtract protocol fee / estimated native gas on Max send ([HP-12], [L3] cap to top 2 notes).
     if (network.kind === "fortitude") {
       let spendableCap = rawBal;
+      let consolidationFees = 0n;
       if (account.fortitude) {
         try {
           const { notes } = await getFortitudeUnspentNotes(network, account.fortitude);
           if (notes.length > 2) {
+            // Up to 8 automatic consolidation steps can merge up to 10 notes into 2 spendable notes
             const sorted = [...notes].sort((a, b) => (b.value > a.value ? 1 : b.value < a.value ? -1 : 0));
-            spendableCap = sorted[0].value + sorted[1].value;
+            const usable = sorted.slice(0, 10);
+            spendableCap = usable.reduce((sum, n) => sum + n.value, 0n);
+            const stepsNeeded = BigInt(Math.max(0, usable.length - 2));
+            consolidationFees = stepsNeeded * FORT_SHIELDED_TRANSFER_FEE;
           }
         } catch {
           // Fall back to cached balance if RPC momentarily unavailable
         }
       }
-      const maxSendable =
-        spendableCap > FORT_SHIELDED_TRANSFER_FEE ? spendableCap - FORT_SHIELDED_TRANSFER_FEE : 0n;
+      const totalFee = FORT_SHIELDED_TRANSFER_FEE + consolidationFees;
+      const maxSendable = spendableCap > totalFee ? spendableCap - totalFee : 0n;
       setAmount(formatTokenBalance(maxSendable, token.decimals, 8));
       return;
     }
@@ -186,37 +195,111 @@ export const SendModal: React.FC<SendModalProps> = ({
     setAmount(formatTokenBalance(rawBal, token.decimals, 8));
   };
 
+  const otherOwnAccounts = useMemo(() => {
+    return accounts.filter((a) => {
+      if (a.id === account.id) return false;
+      return network.kind === "fortitude" ? Boolean(a.fortitude) : Boolean(a.evmAddress);
+    });
+  }, [accounts, account.id, network.kind]);
+
+  const handlePickOwnAccount = async (targetAcct: DerivedWalletAccount) => {
+    setError(null);
+    try {
+      if (network.kind === "evm") {
+        if (!targetAcct.evmAddress) {
+          setError(`Account "${targetAcct.label}" has no EVM address.`);
+          return;
+        }
+        setRecipient(targetAcct.evmAddress);
+      } else if (token.kind === "native" || token.kind === "frc34") {
+        if (!targetAcct.fortitude) {
+          setError(`Account "${targetAcct.label}" has no Fortitude key.`);
+          return;
+        }
+        await ensureFortZkReady();
+        const forts3 = await getFortShieldedAddressString(targetAcct.fortitude);
+        setRecipient(forts3);
+      } else {
+        if (!targetAcct.fortitude) {
+          setError(`Account "${targetAcct.label}" has no Fortitude key.`);
+          return;
+        }
+        await ensureFortZkReady();
+        const pinnedContract = resolvePinnedFortFrc20Contract(network, token.address);
+        const derived = await getFortShieldedContractTag40(
+          targetAcct.fortitude,
+          pinnedContract,
+          network.chainId
+        );
+        setRecipient(derived.tag40);
+      }
+    } catch (err: any) {
+      setError(err?.message || `Failed to derive recipient address for ${targetAcct.label}.`);
+    }
+  };
+
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
-    const to = recipient.trim();
+    let to = recipient.trim();
     const isFortShieldedRecipient =
       network.kind === "fortitude" && (token.kind === "native" || token.kind === "frc34");
     if (network.kind === "fortitude") {
       if (isFortShieldedRecipient && !isValidFortShieldedAddress(to)) {
-        setError(
-          token.kind === "frc34"
-            ? "Private FRC-34 transfers require a valid FIP-118 ML-KEM-1024 forts3:... shielded payment address."
-            : "Fortitude Protocol V16+ requires a valid FIP-118 ML-KEM-1024 forts3:... shielded payment address (legacy forts2:/forts1: addresses are rejected)."
-        );
-        return;
-      }
-      if (!isFortShieldedRecipient) {
-        const pinnedContract = resolvePinnedFortFrc20Contract(network, token.address);
-        try {
-          parseFortTag40(to, network.chainId, pinnedContract);
-        } catch (tagErr: any) {
+        const ownRes = resolveRequestedAccount(accounts, to);
+        if (ownRes.ok && ownRes.account.fortitude) {
+          await ensureFortZkReady();
+          to = await getFortShieldedAddressString(ownRes.account.fortitude);
+        } else {
           setError(
-            tagErr?.message ||
-              `Enter a valid ft1… contract tag40 bound to ${token.symbol} on Chain ${network.chainId}.`
+            token.kind === "frc34"
+              ? "Private FRC-34 transfers require a valid FIP-118 ML-KEM-1024 forts3:... shielded payment address."
+              : "Fortitude Protocol V16+ requires a valid FIP-118 ML-KEM-1024 forts3:... shielded payment address (legacy forts2:/forts1: addresses are rejected)."
           );
           return;
         }
       }
+      if (!isFortShieldedRecipient) {
+        const pinnedContract = resolvePinnedFortFrc20Contract(network, token.address);
+        let validTag = false;
+        try {
+          parseFortTag40(to, network.chainId, pinnedContract);
+          validTag = true;
+        } catch {
+          validTag = false;
+        }
+        if (!validTag) {
+          const ownRes = resolveRequestedAccount(accounts, to);
+          if (ownRes.ok && ownRes.account.fortitude) {
+            await ensureFortZkReady();
+            const derived = await getFortShieldedContractTag40(
+              ownRes.account.fortitude,
+              pinnedContract,
+              network.chainId
+            );
+            to = derived.tag40;
+          } else {
+            try {
+              parseFortTag40(to, network.chainId, pinnedContract);
+            } catch (tagErr: any) {
+              setError(
+                tagErr?.message ||
+                  `Enter a valid ft1… contract tag40 bound to ${token.symbol} on Chain ${network.chainId}.`
+              );
+              return;
+            }
+          }
+        }
+      }
     } else if (!isValidEvmAddress(to)) {
-      setError("Enter a valid EVM address (0x...).");
-      return;
+      const ownRes = resolveRequestedAccount(accounts, to);
+      if (ownRes.ok && ownRes.account.evmAddress) {
+        to = ownRes.account.evmAddress;
+      } else {
+        setError("Enter a valid EVM address (0x...).");
+        return;
+      }
     }
 
     let amountRaw: bigint;
@@ -263,13 +346,23 @@ export const SendModal: React.FC<SendModalProps> = ({
         const isNative = token.kind === "native";
 
         if (isNative) {
-          const chosen = selectFortNotesForSpend(notes, amountRaw + FORT_SHIELDED_TRANSFER_FEE);
+          const prep = await ensureFortNotesForSpend({
+            network,
+            account: account.fortitude,
+            needed: amountRaw + FORT_SHIELDED_TRANSFER_FEE,
+            chainId: liveChainId,
+            genesisHash: identity.genesisHash,
+            initialNotes: notes,
+            initialFinality: finality,
+            initialCommitments: commitments,
+            initialCommitmentsByEpoch: commitmentsByEpoch,
+          });
           const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
             network,
-            chosen,
-            finality,
-            commitments,
-            commitmentsByEpoch
+            prep.selected,
+            prep.finality,
+            prep.commitments,
+            prep.commitmentsByEpoch
           );
           const env = buildFortShieldedTransfer({
             account: account.fortitude,
@@ -285,13 +378,23 @@ export const SendModal: React.FC<SendModalProps> = ({
           onClose();
           return;
         } else if (token.kind === "frc34") {
-          const chosen = selectFortNotesForSpend(notes, FORT_FRC34_CALL_FEE);
+          const prep = await ensureFortNotesForSpend({
+            network,
+            account: account.fortitude,
+            needed: FORT_FRC34_CALL_FEE,
+            chainId: liveChainId,
+            genesisHash: identity.genesisHash,
+            initialNotes: notes,
+            initialFinality: finality,
+            initialCommitments: commitments,
+            initialCommitmentsByEpoch: commitmentsByEpoch,
+          });
           const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
             network,
-            chosen,
-            finality,
-            commitments,
-            commitmentsByEpoch
+            prep.selected,
+            prep.finality,
+            prep.commitments,
+            prep.commitmentsByEpoch
           );
           const env = await buildFrc34ShieldedTransferEnvelope({
             network,
@@ -310,13 +413,23 @@ export const SendModal: React.FC<SendModalProps> = ({
           return;
         } else {
           const pinnedContract = resolvePinnedFortFrc20Contract(network, token.address);
-          const chosen = selectFortNotesForSpend(notes, FORT_SHIELDED_CALL_FEE);
+          const prep = await ensureFortNotesForSpend({
+            network,
+            account: account.fortitude,
+            needed: FORT_SHIELDED_CALL_FEE,
+            chainId: liveChainId,
+            genesisHash: identity.genesisHash,
+            initialNotes: notes,
+            initialFinality: finality,
+            initialCommitments: commitments,
+            initialCommitmentsByEpoch: commitmentsByEpoch,
+          });
           const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
             network,
-            chosen,
-            finality,
-            commitments,
-            commitmentsByEpoch
+            prep.selected,
+            prep.finality,
+            prep.commitments,
+            prep.commitmentsByEpoch
           );
           const env = buildFortShieldedFrc20Transfer({
             account: account.fortitude,
@@ -447,6 +560,33 @@ export const SendModal: React.FC<SendModalProps> = ({
             </div>
           )}
 
+          {otherOwnAccounts.length > 0 && (
+            <div className="hp-field">
+              <label className="hp-label" style={{ marginBottom: 4 }}>
+                My Accounts (auto-resolves{" "}
+                {network.kind === "evm"
+                  ? "0x…"
+                  : token.kind === "native" || token.kind === "frc34"
+                    ? "forts3:…"
+                    : `${token.symbol} ft1… tag40`}
+                )
+              </label>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                {otherOwnAccounts.map((acct) => (
+                  <button
+                    key={acct.id}
+                    type="button"
+                    className="hp-btn-secondary"
+                    style={{ width: "auto", padding: "4px 9px", fontSize: "0.74rem" }}
+                    onClick={() => void handlePickOwnAccount(acct)}
+                  >
+                    {acct.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {(matchingContacts.length > 0 || (isFortFrc20 && onRequestMissingTag40)) && (
             <div className="hp-field">
               <div className="hp-row" style={{ marginBottom: 4 }}>
@@ -487,7 +627,7 @@ export const SendModal: React.FC<SendModalProps> = ({
                       key={mc.id}
                       type="button"
                       className="hp-btn-secondary"
-                      style={{ padding: "4px 9px", fontSize: "0.74rem" }}
+                      style={{ width: "auto", padding: "4px 9px", fontSize: "0.74rem" }}
                       onClick={() => setRecipient(mc.value)}
                       title={mc.value}
                     >

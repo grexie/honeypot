@@ -28,10 +28,10 @@ import {
 import { computeWalletClaimCommitment, namespaceClaimLabel } from "./l2Prover";
 import type { NetworkConfig } from "./networks";
 import {
+  ensureFortNotesForSpend,
   fetchFortConsistentMerklePaths,
   getFortitudeFinalityLatest,
   getFortitudeUnspentNotes,
-  selectFortNotesForSpend,
   submitFortitudeTx,
   waitForFortitudeTxReceipt,
 } from "./rpc";
@@ -432,14 +432,18 @@ export async function executeResumableVaultRedeemClaim(args: {
     });
 
   const fetchL1Spends = async (needed: bigint) => {
-    const [{ notes, commitments, commitmentsByEpoch }, finality] = await Promise.all([
-      getFortitudeUnspentNotes(args.network, args.account),
-      getFortitudeFinalityLatest(args.network),
-    ]);
-    const chosen = selectFortNotesForSpend(notes, needed);
+    const { selected, finality, commitments, commitmentsByEpoch } =
+      await ensureFortNotesForSpend({
+        network: args.network,
+        account: args.account,
+        needed,
+        chainId: args.chainId,
+        genesisHash: normalizedGenesis,
+        onStatus: args.onStatus,
+      });
     return fetchFortConsistentMerklePaths(
       args.network,
-      chosen,
+      selected,
       finality,
       commitments,
       commitmentsByEpoch

@@ -5342,6 +5342,7 @@ export const App: React.FC = () => {
         <SendModal
           network={activeNetwork}
           account={activeAccount}
+          accounts={derivedAccounts}
           tokens={activeTokens.filter((t) => t.kind !== "reputation" && !t.nonTransferable)}
           balances={balances}
           contacts={session.payload.contacts ?? []}

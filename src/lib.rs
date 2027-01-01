@@ -9392,4 +9392,119 @@ mod tests {
         assert!(pinned_res.contains(r#""isError":false"#), "pinned send failed: {pinned_res}");
         assert!(pinned_res.contains(r#"\"requested_account\":\"Grexie Treasury\""#) || pinned_res.contains(r#""requested_account":"Grexie Treasury""#));
     }
+
+    #[test]
+    fn mcp_send_link_resolves_own_accounts_across_fort_frc20_and_evm() {
+        db::mock_clear();
+        set_mock_now_ms(1_780_000_000_000);
+        let fort1 = test_fort1_addr();
+        let evm_addr = "0x2222222222222222222222222222222222222222";
+        // Build a valid ML-KEM-1024 forts3:... address (1605 bytes starting with 0x02)
+        let forts3 = format!("forts3:AgAA{}", "A".repeat(2136));
+        assert!(mcp::is_valid_forts3_addr(&forts3));
+
+        let profile = format!(
+            r#"{{"activeAccountId":"acc_0","accounts":[{{"id":"acc_0","label":"Personal","fortitudeAddress":"fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h","evmAddress":"0x1111111111111111111111111111111111111111"}},{{"id":"acc_1","label":"Grexie Treasury","fortitudeAddress":"{fort1}","shieldedAddress":"{forts3}","evmAddress":"{evm_addr}"}}]}}"#
+        );
+        db::put_item(
+            mcp::TABLE_MCP,
+            &db::Item {
+                pk: String::from("MCP_PROFILE#hp_resolve_v1"),
+                sk: None,
+                attributes_json: profile,
+            },
+        )
+        .unwrap();
+
+        // 1. Native FORT: passing own `fort1...`, `0x...`, or label resolves straight to `forts3:...`
+        for ref_to in [&fort1[..], evm_addr, "Grexie Treasury"] {
+            let res = mcp::execute_honeypot_tool(
+                "honeypot_create_send_link",
+                &format!(r#"{{"chain_id":4314,"to":"{ref_to}","amount":"30"}}"#),
+                "hp_resolve_v1",
+                "https://honeypot.grexie.com",
+            );
+            assert!(res.contains(r#""isError":false"#), "native FORT own-account send ({ref_to}) failed: {res}");
+            let sc = json_get_raw(&res, "structuredContent").unwrap();
+            assert_eq!(json_get_str(sc, "target").as_deref(), Some(forts3.as_str()));
+            assert_eq!(json_get_str(sc, "symbol").as_deref(), Some("FORT"));
+        }
+
+        // 2. Fortitude FRC-20: contract-bound ft1... tag40 accepted, wrong-contract ft1... rejected,
+        //    and own account (label / 0x...) resolved cleanly with token_address + decimals in payload
+        let token_contract = "fort1gwf3n5e83anvjfshezm6emh8lvye54acydph3plw5q08v8q6gasqzww66g";
+        let other_contract = "fort12gnftuytx3x4ktqynkrmavq7chvpa3jpe7ceqwc0lssvcyre5d0s5arcxu";
+        let tok_bytes = tag40::decode_fort1_bech32m(token_contract).unwrap();
+        let other_bytes = tag40::decode_fort1_bech32m(other_contract).unwrap();
+        let valid_ft1 = tag40::encode_tag40_base36(&tag40::derive_tag40([7u8; 32], 4314, &tok_bytes));
+        let wrong_ft1 = tag40::encode_tag40_base36(&tag40::derive_tag40([7u8; 32], 4314, &other_bytes));
+
+        let frc20_ok = mcp::execute_honeypot_tool(
+            "honeypot_create_send_link",
+            &format!(
+                r#"{{"chain_id":4314,"token_address":"{token_contract}","symbol":"tFRC20","decimals":6,"to":"{valid_ft1}","amount":"25.5"}}"#
+            ),
+            "hp_resolve_v1",
+            "https://honeypot.grexie.com",
+        );
+        assert!(frc20_ok.contains(r#""isError":false"#), "FRC-20 valid ft1 failed: {frc20_ok}");
+        let sc_frc20 = json_get_raw(&frc20_ok, "structuredContent").unwrap();
+        assert_eq!(json_get_str(sc_frc20, "target").as_deref(), Some(valid_ft1.as_str()));
+        assert_eq!(json_get_str(sc_frc20, "symbol").as_deref(), Some("tFRC20"));
+        assert!(sc_frc20.contains(token_contract));
+        assert!(sc_frc20.contains(r#""decimals":6"#));
+
+        let frc20_bad_ft1 = mcp::execute_honeypot_tool(
+            "honeypot_create_send_link",
+            &format!(
+                r#"{{"chain_id":4314,"token_address":"{token_contract}","symbol":"tFRC20","to":"{wrong_ft1}","amount":"1"}}"#
+            ),
+            "hp_resolve_v1",
+            "https://honeypot.grexie.com",
+        );
+        assert!(frc20_bad_ft1.contains(r#""isError":true"#), "wrong-contract ft1 should be rejected");
+
+        let frc20_own = mcp::execute_honeypot_tool(
+            "honeypot_create_send_link",
+            &format!(
+                r#"{{"chain_id":4314,"token_address":"{token_contract}","symbol":"tFRC20","to":"Grexie Treasury","amount":"12"}}"#
+            ),
+            "hp_resolve_v1",
+            "https://honeypot.grexie.com",
+        );
+        assert!(frc20_own.contains(r#""isError":false"#), "FRC-20 own-account send failed: {frc20_own}");
+        let sc_frc20_own = json_get_raw(&frc20_own, "structuredContent").unwrap();
+        assert_eq!(json_get_str(sc_frc20_own, "target").as_deref(), Some(fort1.as_str()));
+
+        // 3. EVM Native: passing own `fort1...` or label resolves straight to `0x...`
+        for ref_to in [&fort1[..], "Grexie Treasury"] {
+            let evm_native = mcp::execute_honeypot_tool(
+                "honeypot_create_send_link",
+                &format!(r#"{{"chain_id":8453,"to":"{ref_to}","amount":"0.25"}}"#),
+                "hp_resolve_v1",
+                "https://honeypot.grexie.com",
+            );
+            assert!(evm_native.contains(r#""isError":false"#), "EVM native own-account send ({ref_to}) failed: {evm_native}");
+            let sc_evm = json_get_raw(&evm_native, "structuredContent").unwrap();
+            assert_eq!(json_get_str(sc_evm, "target").as_deref(), Some(evm_addr));
+            assert_eq!(json_get_str(sc_evm, "symbol").as_deref(), Some("ETH"));
+        }
+
+        // 4. EVM ERC-20: passing own `fort1...` or label resolves to `0x...` with token_address + decimals
+        let usdc_addr = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+        let evm_erc20 = mcp::execute_honeypot_tool(
+            "honeypot_create_send_link",
+            &format!(
+                r#"{{"chain_id":8453,"token_address":"{usdc_addr}","symbol":"USDC","decimals":6,"to":"{fort1}","amount":"40"}}"#
+            ),
+            "hp_resolve_v1",
+            "https://honeypot.grexie.com",
+        );
+        assert!(evm_erc20.contains(r#""isError":false"#), "EVM ERC-20 own-account send failed: {evm_erc20}");
+        let sc_erc20 = json_get_raw(&evm_erc20, "structuredContent").unwrap();
+        assert_eq!(json_get_str(sc_erc20, "target").as_deref(), Some(evm_addr));
+        assert_eq!(json_get_str(sc_erc20, "symbol").as_deref(), Some("USDC"));
+        assert!(sc_erc20.contains(usdc_addr));
+        assert!(sc_erc20.contains(r#""decimals":6"#));
+    }
 }

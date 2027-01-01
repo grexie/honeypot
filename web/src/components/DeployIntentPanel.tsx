@@ -23,11 +23,11 @@ import {
 } from "../crypto/fortitude";
 import type { NetworkConfig } from "../services/networks";
 import {
+  ensureFortNotesForSpend,
   fetchFortConsistentMerklePaths,
   getFortitudeFinalityLatest,
   getFortitudeStatus,
   getFortitudeUnspentNotes,
-  selectFortNotesForSpend,
   submitFortitudeTx,
   waitForFortitudeTxReceipt,
 } from "../services/rpc";
@@ -424,17 +424,20 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
       }
 
       const fetchSpends = async (needed: bigint) => {
-        const [{ notes, commitments, commitmentsByEpoch }, fin] = await Promise.all([
-          getFortitudeUnspentNotes(targetNetwork, activeAccount.fortitude!),
-          getFortitudeFinalityLatest(targetNetwork),
-        ]);
-        const chosen = selectFortNotesForSpend(notes, needed);
+        const prep = await ensureFortNotesForSpend({
+          network: targetNetwork,
+          account: activeAccount.fortitude!,
+          needed,
+          chainId: identity.chainId,
+          genesisHash: identity.genesisHash,
+          onStatus: (m) => setStepMsg(m),
+        });
         return fetchFortConsistentMerklePaths(
           targetNetwork,
-          chosen,
-          fin,
-          commitments,
-          commitmentsByEpoch
+          prep.selected,
+          prep.finality,
+          prep.commitments,
+          prep.commitmentsByEpoch
         );
       };
 
@@ -707,14 +710,25 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
 
       // Include +40 byte FORTDEP1 wrapper when creator_only_init is enabled (`WALLET-008`)
       const fee = fortShieldedDeployFee(bytecode.length + (intent.creator_only_init ? 40 : 0));
-      const selected = selectFortNotesForSpend(notes, fee);
+      const prep = await ensureFortNotesForSpend({
+        network: targetNetwork,
+        account: activeAccount.fortitude,
+        needed: fee,
+        chainId: identity.chainId,
+        genesisHash: identity.genesisHash,
+        initialNotes: notes,
+        initialFinality: finality,
+        initialCommitments: commitments,
+        initialCommitmentsByEpoch: commitmentsByEpoch,
+        onStatus: (m) => setStepMsg(m),
+      });
       setStepMsg("Fetching Merkle note proofs...");
       const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
         targetNetwork,
-        selected,
-        finality,
-        commitments,
-        commitmentsByEpoch
+        prep.selected,
+        prep.finality,
+        prep.commitments,
+        prep.commitmentsByEpoch
       );
 
       setStepMsg("Proving Plonky3 KoalaBear ZK-STARK anonymous deployment...");
@@ -833,14 +847,25 @@ export const DeployIntentPanel: React.FC<DeployIntentPanelProps> = ({
       const identity = resolveLiveFortitudeIdentity(status, finality);
       if (!identity.ok) throw new Error(identity.error);
       const fee = fortShieldedCallFee(gasLimit);
-      const selected = selectFortNotesForSpend(notes, fee);
+      const prep = await ensureFortNotesForSpend({
+        network: targetNetwork,
+        account: activeAccount.fortitude,
+        needed: fee,
+        chainId: identity.chainId,
+        genesisHash: identity.genesisHash,
+        initialNotes: notes,
+        initialFinality: finality,
+        initialCommitments: commitments,
+        initialCommitmentsByEpoch: commitmentsByEpoch,
+        onStatus: (m) => setInitStepMsg(m),
+      });
       setInitStepMsg("Fetching Merkle note proofs...");
       const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
         targetNetwork,
-        selected,
-        finality,
-        commitments,
-        commitmentsByEpoch
+        prep.selected,
+        prep.finality,
+        prep.commitments,
+        prep.commitmentsByEpoch
       );
       const payload = hexToBytes(cleanInitHex);
       setInitStepMsg("Proving ZK-STARK constructor init call...");

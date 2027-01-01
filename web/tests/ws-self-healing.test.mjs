@@ -275,7 +275,10 @@ test("SelfHealingRelaySocket heals silently dead sockets via watchdog, online, a
     sockets[0].triggerOpen();
 
     // Wait for heartbeat ping + watchdog timeout with NO pong -> must force-close & open socket #2!
-    await sleep(110);
+    const deadline = Date.now() + 500;
+    while (sockets[0].readyState !== 3 && Date.now() < deadline) {
+      await sleep(15);
+    }
     assert.ok(sockets[0].sent.some((f) => f.type === "ping"), "expected app-level heartbeat ping");
     assert.equal(sockets[0].readyState, 3, "dead socket must be closed by watchdog");
     assert.equal(sockets.length, 2, "watchdog must immediately spawn replacement socket");

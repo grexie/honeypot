@@ -12,15 +12,27 @@ import {
 } from "lucide-react";
 import { SubRouteHeader } from "./SubRouteHeader";
 import { bytesToHex, hexToBytes, type DerivedWalletAccount } from "../crypto/bip";
-import { formatTokenBalance, parseTokenAmount, signEvmTransaction } from "../crypto/evm";
+import {
+  encodeErc20Transfer,
+  formatTokenBalance,
+  isValidEvmAddress,
+  parseTokenAmount,
+  signEvmTransaction,
+} from "../crypto/evm";
 import {
   buildFortShieldedContractCall,
+  buildFortShieldedFrc20Transfer,
   buildFortShieldedTransfer,
   ensureFortZkReady,
   fortShieldedCallFee,
+  FORT_SHIELDED_CALL_FEE,
   FORT_SHIELDED_TRANSFER_FEE,
+  getFortShieldedAddressString,
   getFortShieldedContractTag,
   getFortShieldedContractTag40,
+  isValidFortAddress,
+  isValidFortShieldedAddress,
+  parseFortTag40,
   type DerivedContractTag40,
 } from "../crypto/fortitude";
 import {
@@ -67,12 +79,12 @@ import { fetchVerifiedContractCircuits } from "../services/verifiedCircuits";
 import type { NetworkConfig } from "../services/networks";
 import {
   broadcastEvmRawTx,
+  ensureFortNotesForSpend,
   fetchFortConsistentMerklePaths,
   getEvmTxParams,
   getFortitudeFinalityLatest,
   getFortitudeStatus,
   getFortitudeUnspentNotes,
-  selectFortNotesForSpend,
   submitFortitudeTx,
   waitForFortitudeTxReceipt,
 } from "../services/rpc";
@@ -661,7 +673,16 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
         return;
       }
 
-      if (action.kind === "send" && action.symbol && action.symbol.toUpperCase() !== targetNetwork.symbol.toUpperCase()) {
+      const isTokenSend =
+        action.kind === "send" &&
+        typeof action.payload?.token_address === "string" &&
+        action.payload.token_address.trim().length > 0;
+      if (
+        action.kind === "send" &&
+        !isTokenSend &&
+        action.symbol &&
+        action.symbol.toUpperCase() !== targetNetwork.symbol.toUpperCase()
+      ) {
         throw new Error(
           `Security block: native send symbol "${action.symbol}" does not match ${targetNetwork.name} native currency (${targetNetwork.symbol}).`
         );
@@ -689,29 +710,131 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
         }
 
         if (action.kind === "send") {
-          setBusyLabel("Proving Shielded Transfer...");
-          const amountWei = parseTokenAmount(action.amount || "0", 18);
+          const sendTokenAddr =
+            typeof action.payload?.token_address === "string"
+              ? action.payload.token_address.trim()
+              : "";
+          const sendDecimals =
+            typeof action.payload?.decimals === "number" &&
+            Number.isInteger(action.payload.decimals) &&
+            action.payload.decimals >= 0 &&
+            action.payload.decimals <= 18
+              ? action.payload.decimals
+              : 18;
+          const amountWei = parseTokenAmount(action.amount || "0", sendDecimals);
           if (amountWei <= 0n) throw new Error("Transfer amount must be > 0.");
-          const totalNeeded = amountWei + FORT_SHIELDED_TRANSFER_FEE;
-          const selected = selectFortNotesForSpend(notes, totalNeeded);
-          const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
-            targetNetwork,
-            selected,
-            finality,
-            commitments,
-            commitmentsByEpoch
-          );
-          const tx = buildFortShieldedTransfer({
-            account: activeAccount.fortitude,
-            spends,
-            recipientStr: action.target,
-            amount: amountWei,
-            anchorRoot,
-            chainId: identity.chainId,
-            genesisHash: identity.genesisHash,
-          });
-          const res = await submitFortitudeTx(targetNetwork, tx);
-          hash = res.tx_hash;
+
+          if (sendTokenAddr) {
+            // Fortitude FRC-20 token transfer: resolves own-account references (fort1..., 0x..., id, label)
+            // directly into that account's contract-and-chain-bound `ft1...` tag40!
+            if (!isValidFortAddress(sendTokenAddr)) {
+              throw new Error(`Invalid Fortitude FRC-20 token contract address: ${sendTokenAddr}`);
+            }
+            const cleanContract = sendTokenAddr.toLowerCase();
+            let recipientTag = (action.target || "").trim();
+            let isValidDirectTag = false;
+            try {
+              parseFortTag40(recipientTag, identity.chainId, cleanContract);
+              isValidDirectTag = true;
+            } catch {
+              isValidDirectTag = false;
+            }
+            if (!isValidDirectTag) {
+              const ownRes = resolveRequestedAccount(derivedAccounts, recipientTag);
+              if (ownRes.ok && ownRes.account.fortitude) {
+                const derived = await getFortShieldedContractTag40(
+                  ownRes.account.fortitude,
+                  cleanContract,
+                  identity.chainId
+                );
+                recipientTag = derived.tag40;
+              } else {
+                throw new Error(
+                  `FRC-20 token transfers require a contract-bound ft1… tag40 for ${cleanContract} (Chain ${identity.chainId}), or one of your own Honeypot accounts.`
+                );
+              }
+            }
+            setBusyLabel(`Preparing ${action.symbol || "FRC-20"} Transfer...`);
+            const prep = await ensureFortNotesForSpend({
+              network: targetNetwork,
+              account: activeAccount.fortitude,
+              needed: FORT_SHIELDED_CALL_FEE,
+              chainId: identity.chainId,
+              genesisHash: identity.genesisHash,
+              initialNotes: notes,
+              initialFinality: finality,
+              initialCommitments: commitments,
+              initialCommitmentsByEpoch: commitmentsByEpoch,
+              onStatus: (m) => setBusyLabel(m),
+            });
+            setBusyLabel(`Proving Shielded ${action.symbol || "FRC-20"} Transfer...`);
+            const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+              targetNetwork,
+              prep.selected,
+              prep.finality,
+              prep.commitments,
+              prep.commitmentsByEpoch
+            );
+            const tx = buildFortShieldedFrc20Transfer({
+              account: activeAccount.fortitude,
+              spends,
+              contractAddress: cleanContract,
+              recipientTag,
+              amount: amountWei,
+              anchorRoot,
+              chainId: identity.chainId,
+              genesisHash: identity.genesisHash,
+            });
+            const res = await submitFortitudeTx(targetNetwork, tx);
+            hash = res.tx_hash;
+          } else {
+            setBusyLabel("Preparing Shielded Transfer...");
+            // Native FORT transfers require a shielded `forts3:...` address. If an MCP link passed one
+            // of this vault's own accounts (fort1..., 0x..., id, or label), resolve it locally!
+            let recipientStr = (action.target || "").trim();
+            if (!isValidFortShieldedAddress(recipientStr)) {
+              const ownRes = resolveRequestedAccount(derivedAccounts, recipientStr);
+              if (ownRes.ok && ownRes.account.fortitude) {
+                recipientStr = await getFortShieldedAddressString(ownRes.account.fortitude);
+              } else {
+                throw new Error(
+                  "Native FORT transfers require a shielded forts3:... recipient address (not an external public fort1... address). Ask the recipient for their forts3: address or choose one of your own accounts."
+                );
+              }
+            }
+            const totalNeeded = amountWei + FORT_SHIELDED_TRANSFER_FEE;
+            const prep = await ensureFortNotesForSpend({
+              network: targetNetwork,
+              account: activeAccount.fortitude,
+              needed: totalNeeded,
+              chainId: identity.chainId,
+              genesisHash: identity.genesisHash,
+              initialNotes: notes,
+              initialFinality: finality,
+              initialCommitments: commitments,
+              initialCommitmentsByEpoch: commitmentsByEpoch,
+              onStatus: (m) => setBusyLabel(m),
+            });
+            setBusyLabel("Proving Shielded Transfer...");
+            const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+              targetNetwork,
+              prep.selected,
+              prep.finality,
+              prep.commitments,
+              prep.commitmentsByEpoch
+            );
+            const tx = buildFortShieldedTransfer({
+              account: activeAccount.fortitude,
+              spends,
+              recipientStr,
+              amount: amountWei,
+              anchorRoot,
+              chainId: identity.chainId,
+              genesisHash: identity.genesisHash,
+            });
+            const res = await submitFortitudeTx(targetNetwork, tx);
+            hash = res.tx_hash;
+          }
         } else if (action.kind === "scoped_permit") {
           if (!parsedScopedPermit || !parsedScopedPermit.ok) {
             throw new Error(
@@ -788,13 +911,24 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
             setBusyLabel("Submitting Atomic Scoped Permit On-Chain...");
             const gasLimit = p.gasLimit;
             const fee = fortShieldedCallFee(gasLimit);
-            const selected = selectFortNotesForSpend(notes, fee);
+            const prep = await ensureFortNotesForSpend({
+              network: targetNetwork,
+              account: activeAccount.fortitude,
+              needed: fee,
+              chainId: identity.chainId,
+              genesisHash: identity.genesisHash,
+              initialNotes: notes,
+              initialFinality: finality,
+              initialCommitments: commitments,
+              initialCommitmentsByEpoch: commitmentsByEpoch,
+              onStatus: (m) => setBusyLabel(m),
+            });
             const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
               targetNetwork,
-              selected,
-              finality,
-              commitments,
-              commitmentsByEpoch
+              prep.selected,
+              prep.finality,
+              prep.commitments,
+              prep.commitmentsByEpoch
             );
             const tx = buildFortShieldedContractCall({
               account: activeAccount.fortitude,
@@ -855,13 +989,24 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
             };
           } else {
             const fee = fortShieldedCallFee(gasLimit);
-            const selected = selectFortNotesForSpend(notes, attached + fee);
+            const prep = await ensureFortNotesForSpend({
+              network: targetNetwork,
+              account: activeAccount.fortitude,
+              needed: attached + fee,
+              chainId: identity.chainId,
+              genesisHash: identity.genesisHash,
+              initialNotes: notes,
+              initialFinality: finality,
+              initialCommitments: commitments,
+              initialCommitmentsByEpoch: commitmentsByEpoch,
+              onStatus: (m) => setBusyLabel(m),
+            });
             const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
               targetNetwork,
-              selected,
-              finality,
-              commitments,
-              commitmentsByEpoch
+              prep.selected,
+              prep.finality,
+              prep.commitments,
+              prep.commitmentsByEpoch
             );
 
             setBusyLabel("Verifying Circuit & Proving Shielded L2 STARK...");
@@ -1004,17 +1149,20 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                 setBusyLabel("Waiting for Withdraw Finality before FRC-34 Settle...");
                 await waitForFortitudeTxReceipt(targetNetwork, sub1.tx_hash, 60_000, 2_000);
                 setBusyLabel("Step 2/2: Proving FRC-34 shieldedClaimFromEscrow...");
-                const [{ notes: n2, commitments: c2, commitmentsByEpoch: cbe2 }, fin2] = await Promise.all([
-                  getFortitudeUnspentNotes(targetNetwork, activeAccount.fortitude),
-                  getFortitudeFinalityLatest(targetNetwork),
-                ]);
-                const sel2 = selectFortNotesForSpend(n2, fortShieldedCallFee(gasLimit));
+                const prep2 = await ensureFortNotesForSpend({
+                  network: targetNetwork,
+                  account: activeAccount.fortitude,
+                  needed: fortShieldedCallFee(gasLimit),
+                  chainId: identity.chainId,
+                  genesisHash: identity.genesisHash,
+                  onStatus: (m) => setBusyLabel(m),
+                });
                 const { anchorRoot: ar2, spends: sp2 } = await fetchFortConsistentMerklePaths(
                   targetNetwork,
-                  sel2,
-                  fin2,
-                  c2,
-                  cbe2
+                  prep2.selected,
+                  prep2.finality,
+                  prep2.commitments,
+                  prep2.commitmentsByEpoch
                 );
                 const settleBuilt = await buildVaultSettleFrc34Envelope({
                   network: targetNetwork,
@@ -1111,13 +1259,24 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
           const gasLimit = action.gas_limit || 5_000_000;
           const attached = action.amount ? BigInt(action.amount) : 0n;
           const fee = fortShieldedCallFee(gasLimit);
-          const selected = selectFortNotesForSpend(notes, attached + fee);
+          const prep = await ensureFortNotesForSpend({
+            network: targetNetwork,
+            account: activeAccount.fortitude,
+            needed: attached + fee,
+            chainId: identity.chainId,
+            genesisHash: identity.genesisHash,
+            initialNotes: notes,
+            initialFinality: finality,
+            initialCommitments: commitments,
+            initialCommitmentsByEpoch: commitmentsByEpoch,
+            onStatus: (m) => setBusyLabel(m),
+          });
           const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
             targetNetwork,
-            selected,
-            finality,
-            commitments,
-            commitmentsByEpoch
+            prep.selected,
+            prep.finality,
+            prep.commitments,
+            prep.commitmentsByEpoch
           );
           const rawCallBytes = hexToBytes(action.calldata_hex || "");
           // Strictly validate slot bounds, non-overlap, and claim label namespacing BEFORE patching (`WALLET-008` M4)
@@ -1184,15 +1343,48 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
           throw new Error("Selected account does not have an EVM key.");
         }
         setBusyLabel("Signing & Broadcasting EVM Transaction...");
-        const value = parseTokenAmount(action.amount || "0", 18);
+        const sendTokenAddr =
+          typeof action.payload?.token_address === "string"
+            ? action.payload.token_address.trim()
+            : "";
+        const sendDecimals =
+          typeof action.payload?.decimals === "number" &&
+          Number.isInteger(action.payload.decimals) &&
+          action.payload.decimals >= 0 &&
+          action.payload.decimals <= 18
+            ? action.payload.decimals
+            : 18;
+        let evmRecipient = (action.target || "").trim();
+        if (!isValidEvmAddress(evmRecipient)) {
+          const ownRes = resolveRequestedAccount(derivedAccounts, evmRecipient);
+          if (ownRes.ok && ownRes.account.evmAddress) {
+            evmRecipient = ownRes.account.evmAddress;
+          } else {
+            throw new Error(
+              "Invalid EVM recipient address: expected 0x... (or one of your own Honeypot accounts with an EVM key)."
+            );
+          }
+        }
+        const amountWei = parseTokenAmount(action.amount || "0", sendDecimals);
+        const isErc20 = Boolean(sendTokenAddr);
+        if (isErc20 && !isValidEvmAddress(sendTokenAddr)) {
+          throw new Error(`Invalid ERC-20 token contract address: ${sendTokenAddr}`);
+        }
+        const txTo = (isErc20 ? sendTokenAddr : evmRecipient) as `0x${string}`;
+        const txValue = isErc20 ? 0n : amountWei;
+        const txData = isErc20
+          ? encodeErc20Transfer(evmRecipient as `0x${string}`, amountWei)
+          : undefined;
         const params = await getEvmTxParams(targetNetwork, activeAccount.evmAddress, {
-          to: action.target as `0x${string}`,
-          value,
+          to: txTo,
+          value: txValue,
+          ...(txData ? { data: txData } : {}),
         });
         const signed = await signEvmTransaction(activeAccount.evmPrivateKeyHex, {
           chainId: targetNetwork.chainId,
-          to: action.target as `0x${string}`,
-          value,
+          to: txTo,
+          value: txValue,
+          ...(txData ? { data: txData } : {}),
           nonce: params.nonce,
           gas: params.gas,
           maxFeePerGas: params.maxFeePerGas,
@@ -1295,6 +1487,50 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
     if (!action?.target) return null;
     return getKnownFortitudeContract(action.target, action.chain_id);
   }, [action?.target, action?.chain_id]);
+  const sendTokenAddress = useMemo(() => {
+    if (action?.kind !== "send") return "";
+    return typeof action.payload?.token_address === "string"
+      ? action.payload.token_address.trim()
+      : "";
+  }, [action]);
+  const resolvedOwnSendAccount = useMemo(() => {
+    if (action?.kind !== "send" || !action.target) return null;
+    const res = resolveRequestedAccount(derivedAccounts, action.target);
+    return res.ok ? res.account : null;
+  }, [action?.kind, action?.target, derivedAccounts]);
+  const [resolvedOwnSendDest, setResolvedOwnSendDest] = useState<string | null>(null);
+  useEffect(() => {
+    setResolvedOwnSendDest(null);
+    if (!unlocked || action?.kind !== "send" || !resolvedOwnSendAccount || !targetNetwork) return;
+    let cancelled = false;
+    if (targetNetwork.kind === "evm") {
+      if (resolvedOwnSendAccount.evmAddress) {
+        setResolvedOwnSendDest(resolvedOwnSendAccount.evmAddress);
+      }
+      return;
+    }
+    if (!resolvedOwnSendAccount.fortitude) return;
+    if (sendTokenAddress && isValidFortAddress(sendTokenAddress)) {
+      void getFortShieldedContractTag40(
+        resolvedOwnSendAccount.fortitude,
+        sendTokenAddress.toLowerCase(),
+        action.chain_id
+      )
+        .then((d) => {
+          if (!cancelled) setResolvedOwnSendDest(d.tag40);
+        })
+        .catch(() => {});
+    } else {
+      void getFortShieldedAddressString(resolvedOwnSendAccount.fortitude)
+        .then((s3) => {
+          if (!cancelled) setResolvedOwnSendDest(s3);
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [unlocked, action?.kind, action?.chain_id, resolvedOwnSendAccount, targetNetwork, sendTokenAddress]);
 
   if (!unlocked) {
     return <>{children}</>;
@@ -1572,7 +1808,11 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                   <span className="hp-muted" style={{ fontSize: "0.78rem" }}>Action</span>
                   <span className="hp-badge purple">
                     {action.kind === "send"
-                      ? "Transfer"
+                      ? sendTokenAddress
+                        ? targetNetwork?.kind === "fortitude"
+                          ? "FRC-20 Transfer"
+                          : "ERC-20 Transfer"
+                        : "Transfer"
                       : action.kind === "scoped_permit"
                         ? "FRC-2634 Scoped Permit"
                         : action.kind === "shielded_action"
@@ -2274,8 +2514,20 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                         <span className="hp-mono" style={{ fontWeight: 700, fontSize: "0.78rem" }}>
                           {action.kind === "contract_call"
                             ? formatBaseUnitsPreview(action.amount, "FORT")
-                            : `${action.amount} ${targetNetwork?.symbol || action.symbol || ""} (Native)`.trim()}
+                            : sendTokenAddress
+                              ? `${action.amount} ${action.symbol || (targetNetwork?.kind === "fortitude" ? "FRC-20" : "ERC-20")} (${targetNetwork?.kind === "fortitude" ? "FRC-20" : "ERC-20"})`.trim()
+                              : `${action.amount} ${targetNetwork?.symbol || action.symbol || ""} (Native)`.trim()}
                         </span>
+                      </div>
+                    )}
+                    {action.kind === "send" && sendTokenAddress && (
+                      <div>
+                        <div className="hp-muted" style={{ fontSize: "0.74rem" }}>
+                          Token Contract ({targetNetwork?.kind === "fortitude" ? "FRC-20" : "ERC-20"})
+                        </div>
+                        <div className="hp-mono" style={{ fontSize: "0.73rem", wordBreak: "break-all", marginTop: 2 }}>
+                          {sendTokenAddress}
+                        </div>
                       </div>
                     )}
                     {action.kind === "contract_call" && decodedContractCall?.decoded && (
@@ -2380,10 +2632,22 @@ export const ActionIntentPanel: React.FC<ActionIntentPanelProps> = ({
                             {knownActionTarget.name}
                           </span>
                         )}
+                        {action.kind === "send" && resolvedOwnSendAccount && (
+                          <span className="hp-badge green" style={{ fontSize: "0.66rem", padding: "1px 6px" }}>
+                            Own Account: {resolvedOwnSendAccount.label}
+                          </span>
+                        )}
                       </div>
                       <div className="hp-mono" style={{ fontSize: "0.74rem", wordBreak: "break-all", marginTop: 2 }}>
-                        {action.target}
+                        {resolvedOwnSendDest || action.target}
                       </div>
+                      {action.kind === "send" &&
+                        resolvedOwnSendDest &&
+                        resolvedOwnSendDest.toLowerCase() !== (action.target || "").trim().toLowerCase() && (
+                          <div className="hp-muted" style={{ fontSize: "0.69rem", marginTop: 3 }}>
+                            Auto-resolved from {action.target} ({sendTokenAddress ? "contract-bound ft1… tag40" : targetNetwork?.kind === "fortitude" ? "shielded forts3:… address" : "EVM 0x… address"})
+                          </div>
+                        )}
                     </div>
                     {action.sponsored && (
                       <div className="hp-alert error" style={{ marginTop: 4, marginBottom: 0, fontSize: "0.74rem" }}>

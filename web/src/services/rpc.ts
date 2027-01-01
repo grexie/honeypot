@@ -17,6 +17,7 @@ import {
 import { bytesToHex, hexToBytes } from "../crypto/bip";
 import { encodeErc20Allowance, encodeErc20BalanceOf } from "../crypto/evm";
 import {
+  buildFortShieldedTransfer,
   decodeFip4String,
   decodeU256Le,
   deriveTag40Bytes,
@@ -24,6 +25,8 @@ import {
   encodeFrc20BalanceOfTag40,
   encodeFrc20IconUrl,
   ensureFortZkReady,
+  FORT_SHIELDED_TRANSFER_FEE,
+  getFortShieldedAddressString,
   getFortShieldedContractTag,
   scanFortOwnedNotes,
   stringifyFortJson,
@@ -1153,14 +1156,14 @@ export async function syncFortitudeWsDelta(
   return promise;
 }
 
-export function selectFortNotesForSpend(
-  notes: Array<OwnedShieldedNote & { epoch?: number }>,
+export function trySelectFortNotesForSpend<T extends { value: bigint; epoch?: number }>(
+  notes: T[],
   needed: bigint
-): Array<OwnedShieldedNote & { epoch?: number }> {
+): T[] | null {
   const single = notes.find((n) => n.value >= needed);
   if (single) return [single];
   // Never mix notes from different note-tree epochs in a single L1 spend (`WALLET-015` M2)!
-  const byEpoch = new Map<number, Array<OwnedShieldedNote & { epoch?: number }>>();
+  const byEpoch = new Map<number, T[]>();
   for (const n of notes) {
     const ep = n.epoch ?? 0;
     const arr = byEpoch.get(ep) ?? [];
@@ -1168,12 +1171,285 @@ export function selectFortNotesForSpend(
     byEpoch.set(ep, arr);
   }
   for (const epNotes of byEpoch.values()) {
-    if (epNotes.length >= 2 && epNotes[0].value + epNotes[1].value >= needed) {
-      return [epNotes[0], epNotes[1]];
+    if (epNotes.length >= 2) {
+      epNotes.sort((a, b) => (b.value > a.value ? 1 : b.value < a.value ? -1 : 0));
+      if (epNotes[0].value + epNotes[1].value >= needed) {
+        return [epNotes[0], epNotes[1]];
+      }
     }
   }
+  return null;
+}
+
+export function selectFortNotesForSpend(
+  notes: Array<OwnedShieldedNote & { epoch?: number }>,
+  needed: bigint
+): Array<OwnedShieldedNote & { epoch?: number }> {
+  const selected = trySelectFortNotesForSpend(notes, needed);
+  if (selected) return selected;
   throw new Error(
     "Insufficient single-epoch shielded FORT note balance (max 2 same-epoch notes per ZK-STARK spend)."
+  );
+}
+
+export interface FortConsolidationStepPlan {
+  kind: "merge_pair" | "migrate_epoch";
+  epoch: number;
+  sumValue: bigint;
+  outputValue: bigint;
+}
+
+export interface FortConsolidationPlan {
+  feasible: boolean;
+  steps: FortConsolidationStepPlan[];
+  totalBalance: bigint;
+  reason?: "insufficient_total" | "too_many_notes";
+}
+
+function pickNextConsolidationNotes<T extends { value: bigint; epoch?: number }>(
+  notes: T[],
+  fee: bigint
+): { kind: "merge_pair" | "migrate_epoch"; epoch: number; chosen: T[]; sumValue: bigint } | null {
+  const byEpoch = new Map<number, T[]>();
+  let maxEpoch = 0;
+  for (const n of notes) {
+    if (n.value <= 0n) continue;
+    const ep = n.epoch ?? 0;
+    if (ep > maxEpoch) maxEpoch = ep;
+    const arr = byEpoch.get(ep) ?? [];
+    arr.push(n);
+    byEpoch.set(ep, arr);
+  }
+
+  // Priority 1: merge the 2 largest same-epoch notes whose combined value exceeds fee
+  let bestPair: { epoch: number; chosen: T[]; sumValue: bigint } | null = null;
+  for (const [ep, epNotes] of byEpoch.entries()) {
+    if (epNotes.length < 2) continue;
+    const sorted = epNotes.slice().sort((a, b) => (b.value > a.value ? 1 : b.value < a.value ? -1 : 0));
+    const sum = sorted[0].value + sorted[1].value;
+    if (sum > fee && (!bestPair || sum > bestPair.sumValue)) {
+      bestPair = { epoch: ep, chosen: [sorted[0], sorted[1]], sumValue: sum };
+    }
+  }
+  if (bestPair) {
+    return { kind: "merge_pair", ...bestPair };
+  }
+
+  // Priority 2: migrate the largest note from an older epoch into the current active epoch
+  if (byEpoch.size >= 2) {
+    let bestOlder: { epoch: number; note: T } | null = null;
+    for (const [ep, epNotes] of byEpoch.entries()) {
+      if (ep >= maxEpoch) continue;
+      for (const n of epNotes) {
+        if (n.value > fee && (!bestOlder || n.value > bestOlder.note.value)) {
+          bestOlder = { epoch: ep, note: n };
+        }
+      }
+    }
+    if (bestOlder) {
+      return {
+        kind: "migrate_epoch",
+        epoch: bestOlder.epoch,
+        chosen: [bestOlder.note],
+        sumValue: bestOlder.note.value,
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Pure planner that simulates self-consolidation merges (2 same-epoch notes -> 1 active-epoch note,
+ * or 1 older-epoch note -> 1 active-epoch note) to determine whether a spend of `needed` can be
+ * satisfied within `maxSteps` consolidation transactions.
+ */
+export function planFortNoteConsolidation(
+  notes: Array<{ value: bigint; epoch?: number }>,
+  needed: bigint,
+  fee: bigint = FORT_SHIELDED_TRANSFER_FEE,
+  maxSteps = 8
+): FortConsolidationPlan {
+  const totalBalance = notes.reduce((acc, n) => acc + (n.value > 0n ? n.value : 0n), 0n);
+  if (trySelectFortNotesForSpend(notes, needed)) {
+    return { feasible: true, steps: [], totalBalance };
+  }
+  if (totalBalance < needed + fee) {
+    return { feasible: false, steps: [], totalBalance, reason: "insufficient_total" };
+  }
+
+  let sim = notes
+    .filter((n) => n.value > 0n)
+    .map((n, idx) => ({ id: idx, value: n.value, epoch: n.epoch ?? 0 }));
+  let nextId = sim.length;
+  const activeEpoch = sim.reduce((m, n) => (n.epoch > m ? n.epoch : m), 0);
+  const steps: FortConsolidationStepPlan[] = [];
+
+  for (let i = 0; i < maxSteps; i++) {
+    const pick = pickNextConsolidationNotes(sim, fee);
+    if (!pick) {
+      return { feasible: false, steps, totalBalance, reason: "insufficient_total" };
+    }
+    const outputValue = pick.sumValue - fee;
+    steps.push({
+      kind: pick.kind,
+      epoch: pick.epoch,
+      sumValue: pick.sumValue,
+      outputValue,
+    });
+    const usedIds = new Set(pick.chosen.map((c) => c.id));
+    sim = sim.filter((n) => !usedIds.has(n.id));
+    sim.push({ id: nextId++, value: outputValue, epoch: activeEpoch });
+    if (trySelectFortNotesForSpend(sim, needed)) {
+      return { feasible: true, steps, totalBalance };
+    }
+  }
+
+  return { feasible: false, steps, totalBalance, reason: "too_many_notes" };
+}
+
+function formatFortAmountShort(wei: bigint): string {
+  const whole = wei / 1_000_000_000_000_000_000n;
+  const frac = (wei % 1_000_000_000_000_000_000n)
+    .toString()
+    .padStart(18, "0")
+    .slice(0, 6)
+    .replace(/0+$/, "");
+  return frac ? `${whole}.${frac}` : `${whole}`;
+}
+
+/**
+ * Selects 1–2 same-epoch shielded FORT notes covering `needed`, automatically running bounded
+ * self-consolidation merge transactions when the account holds sufficient total FORT fragmented
+ * across 3+ notes (or split across note-tree epochs).
+ */
+export async function ensureFortNotesForSpend(args: {
+  network: NetworkConfig;
+  account: FortitudeAccount;
+  needed: bigint;
+  chainId: number;
+  genesisHash: string;
+  initialNotes?: Array<OwnedShieldedNote & { epoch?: number }>;
+  initialFinality?: FinalityCertificateJson;
+  initialCommitments?: Uint8Array[];
+  initialCommitmentsByEpoch?: Record<number, Uint8Array[]>;
+  onStatus?: (msg: string) => void;
+  maxSteps?: number;
+}): Promise<{
+  selected: Array<OwnedShieldedNote & { epoch?: number }>;
+  finality: FinalityCertificateJson;
+  commitments: Uint8Array[];
+  commitmentsByEpoch?: Record<number, Uint8Array[]>;
+  consolidatedCount: number;
+}> {
+  const maxSteps = args.maxSteps ?? 8;
+  let notes = args.initialNotes;
+  let commitments = args.initialCommitments;
+  let commitmentsByEpoch = args.initialCommitmentsByEpoch;
+  let finality = args.initialFinality;
+
+  if (!notes || !commitments || !finality) {
+    const [noteRes, fin] = await Promise.all([
+      getFortitudeUnspentNotes(args.network, args.account),
+      getFortitudeFinalityLatest(args.network),
+    ]);
+    notes = noteRes.notes;
+    commitments = noteRes.commitments;
+    commitmentsByEpoch = noteRes.commitmentsByEpoch;
+    finality = fin;
+  }
+
+  const immediate = trySelectFortNotesForSpend(notes, args.needed);
+  if (immediate) {
+    return {
+      selected: immediate,
+      finality,
+      commitments,
+      commitmentsByEpoch,
+      consolidatedCount: 0,
+    };
+  }
+
+  const plan = planFortNoteConsolidation(notes, args.needed, FORT_SHIELDED_TRANSFER_FEE, maxSteps);
+  if (!plan.feasible) {
+    if (plan.reason === "too_many_notes") {
+      throw new Error(
+        `Shielded FORT balance (${formatFortAmountShort(plan.totalBalance)} FORT) is split across ${notes.length} small notes (more than ${maxSteps} consolidation steps needed). Send a smaller amount first to merge notes.`
+      );
+    }
+    throw new Error(
+      `Insufficient shielded FORT balance: have ${formatFortAmountShort(plan.totalBalance)} FORT across ${notes.length} note(s), need ${formatFortAmountShort(args.needed)} FORT (plus consolidation fees).`
+    );
+  }
+
+  const selfForts3 = await getFortShieldedAddressString(args.account);
+  const estSteps = plan.steps.length;
+  let consolidatedCount = 0;
+
+  for (let step = 1; step <= maxSteps; step++) {
+    const readyNow = trySelectFortNotesForSpend(notes, args.needed);
+    if (readyNow) {
+      return {
+        selected: readyNow,
+        finality,
+        commitments,
+        commitmentsByEpoch,
+        consolidatedCount,
+      };
+    }
+
+    const pick = pickNextConsolidationNotes(notes, FORT_SHIELDED_TRANSFER_FEE);
+    if (!pick) break;
+
+    args.onStatus?.(
+      `Consolidating shielded FORT notes (${step}/${Math.max(step, estSteps)})…`
+    );
+    const { anchorRoot, spends } = await fetchFortConsistentMerklePaths(
+      args.network,
+      pick.chosen,
+      finality,
+      commitments,
+      commitmentsByEpoch
+    );
+    const mergeTx = buildFortShieldedTransfer({
+      account: args.account,
+      spends,
+      recipientStr: selfForts3,
+      amount: pick.sumValue - FORT_SHIELDED_TRANSFER_FEE,
+      anchorRoot,
+      chainId: args.chainId,
+      genesisHash: args.genesisHash,
+    });
+    const sub = await submitFortitudeTx(args.network, mergeTx);
+    consolidatedCount++;
+
+    args.onStatus?.(
+      `Confirming note consolidation (${step}/${Math.max(step, estSteps)})…`
+    );
+    await waitForFortitudeTxReceipt(args.network, sub.tx_hash, 60_000, 1_500);
+
+    const [freshNotes, freshFin] = await Promise.all([
+      getFortitudeUnspentNotes(args.network, args.account),
+      getFortitudeFinalityLatest(args.network),
+    ]);
+    notes = freshNotes.notes;
+    commitments = freshNotes.commitments;
+    commitmentsByEpoch = freshNotes.commitmentsByEpoch;
+    finality = freshFin;
+  }
+
+  const finalSelected = trySelectFortNotesForSpend(notes, args.needed);
+  if (finalSelected) {
+    return {
+      selected: finalSelected,
+      finality,
+      commitments,
+      commitmentsByEpoch,
+      consolidatedCount,
+    };
+  }
+  throw new Error(
+    `Insufficient shielded FORT balance after ${consolidatedCount} consolidation step(s) (need ${formatFortAmountShort(args.needed)} FORT).`
   );
 }
 
